@@ -459,12 +459,15 @@ def resume(ui, config, *, root=None, dry_run=False, on_config=None):
         on_config(str(config))
     runner = Runner(config)
     with runner.locked():
+        if runner.state.get('web_plan_approval', {}).get('status') == 'pending':
+            from operator_task import approve_plan
+            approve_plan(ui, runner)
         runner.start(retry_blocked=True)
     print('Состояние: ' + runner.state['status'] + '\nРезультат: ' + str(runner.main))
     return 130 if runner.stop.is_set() else 0
 
 
-def launch(ui=None, home=None, diagnose_only=False, repo_arg=None, dry_run=False, *, new=False, on_config=None):
+def launch(ui=None, home=None, diagnose_only=False, repo_arg=None, dry_run=False, *, new=False, on_config=None, task_packet=None, plan_approval=None):
     ui = ConsoleUI() if ui is None else ui
     home = Path.home() if home is None else Path(home)
     root = app_root(home)
@@ -503,11 +506,13 @@ def launch(ui=None, home=None, diagnose_only=False, repo_arg=None, dry_run=False
     roots = workspace_roots(home)
     candidates, protected = discover_repositories(roots)
     repo = Path(repo_arg).resolve() if repo_arg else choose_repository(ui, candidates)
-    if not is_product_repo(repo):
+    if task_packet is None and not is_product_repo(repo):
         raise Blocked('Не найден корень Git-проекта с backend и frontend.')
     report_path = require_handoff(root, repo)
-    packets = discover_requirements(repo, [home / 'Downloads', *roots])
-    selected = choose_requirements(ui, packets)
+    selected = task_packet
+    if selected is None:
+        packets = discover_requirements(repo, [home / 'Downloads', *roots])
+        selected = choose_requirements(ui, packets)
     history = choose_prior_history(ui, repo)
     history, history_mapping, history_sha256 = confirm_history_scope(ui, history, repo)
     req = Path(selected['file'])
@@ -523,7 +528,7 @@ def launch(ui=None, home=None, diagnose_only=False, repo_arg=None, dry_run=False
                               commit_prefix='SDD PoC', jobs=8, cli=cli, session_timeout=3600,
                               history_file=history, history_user_selected=bool(history),
                               history_project_mapping_confirmed=history_mapping,
-                              history_expected_sha256=history_sha256, **nexus)
+                              history_expected_sha256=history_sha256, web_plan_approval=bool(plan_approval), **nexus)
     ui.confirm('Начать работу с выбранными данными?\nПроект: ' + str(repo)
                + '\nПакет: ' + selected['label'] + '\nSHA256: ' + checksum
                + ('\nСправочный журнал: ' + history if history else '\nПрежний журнал не используется.')
@@ -549,6 +554,10 @@ def launch(ui=None, home=None, diagnose_only=False, repo_arg=None, dry_run=False
         on_config(config)
     runner = Runner(config)
     with runner.locked():
+        if plan_approval is not None:
+            runner.state['web_plan_approval'] = {'status': 'pending'}
+            runner.persist()
+            plan_approval(ui, runner)
         runner.start()
     print('Состояние: ' + runner.state['status'] + '\nРезультат: ' + str(runner.main))
     return 130 if runner.stop.is_set() else 0

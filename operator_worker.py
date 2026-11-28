@@ -95,7 +95,14 @@ def perform(folder):
             code = bootstrap.resume(ui, config, on_config=ui.on_config)
             ui.write(status='stopped' if code == 130 else 'succeeded', phase='finished')
         elif action == 'new':
-            code = bootstrap.launch(ui=ui, new=True, on_config=ui.on_config)
+            brief = command.get('intent', {}).get('brief')
+            if brief:
+                from operator_task import packet, approve_plan
+                selected = packet(folder, brief)
+                code = bootstrap.launch(ui=ui, new=True, repo_arg=brief['project'],
+                    task_packet=selected, plan_approval=approve_plan, on_config=ui.on_config)
+            else:
+                code = bootstrap.launch(ui=ui, new=True, on_config=ui.on_config)
             ui.write(status='stopped' if code == 130 else 'succeeded', phase='finished')
         elif action == 'diagnostics':
             import diagnostics

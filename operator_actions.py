@@ -60,7 +60,7 @@ class Actions:
         return [op for i, op in enumerate(ordered) if i < 30 or op['status'] in ('queued', 'running', 'waiting')]
 
     def submit(self, config, payload):
-        if (not isinstance(payload, dict) or set(payload) != {'id', 'action', 'revision'}
+        if (not isinstance(payload, dict) or set(payload) not in ({'id', 'action', 'revision'}, {'id', 'action', 'revision', 'brief'})
                 or payload.get('action') not in ACTIONS):
             raise ValueError('Некорректное действие.')
         folder = self.path(payload['id'])
@@ -70,6 +70,11 @@ class Actions:
                 if previous['intent'] != payload:
                     raise ValueError('Идентификатор уже относится к другой операции.')
                 return {'id': folder.name, 'accepted': True}
+            if 'brief' in payload:
+                if payload['action'] != 'new':
+                    raise ValueError('Постановка разрешена только для новой работы.')
+                from operator_task import validate
+                validate(payload['brief'])
             if payload['revision'] != revision(config):
                 raise ValueError('Выбранный запуск или контроллер изменился. Обновите страницу.')
             action = payload['action']

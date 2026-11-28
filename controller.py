@@ -619,7 +619,9 @@ class Runner:
                         'Validate a completed experiment before considering another run; never rebuild its frozen artifacts. '
                         'Existing listeners are not proof of readiness or permission to stop/reconfigure them.\n')
         session_log = self.logdir(name)
-        full_prompt = context + '\n' + prompt
+        from operator_dialogue import session_inputs
+        extra, dialogue_items = session_inputs(self) if name != 'preflight' else ('', [])
+        full_prompt = context + extra + '\n' + prompt
         decision_sha = digest(self.root / 'decision.md') if (self.root / 'decision.md').is_file() else None
         identity = SESSION_IDENTITY.get()
         activity = (identity + ' / ' + model if identity and model else identity)
@@ -636,6 +638,9 @@ class Runner:
                                      'candidate_model': CANDIDATE_MODEL.get(),
                                      'events_path': str(session_log/'stdout.jsonl')}) as activity_token:
             cli = [*self.cfg['cli'], '--model', model] if model else self.cfg['cli']
+            if name != 'preflight':
+                from operator_dialogue import delivered
+                delivered(self, session_log, task_name, role, dialogue_items)
             result = run_session(cli, under(root, cwd), full_prompt,
                              session_log, approval_mode='plan' if role == 'review' else self.cfg['approval_mode'],
                              timeout_seconds=limit,
@@ -1112,7 +1117,12 @@ executed test names/counts, not just a successful command or test compilation.
             self.plan()
         import observers
         with observers.Manager(self):
-            self.run(retry_blocked)
+            while True:
+                self.run(retry_blocked)
+                from operator_dialogue import eligible, context as dialogue_context
+                if self.stop.is_set() or eligible(self.root) == dialogue_context(self):
+                    break
+                operator_input.reconcile(self)
         self.progress('Состояние работы: ' + self.state['status'])
 
     def run(self, retry_blocked=False):
@@ -1120,6 +1130,9 @@ executed test names/counts, not just a successful command or test compilation.
         browser_workflow.activate(self)
         operator_input.reconcile(self)
         self.require_preflight()
+        approval = self.state.get('web_plan_approval')
+        if approval and (approval.get('status') != 'approved' or approval.get('plan_sha256') != self.state.get('plan_sha256')):
+            raise Blocked('Подготовленный план ещё не принят. Подтвердите его в веб-интерфейсе.')
         plan_path = self.root / 'plan.json'
         if not plan_path.exists() or digest(plan_path) != self.state.get('plan_sha256'):
             raise Blocked('Missing or changed plan; pinned plan is required')
@@ -1153,6 +1166,8 @@ executed test names/counts, not just a successful command or test compilation.
         last_status = time.monotonic()
         with ThreadPoolExecutor(max_workers=self.cfg['jobs']) as pool:
             while not self.stop.is_set():
+                if not active:
+                    operator_input.reconcile(self)
                 for record in self.state['tasks'].values():
                     if record['status'] == 'waiting-user' and any(
                             operator_questions.response(self.root, key) for key in record.get('question_ids', [])):
@@ -1161,8 +1176,12 @@ executed test names/counts, not just a successful command or test compilation.
                 if time.monotonic() - last_status >= 30:
                     run_status.publish(self)
                     last_status = time.monotonic()
+                from operator_dialogue import eligible, context as dialogue_context
+                mail_waiting = eligible(self.root) != dialogue_context(self)
                 with self.scopes.lock:
                     for task in tasks:
+                        if mail_waiting:
+                            break
                         record = self.state['tasks'][task['id']]
                         if record['status'] not in ('pending', 'waiting-scope') or len(active) >= self.cfg['jobs']:
                             continue
@@ -1181,6 +1200,8 @@ executed test names/counts, not just a successful command or test compilation.
                         self.persist()
                         active[pool.submit(self.worker, task, record.copy())] = task
                 if not active:
+                    if mail_waiting:
+                        continue
                     if any(r['status'] == 'waiting-user' for r in self.state['tasks'].values()):
                         self.stop.wait(.5)
                         continue
@@ -1236,6 +1257,7 @@ executed test names/counts, not just a successful command or test compilation.
                 self.state['status'] = 'interrupted'
                 self.persist()
                 return
+        operator_input.reconcile(self)
         self.state['status'] = 'running'
         # Retain full history on disk; never recursively embed it in model input.
         from execution_inputs import accepted_tasks, prompt_value
@@ -1335,6 +1357,11 @@ executed test names/counts, not just a successful command or test compilation.
             self.persist()
 
     def publish_readiness(self, record):
+        from operator_dialogue import eligible, context as dialogue_context
+        if eligible(self.root) != dialogue_context(self):
+            self.state['status'] = 'running'
+            operator_input.report(self, 'running')
+            return
         evidence = {'revision': self.state['operator_revision']['id'],
                     'head': git(self.main, 'rev-parse', 'HEAD'),
                     'review': record['review'], 'checks': record['checks']}
@@ -1344,6 +1371,9 @@ executed test names/counts, not just a successful command or test compilation.
         run_status.publish(self)
 
     def export(self, output):
+        from operator_dialogue import eligible, context as dialogue_context
+        if eligible(self.root) != dialogue_context(self):
+            raise Blocked('Новые вводные ещё не проверены. Продолжите запуск перед экспортом.')
         if self.state.get('status') != 'complete':
             raise Blocked('Only a completed and reviewed run may be exported')
         self.guard()
@@ -1420,7 +1450,10 @@ def initialize(args):
            'session_timeout': args.session_timeout,
            'contours': ['.'] + [p for p in ('backend', 'frontend') if (source / p).is_dir()]}
     save(state / 'config.json', cfg)
-    save(state / 'state.json', {'status': 'initialized', 'tasks': {}, 'main_head': baseline})
+    initial = {'status': 'initialized', 'tasks': {}, 'main_head': baseline}
+    if getattr(args, 'web_plan_approval', False):
+        initial['web_plan_approval'] = {'status': 'pending'}
+    save(state / 'state.json', initial)
     return str(state / 'config.json')
 
 
