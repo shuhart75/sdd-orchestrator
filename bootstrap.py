@@ -76,10 +76,22 @@ def bounded_dirs(roots, depth=4, limit=5000):
                              and not (current / d).is_symlink()) if len(relative.parts) < depth else []
 
 
-def workspace_roots(home=None, launcher=None):
+def workspace_roots(home=None, launcher=None, environment=None):
     home = Path.home() if home is None else Path(home)
     launcher = Path(__file__).resolve() if launcher is None else Path(launcher).resolve()
     roots = [home / 'work']
+    env = os.environ if environment is None else environment
+    # The compatibility adapter supplies its own root explicitly. After
+    # extraction it can no longer be inferred from this module's ancestors.
+    configured = env.get('SDD_HARNESS_ROOT')
+    if configured:
+        harness = Path(configured).expanduser()
+        if not harness.is_absolute() or not harness.is_dir() or harness.is_symlink():
+            raise ValueError('SDD_HARNESS_ROOT must name an existing absolute harness directory')
+        harness = harness.resolve()
+        if harness == home.resolve() or harness == harness.parent:
+            raise ValueError('SDD_HARNESS_ROOT must not be HOME or a filesystem root')
+        roots.append(harness)
     for parent in launcher.parents:
         if parent == home or parent == parent.parent:
             break

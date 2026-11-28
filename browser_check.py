@@ -58,7 +58,8 @@ def evidence(result, screenshot):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--harness', type=Path, default=Path.home()/'Documents/coda-analyst-harness')
+    parser.add_argument('--harness', type=Path,
+                        help='Legacy compatibility option; uses this installed runtime, not harness modules')
     parser.add_argument('--config', type=Path, required=True)
     parser.add_argument('--url')
     parser.add_argument('--model', help='Optional model identifier; otherwise CLI default')
@@ -67,7 +68,9 @@ def main():
     parts = urlsplit(url)
     if parts.scheme not in ('http', 'https') or not parts.hostname or parts.username or parts.password or parts.query or parts.fragment:
         parser.error('Нужна HTTP(S)-ссылка без пароля, параметров запроса и фрагмента.')
-    sys.path.insert(0, str(args.harness.resolve()/'tools/gigacode-sdd'))
+    # Old launch commands may still pass --harness. The installed runtime is
+    # self-contained; never import adapter stubs over native sibling modules.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
     from transport import run_session
     from policy import nexus_environment, prepare_permissions
     from platform_support import FileLock

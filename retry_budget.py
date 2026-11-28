@@ -1,5 +1,7 @@
 """New runtime code gets a bounded retry budget without erasing saved work."""
 import hashlib
+import json
+import re
 from pathlib import Path
 
 
@@ -11,7 +13,31 @@ def runtime_revision():
             continue
         digest.update(path.name.encode('utf-8') + b'\0')
         digest.update(path.read_bytes())
-    return digest.hexdigest()
+    actual = digest.hexdigest()
+    # Extraction may relocate modules and add launch adapters without changing
+    # execution semantics. Only the exact packaged bytes can retain that one
+    # source revision; any later runtime change gets its ordinary new budget.
+    mapping = root/'runtime-compatibility.json'
+    try:
+        if mapping.is_symlink():
+            return actual
+        with mapping.open('rb') as stream:
+            raw = stream.read(4097)
+        if len(raw) > 4096:
+            return actual
+        value = json.loads(raw)
+        if (not isinstance(value, dict) or type(value.get('schema')) is not int
+                or value['schema'] != 1
+                or set(value) != {'schema', 'extracted_revision', 'packaged_revision'}):
+            return actual
+        for key in ('extracted_revision', 'packaged_revision'):
+            if not isinstance(value[key], str) or not re.fullmatch('[0-9a-f]{64}', value[key]):
+                return actual
+        if actual == value['packaged_revision']:
+            return value['extracted_revision']
+    except (OSError, ValueError, TypeError, RecursionError):
+        pass  # Missing/invalid migration metadata is never execution authority.
+    return actual
 
 
 def renew(state, defaults, revision):

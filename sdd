@@ -1,0 +1,27 @@
+#!/usr/bin/env python3
+"""Dependency-free entry point; child scripts retain their native import root."""
+import os
+from pathlib import Path
+import sys
+
+COMMANDS = {'web': 'operator_web.py', 'wizard': 'bootstrap.py',
+            'controller': 'controller.py', 'browser-check': 'browser_check.py',
+            'view': 'operator_view.py', 'inventory': 'service_inventory.py'}
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv == ['--version']:
+        print('SDD Orchestrator 0.1.0 (adapter protocol 1)')
+        return 0
+    if not argv or argv[0] in ('-h', '--help'):
+        print('Usage: python3 sdd {' + ','.join(COMMANDS) + '} [arguments]')
+        print('Start operator UI: python3 sdd web [--config PATH]')
+        return 0
+    if argv[0] not in COMMANDS:
+        print('Unknown command: ' + argv[0], file=sys.stderr)
+        return 2
+    entry = Path(__file__).resolve().with_name(COMMANDS[argv[0]])
+    os.execv(sys.executable, [sys.executable, str(entry), *argv[1:]])
+
+if __name__ == '__main__':
+    raise SystemExit(main())
