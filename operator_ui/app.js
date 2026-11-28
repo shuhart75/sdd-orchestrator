@@ -391,6 +391,7 @@ $('refresh').onclick=refresh;
 $('show-log').onclick=async()=>{const button=$('show-log');button.disabled=true;try{const result=await api('/api/log');$('log').textContent=result.text;$('log').hidden=false;$('log-note').textContent=result.truncated?'Показаны последние 64 КБ. Полный журнал находится по пути выше.':'Последние записи журнала.';}catch(error){$('log-note').textContent=error.message;}finally{button.disabled=false;}};
 const taskFields=['project','title','description','criteria','constraints','references'];
 let taskAttachments=[], taskPending=null, messageRun=null, messagePending=null;
+const messageFlights=new Set();
 function briefValue(){const value=Object.fromEntries(taskFields.map(k=>[k,$('task-'+k).value]));value.attachments=taskAttachments;return value;}
 function saveTaskDraft(){storage.set('operator-task-draft',JSON.stringify(briefValue()));}
 function openComposer(brief){
@@ -425,7 +426,7 @@ function renderDialogue(value){
     messageRun=key;let draft={};try{draft=JSON.parse(storage.get('operator-message:'+key)||'{}');}catch{}
     $('message-text').value=draft.text||'';$('message-kind').value=draft.kind||'clarification';messagePending=draft.pending||null;$('message-feedback').textContent='';
   }
-  $('message-submit').disabled=!value.management.runs.some(r=>r.key===key);
+  $('message-submit').disabled=messageFlights.has(key)||!value.management.runs.some(r=>r.key===key);
   const brief=$('task-brief');brief.replaceChildren();
   if(value.task_brief){brief.append(node('h3',null,value.task_brief.title),node('p','task-description',value.task_brief.description));}
   else brief.append(node('p','muted',value.project?'Проект: '+value.project+' · Требования закреплены в сохранённом пакете.':'Создайте задачу, чтобы начать работу.'));
@@ -441,11 +442,13 @@ function saveMessageDraft(){if(messageRun)storage.set('operator-message:'+messag
 $('message-form').oninput=saveMessageDraft;
 $('message-form').onsubmit=async event=>{event.preventDefault();const key=messageRun;const text=$('message-text').value,kind=$('message-kind').value;
   if(!messagePending||messagePending.text!==text||messagePending.kind!==kind)messagePending={id:crypto.randomUUID().replaceAll('-',''),text,kind};saveMessageDraft();
-  const payload=messagePending;$('message-submit').disabled=true;$('message-feedback').textContent='Сохраняем вводную…';
-  try{const receipt=await api('/api/messages',payload,key);if(!receipt.saved||receipt.id!==payload.id)throw new Error('Нет подтверждения сохранения.');storage.remove('operator-message:'+key);
-    if(messageRun===key){$('message-text').value='';messagePending=null;$('message-feedback').textContent='Вводная сохранена. Её доставка будет показана в истории.';}await refresh();
+  const payload=messagePending;messageFlights.add(key);$('message-submit').disabled=true;$('message-feedback').textContent='Сохраняем вводную…';
+  try{const receipt=await api('/api/messages',payload,key);if(!receipt.saved||receipt.id!==payload.id)throw new Error('Нет подтверждения сохранения.');let draft={};try{draft=JSON.parse(storage.get('operator-message:'+key)||'{}');}catch{}
+    if(draft.text===payload.text&&draft.kind===payload.kind)storage.remove('operator-message:'+key);
+    else storage.set('operator-message:'+key,JSON.stringify({...draft,pending:null}));
+    if(messageRun===key){if($('message-text').value===payload.text&&$('message-kind').value===payload.kind)$('message-text').value='';messagePending=null;saveMessageDraft();$('message-feedback').textContent='Вводная сохранена. Её доставка будет показана в истории.';}await refresh();
   }catch(error){if(messageRun===key)$('message-feedback').textContent=error.message;}
-  finally{if(messageRun===key)$('message-submit').disabled=false;}
+  finally{messageFlights.delete(key);if(messageRun===key)$('message-submit').disabled=false;}
 };
 refresh();setInterval(()=>{if(!document.hidden)refresh();},3000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh();});
