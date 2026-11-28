@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import sys
+import subprocess
 
 COMMANDS = {'web': 'operator_web.py', 'wizard': 'bootstrap.py',
             'controller': 'controller.py', 'browser-check': 'browser_check.py',
@@ -21,7 +22,15 @@ def main(argv=None):
         print('Unknown command: ' + argv[0], file=sys.stderr)
         return 2
     entry = Path(__file__).resolve().with_name(COMMANDS[argv[0]])
-    os.execv(sys.executable, [sys.executable, str(entry), *argv[1:]])
+    command = [sys.executable, str(entry), *argv[1:]]
+    if sys.platform != 'win32':
+        os.execv(sys.executable, command)
+    child = subprocess.Popen(command)
+    while True:
+        try:
+            return child.wait()
+        except KeyboardInterrupt:
+            continue  # Shared console delivers Ctrl-C to the controller too.
 
 if __name__ == '__main__':
     raise SystemExit(main())
