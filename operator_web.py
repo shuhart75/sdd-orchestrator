@@ -18,7 +18,7 @@ from operator_display import render_question
 from run_status import snapshot, observation_lines, operation_label
 
 ASSETS = Path(__file__).with_name('operator_ui')
-MAX_BODY = 150000
+MAX_BODY = 800000
 
 
 class OperatorServer(ThreadingHTTPServer):
@@ -140,6 +140,16 @@ class OperatorServer(ThreadingHTTPServer):
         view['capabilities']['answer_questions'] = bool(self.config)
         view['capabilities']['manage_controller'] = True
         view['management'] = management
+        from operator_dialogue import view as dialogue_view
+        view['dialogue'] = dialogue_view(self.root, self._snapshot_state) if self.config else []
+        from controller import read
+        brief_path = self.root/'input'/'task-brief.json'
+        view['task_brief'] = read(brief_path) if self.config and brief_path.is_file() else None
+        view['project'] = read(self.config).get('source', '') if self.config else ''
+        if any(item['status'] == 'queued' for item in view['dialogue']):
+            view['run']['ready'] = False
+            view['summary'] = 'Новые вводные ожидают применения'
+            view['run']['pending_inputs'] = True
         view['run']['key'] = self.run_key()
         view['run']['name'] = self.root.name if self.config else 'Запуск не выбран'
         view['run']['log_path'] = str(self.root/'logs'/'controller.log')
@@ -229,7 +239,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.authorized(api=True, mutation=True):
             return
-        if self.path not in ('/api/answers', '/api/actions', '/api/wizard/reply', '/api/wizard/cancel', '/api/select'):
+        if self.path not in ('/api/answers', '/api/actions', '/api/wizard/reply', '/api/wizard/cancel', '/api/select', '/api/messages'):
             self.json(404, {'error': 'Команда не поддерживается.'})
             return
         try:
@@ -244,7 +254,12 @@ class Handler(BaseHTTPRequestHandler):
             with self.server.state_lock:
                 if self.path != '/api/answers':
                     try:
-                        if self.path == '/api/actions':
+                        if self.path == '/api/messages':
+                            if not self.server.config or self.headers.get('X-Operator-Run') != self.server.run_key():
+                                raise ValueError('Выбранный запуск изменился. Сообщение осталось в форме.')
+                            from operator_dialogue import submit
+                            result = submit(self.server.root, payload)
+                        elif self.path == '/api/actions':
                             result = self.server.actions.submit(self.server.config, payload)
                         elif self.path == '/api/wizard/reply':
                             result = self.server.actions.reply(payload)

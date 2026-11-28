@@ -1,12 +1,12 @@
 <!doctype html>
 <html lang="ru">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>GigaCode · Работа</title><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>SDD Orchestrator · Работа</title><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head>
 <body>
 <div class="shell">
   <aside class="sidebar">
-    <a class="brand" href="#overview"><span class="brand-mark">G</span><span>GigaCode <small>Рабочий контур</small></span></a>
+    <a class="brand" href="#overview"><span class="brand-mark">G</span><span>SDD <small>Orchestrator</small></span></a>
     <div class="sidebar-label">ТЕКУЩИЙ ЗАПУСК</div><div id="run-name" class="run-name">Подключение…</div>
-    <nav aria-label="Разделы"><a href="#overview" class="nav-link">Обзор <span>01</span></a><a href="#sessions" class="nav-link">Сессии <span id="nav-sessions">—</span></a><a href="#questions" class="nav-link">Вопросы <span id="nav-questions">—</span></a><a href="#observers" class="nav-link">Аудиторы <span>04</span></a><a href="#history" class="nav-link">История ответов <span>05</span></a></nav>
+    <nav aria-label="Разделы"><a href="#dialogue" class="nav-link">Задача и вводные</a><a href="#overview" class="nav-link">Обзор <span>01</span></a><a href="#sessions" class="nav-link">Сессии <span id="nav-sessions">—</span></a><a href="#questions" class="nav-link">Вопросы <span id="nav-questions">—</span></a><a href="#observers" class="nav-link">Аудиторы <span>04</span></a><a href="#history" class="nav-link">История ответов <span>05</span></a></nav>
     <div class="sidebar-bottom"><span class="dot" id="connection-dot"></span><span id="connection">Нет данных</span><p>Локальный интерфейс<br>GigaCode SDD</p><details><summary>О заимствованиях</summary><p>Логика внимания и подход к строкам сессий адаптированы из Orca. Copyright © 2026 Lovecast Inc. MIT.</p></details></div>
   </aside>
   <main id="overview">
@@ -28,6 +28,34 @@
       <div id="control-confirm" class="question-card" hidden></div>
       <div id="wizard" aria-live="polite"></div>
       <details class="operation-history"><summary>Операции управления</summary><div id="operation-list"></div></details>
+    </section>
+    <section id="task-composer" class="panel" hidden>
+      <div class="section-heading"><h2>Новая задача</h2><button id="task-close" class="button secondary" type="button">Свернуть</button></div>
+      <p class="muted">Опишите результат. Система подготовит план и запросит его принятие до начала выполнения. Черновик сохраняется в этой вкладке.</p>
+      <form id="task-form" class="composer">
+        <label>Папка проекта на сервере<input id="task-project" required placeholder="/Users/имя/work/project" maxlength="4096"></label>
+        <label>Название задачи<input id="task-title" required maxlength="200" placeholder="Что нужно сделать"></label>
+        <label>Желаемый результат<textarea id="task-description" required rows="5" maxlength="20000"></textarea></label>
+        <details><summary>Критерии, ограничения и материалы</summary>
+          <label>Критерии готовности, по одному на строку<textarea id="task-criteria" rows="3" maxlength="20000"></textarea></label>
+          <label>Ограничения<textarea id="task-constraints" rows="2" maxlength="20000"></textarea></label>
+          <label>Ссылки и пояснения к материалам<textarea id="task-references" rows="2" maxlength="20000"></textarea></label>
+          <label>Текстовые файлы (до 10 файлов, суммарно 100 КБ)<input id="task-files" type="file" multiple accept=".txt,.md,.json,.csv,.yaml,.yml"></label>
+          <p id="task-files-note" class="muted"></p>
+        </details>
+        <div class="question-actions"><button id="task-submit" class="button" type="submit">Подготовить план</button><button id="task-legacy" class="button secondary" type="button">Выбрать готовый пакет требований</button></div>
+        <p id="task-feedback" role="status"></p>
+      </form>
+    </section>
+    <section id="dialogue" class="panel" aria-labelledby="dialogue-title">
+      <div class="section-heading"><h2 id="dialogue-title">Задача и дополнительные вводные</h2></div>
+      <div id="task-brief"></div><div id="dialogue-history" aria-live="polite"></div>
+      <form id="message-form" class="composer">
+        <label>Что нужно учесть?<textarea id="message-text" required rows="3" maxlength="20000" placeholder="Уточнение, замечание, ссылка или дополнительный контекст"></textarea></label>
+        <label>Как это влияет на работу?<select id="message-kind"><option value="clarification">Уточнение в рамках текущей задачи</option><option value="scope">Изменение ожидаемого результата</option></select></label>
+        <p class="muted">Уточнение попадёт в следующие сессии после завершения текущих операций. Изменение результата сохранится как предложение новой постановки и потребует принятия нового плана.</p>
+        <button id="message-submit" class="button" type="submit">Отправить вводную</button><p id="message-feedback" role="status"></p>
+      </form>
     </section>
     <div id="connection-error" class="banner danger" role="alert" hidden></div>
     <section class="status-banner" aria-labelledby="status-heading"><div><span class="eyebrow" id="status-kicker">СОСТОЯНИЕ ЗАПУСКА</span><h2 id="status-heading">Подключаемся к контроллеру</h2><p id="status-description" class="muted">Считываем сохранённое состояние.</p></div><a href="#questions" id="answer-shortcut" class="button" hidden>Перейти к вопросам ↗</a></section>

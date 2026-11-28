@@ -47,3 +47,19 @@
 Компоненты React зависят от RPC, навигации и UI-библиотеки Orca, поэтому взаимодействия
 реализованы на DOM API без переноса этой цепочки зависимостей. CSS, HTTP API,
 формы вопросов и интеграция mailbox написаны для GigaCode SDD.
+
+
+## Постановка задач и очередь вводных
+
+При разработке веб-постановки и журнала вводных изучен коммит Orca
+`eabe54cfc3cf1eb688aa14afd93b44eddfae41b8`:
+
+- `src/renderer/src/hooks/composer-state/composer-submit-orchestration.ts`;
+- `src/shared/agent-session/requests/agent-session-queued-message-wire.ts`;
+- `src/main/native-chat/agent-session-journal/queued-messages/journal-queue-failure-policy.ts`.
+
+Адаптированы принципы сохранения черновика, отдельной подготовки задачи,
+постоянного номера отправки и различения очереди, доставки и результата.
+Реализация в `operator_task.py`, `operator_dialogue.py` и `operator_ui/`
+написана для протокола нашего контроллера на Python и обычном DOM.
+TypeScript-компоненты, Electron и зависимости Orca не переносились.

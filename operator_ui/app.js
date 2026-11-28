@@ -19,10 +19,10 @@ const date = stamp => typeof stamp==='number' ? new Date(stamp*1000).toLocaleStr
 function toast(text) {$('toast').textContent=text;$('toast').hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('toast').hidden=true,7000);}
 async function api(path, body, runKey) {
   const headers={Authorization:'Bearer '+token}; const options={headers,cache:'no-store'};
-  if(path==='/api/answers')headers['X-Operator-Run']=runKey||latest?.run.key||'';
+  if(path==='/api/answers'||path==='/api/messages')headers['X-Operator-Run']=runKey||latest?.run.key||'';
   if(body!==undefined){options.method='POST';headers['Content-Type']='application/json';options.body=JSON.stringify(body);}
   const response=await fetch(path,options); const value=await response.json();
-  if(!response.ok) throw new Error(value.error || 'Не удалось выполнить запрос.');
+  if(!response.ok){const error=new Error(value.error || 'Не удалось выполнить запрос.');error.status=response.status;throw error;}
   return value;
 }
 function renderSummary(value) {
@@ -53,6 +53,7 @@ function renderSummary(value) {
   $('status-description').textContent=run.ready?'Все задачи и итоговая приёмка завершены.':
     run.accepted_tasks===run.total_tasks&&run.total_tasks?`Все ${run.total_tasks} задач приняты. ${uncertain?'Текущее исполнение итоговой приёмки не подтверждено.':finalStage?.status==='running'?'Идёт итоговая приёмка результата.':finalStage?.status==='done'?'Итоговая приёмка пройдена, ожидается подтверждение готовности.':'Итоговая приёмка: '+label(finalStage?.status)+'.'}`:
     run.requires_resume?'Контроллер остановлен. Продолжите работу через мастер выше.':'Подробности текущей работы показаны в этапах и сессиях ниже.';
+  if(run.pending_inputs)$('status-description').textContent=run.requires_resume?'Вводные сохранены. Продолжите запуск, чтобы применить их и проверить результат.':'Вводные сохранены. Контроллер применит их после завершения текущих операций.';
   document.querySelector('.status-banner').classList.toggle('attention',Boolean(count||uncertain||run.attention.requires_action||run.status==='interrupted'));
   if(!run.ready&&run.accepted_tasks===run.total_tasks&&run.total_tasks){$('remaining').textContent='Итоговая приёмка';$('remaining-note').textContent=label(finalStage?.status);}
   $('answer-shortcut').hidden=!count;
@@ -337,6 +338,7 @@ function renderDiagnostics(m){
   }else if(requested?.id===op.id)storage.remove('operator-diagnostic-download');
 }
 function renderManagement(value){
+  renderDialogue(value);
   const m=value.management;if(!m)return;const runtime=m.runtime;
   const startup=$('startup-result'), attempt=m.startup;
   startup.replaceChildren();startup.hidden=!attempt||runtime.active||!['queued','running','waiting','failed'].includes(attempt.status);
@@ -382,10 +384,68 @@ function renderManagement(value){
   form.onsubmit=async event=>{event.preventDefault();submit.disabled=true;cancel.disabled=true;choices.disabled=true;if(input)input.disabled=true;try{await api('/api/wizard/reply',{operation:op.id,question:q.id,value:valueOf()});storage.remove(draftKey);message.textContent='Ответ сохранён. Мастер продолжает работу.';await refresh();}catch(error){message.textContent=error.message;submit.disabled=false;cancel.disabled=false;choices.disabled=false;if(input)input.disabled=false;}};
   cancel.onclick=async()=>{try{await api('/api/wizard/cancel',{operation:op.id});await refresh();}catch(error){message.textContent=error.message;}};
 }
-for(const action of Object.keys(actionNames))$('action-'+action).onclick=()=>chooseAction(action);
+for(const action of Object.keys(actionNames))$('action-'+action).onclick=()=>action==='new'?openComposer():chooseAction(action);
 $('run-picker').onchange=async event=>{try{await api('/api/select',{key:event.target.value});await refresh();}catch(error){toast(error.message);}};
 try{const pending=JSON.parse(storage.get('operator-pending-action')||'null');if(pending)showRetry(pending);}catch{}
 $('refresh').onclick=refresh;
 $('show-log').onclick=async()=>{const button=$('show-log');button.disabled=true;try{const result=await api('/api/log');$('log').textContent=result.text;$('log').hidden=false;$('log-note').textContent=result.truncated?'Показаны последние 64 КБ. Полный журнал находится по пути выше.':'Последние записи журнала.';}catch(error){$('log-note').textContent=error.message;}finally{button.disabled=false;}};
+const taskFields=['project','title','description','criteria','constraints','references'];
+let taskAttachments=[], taskPending=null, messageRun=null, messagePending=null;
+function briefValue(){const value=Object.fromEntries(taskFields.map(k=>[k,$('task-'+k).value]));value.attachments=taskAttachments;return value;}
+function saveTaskDraft(){storage.set('operator-task-draft',JSON.stringify(briefValue()));}
+function openComposer(brief){
+  $('task-composer').hidden=false;
+  if(brief){for(const k of taskFields)$('task-'+k).value=brief[k]||'';taskAttachments=brief.attachments||[];saveTaskDraft();}
+  else if(!$('task-project').value)$('task-project').value=latest?.project||'';
+  $('task-files-note').textContent=taskAttachments.map(f=>f.name).join(', ');
+  $('task-composer').scrollIntoView({behavior:'smooth',block:'start'});$('task-title').focus();
+}
+try{const draft=JSON.parse(storage.get('operator-task-draft')||'null');if(draft){for(const k of taskFields)$('task-'+k).value=draft[k]||'';taskAttachments=draft.attachments||[];}}catch{}
+$('task-close').onclick=()=>{$('task-composer').hidden=true;};
+$('task-legacy').onclick=()=>chooseAction('new');
+$('task-form').oninput=saveTaskDraft;
+$('task-files').onchange=async event=>{try{
+  const files=[...event.target.files];if(files.length>10||files.reduce((n,f)=>n+f.size,0)>100000)throw new Error('Можно приложить до 10 файлов, суммарно 100 КБ.');
+  const decoder=new TextDecoder('utf-8',{fatal:true});const attachments=[];
+  for(const file of files){const text=decoder.decode(await file.arrayBuffer());if(text.includes('\0'))throw new Error('Нужны текстовые файлы UTF-8.');attachments.push({name:file.name,text});}
+  taskAttachments=attachments;saveTaskDraft();$('task-files-note').textContent=files.map(f=>f.name).join(', ');
+}catch(error){$('task-feedback').textContent=error.message;}};
+$('task-form').onsubmit=async event=>{event.preventDefault();if(!latest)return;
+  const button=$('task-submit');button.disabled=true;$('task-feedback').textContent='Сохраняем постановку…';const brief=briefValue();
+  if(!taskPending||JSON.stringify(taskPending.brief)!==JSON.stringify(brief))taskPending={id:crypto.randomUUID().replaceAll('-',''),action:'new',revision:latest.management.revision,brief};
+  storage.set('operator-task-pending',JSON.stringify(taskPending));
+  try{await api('/api/actions',taskPending);$('task-feedback').textContent='Постановка сохранена. Подготовка и вопросы появятся в разделе управления работой.';taskPending=null;storage.remove('operator-task-pending');await refresh();$('wizard').scrollIntoView({behavior:'smooth'});}
+  catch(error){if(error.status===409){taskPending=null;storage.remove('operator-task-pending');await refresh();}$('task-feedback').textContent=error.message+' Черновик сохранён.';}
+  finally{button.disabled=false;}
+};
+try{taskPending=JSON.parse(storage.get('operator-task-pending')||'null');}catch{}
+function renderDialogue(value){
+  const key=value.run.key;
+  if(messageRun!==key){
+    messageRun=key;let draft={};try{draft=JSON.parse(storage.get('operator-message:'+key)||'{}');}catch{}
+    $('message-text').value=draft.text||'';$('message-kind').value=draft.kind||'clarification';messagePending=draft.pending||null;$('message-feedback').textContent='';
+  }
+  $('message-submit').disabled=!value.management.runs.some(r=>r.key===key);
+  const brief=$('task-brief');brief.replaceChildren();
+  if(value.task_brief){brief.append(node('h3',null,value.task_brief.title),node('p','task-description',value.task_brief.description));}
+  else brief.append(node('p','muted',value.project?'Проект: '+value.project+' · Требования закреплены в сохранённом пакете.':'Создайте задачу, чтобы начать работу.'));
+  const list=$('dialogue-history');const signature=JSON.stringify(value.dialogue||[]);if(list.dataset.signature===signature)return;list.dataset.signature=signature;list.replaceChildren();
+  const names={queued:'Сохранено · ожидает применения',bound:'Принято контроллером · ожидает сессии',delivered:'Передано в сессию · результат ещё не проверен',verified:'Результат проверен с учётом вводной','needs-revision':'Сохранено · нужен новый план'};
+  for(const item of value.dialogue||[]){const card=node('article','message-card');card.append(node('span','tag',names[item.status]||item.status),node('p',null,item.text),node('p','muted',date(item.created_at)));
+    if(item.deliveries.length)card.append(node('p','muted','Сессии: '+[...new Set(item.deliveries.map(d=>d.task+' · '+d.role))].join(', ')));
+    if(item.kind==='scope'){const button=node('button','button secondary','Подготовить новую постановку');button.type='button';button.onclick=()=>{const base=value.task_brief||{project:value.project,title:'Уточнённая задача',description:'',criteria:'',constraints:'',references:'',attachments:[]};openComposer({...base,description:base.description+'\n\nИзменение ожидаемого результата:\n'+item.text});};card.append(button);}
+    list.append(card);
+  }
+}
+function saveMessageDraft(){if(messageRun)storage.set('operator-message:'+messageRun,JSON.stringify({text:$('message-text').value,kind:$('message-kind').value,pending:messagePending}));}
+$('message-form').oninput=saveMessageDraft;
+$('message-form').onsubmit=async event=>{event.preventDefault();const key=messageRun;const text=$('message-text').value,kind=$('message-kind').value;
+  if(!messagePending||messagePending.text!==text||messagePending.kind!==kind)messagePending={id:crypto.randomUUID().replaceAll('-',''),text,kind};saveMessageDraft();
+  const payload=messagePending;$('message-submit').disabled=true;$('message-feedback').textContent='Сохраняем вводную…';
+  try{const receipt=await api('/api/messages',payload,key);if(!receipt.saved||receipt.id!==payload.id)throw new Error('Нет подтверждения сохранения.');storage.remove('operator-message:'+key);
+    if(messageRun===key){$('message-text').value='';messagePending=null;$('message-feedback').textContent='Вводная сохранена. Её доставка будет показана в истории.';}await refresh();
+  }catch(error){if(messageRun===key)$('message-feedback').textContent=error.message;}
+  finally{if(messageRun===key)$('message-submit').disabled=false;}
+};
 refresh();setInterval(()=>{if(!document.hidden)refresh();},3000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh();});

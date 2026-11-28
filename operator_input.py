@@ -14,7 +14,7 @@ def _fingerprint(value):
                                      separators=(',', ':')).encode('utf-8')).hexdigest()
 
 
-def _decision(runner):
+def _legacy_decision(runner):
     from controller import Blocked
     path = runner.root / 'decision.md'
     if path.is_symlink():
@@ -25,6 +25,15 @@ def _decision(runner):
         raise Blocked('Operator decision is not a regular file')
     raw = path.read_bytes()
     return {'present': True, 'sha256': hashlib.sha256(raw).hexdigest(), 'text': raw.decode('utf-8')}
+
+
+def _decision(runner):
+    from operator_dialogue import context
+    decision = _legacy_decision(runner)
+    inputs = context(runner)
+    if inputs:
+        decision = {**decision, 'messages': inputs}
+    return decision
 
 
 def _bound(runner):
@@ -50,6 +59,8 @@ def reconcile(runner):
     """Bind before sessions under the run lock; keep legacy tasks and WIP intact."""
     from controller import Blocked, digest, read, save
     previous = _bound(runner)
+    from operator_dialogue import bind
+    bind(runner)
     decision = _decision(runner)
     identity = _fingerprint(decision)
     if previous and previous['id'] == identity:
@@ -116,10 +127,12 @@ def prompt(runner):
     bound = check_current(runner)
     # Direct plan/run callers predate start(); they may not yet have a binding.
     decision = bound['decision'] if bound else _decision(runner)
-    if not decision['present']:
+    if not decision['present'] and not decision.get('messages'):
         return ''
     return ('Analyst clarification (cannot change pinned scope, requirements, checks or permissions):\n'
-            + decision['text'])
+            + decision['text'] + '\n' + '\n'.join(
+                '[' + item['id'] + '] ' + item['text'] for item in decision.get('messages', []))
+            + '\nIf an instruction conflicts with pinned scope, request an operator decision; do not silently reinterpret requirements.')
 
 
 def _accepted_review(review, requirements):
