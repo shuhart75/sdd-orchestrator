@@ -1,12 +1,16 @@
 """Bounded, restartable plan review by independent model sessions."""
 import hashlib
 import json
+import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 import re
 import threading
 import time
+from logging_setup import setup_logger
 from recovery_policy import decide as recovery_decision, retry_at, wait_until, transport_cause
+
+logger = None  # Initialized on first use
 
 _LEDGER_LOCK = threading.RLock()
 _REVIEW_LOCKS = {}
@@ -36,6 +40,11 @@ def validate_result(root, result, expected, requirements, model=None, prior=None
     reported = {e['model'] for e in records if e.get('type') == 'system' and e.get('subtype') == 'init'
                 and isinstance(e.get('model'), str)}
     if model and reported != {model}:
+        global logger
+        if logger is None:
+            logger = setup_logger(__name__, root / 'logs')
+        logger.error('Review protocol error: model=%s reason=model_identity_mismatch reported=%s',
+                    model, reported)
         raise plan_review.ProtocolError('Requested reviewer model was not confirmed by CLI metadata')
     allowed = {'Tool ' + result.get('tool_calls', {}).get(call, 'unknown') + ' (' + call + ') returned an error'
                for call in audit['no_data_calls'] + audit.get('recoverable_error_calls', [])}

@@ -1,8 +1,12 @@
 """New runtime code gets a bounded retry budget without erasing saved work."""
 import hashlib
 import json
+import logging
 import re
 from pathlib import Path
+from logging_setup import get_logger
+
+logger = None  # Initialized on first use
 
 
 def runtime_revision():
@@ -42,12 +46,26 @@ def runtime_revision():
 
 def renew(state, defaults, revision):
     """Archive counters only; callers keep safety/external gates and receipts."""
+    global logger
+    if logger is None:
+        logger = get_logger(__name__)
+
     if state.get('runtime_revision') == revision:
         return False
-    if any(state.get(key, default) != default for key, default in defaults.items()):
+
+    old_revision = state.get('runtime_revision', 'legacy')
+    counters_changed = any(state.get(key, default) != default for key, default in defaults.items())
+
+    if counters_changed:
         state.setdefault('budget_history', []).append({
-            'runtime_revision': state.get('runtime_revision', 'legacy'),
+            'runtime_revision': old_revision,
             'counters': {key: state.get(key) for key in defaults}})
+        logger.info('Budget renewed: old_revision=%s new_revision=%s counters_archived=%s',
+                   old_revision[:12], revision[:12], list(defaults.keys()))
+    else:
+        logger.debug('Budget revision updated: old_revision=%s new_revision=%s no_counter_changes',
+                    old_revision[:12], revision[:12])
+
     state.update(defaults)
     state['runtime_revision'] = revision
     return True

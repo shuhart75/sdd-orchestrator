@@ -2,13 +2,17 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
+import logging
 from pathlib import Path
 import threading
 import uuid
 
+from logging_setup import setup_logger
 from workspace import clone_snapshot, snapshot, git
 import review_cycle
 from retry_budget import renew, runtime_revision
+
+logger = None  # Initialized on first use
 
 
 class StopAny:
@@ -74,6 +78,13 @@ def correction(error):
 
 
 def generate(runner, model, prompt, previous, feedback, folder):
+    global logger
+    if logger is None:
+        logger = setup_logger(__name__, runner.root / 'logs')
+
+    logger.info('Plan generation started: model=%s has_previous=%s has_feedback=%s',
+                model, bool(previous), bool(feedback))
+
     from transport import review_feedback_usable
     from controller import (Blocked, Interrupted, RetryableSessionError, digest, read, save,
                             parse_json, validate_plan)
@@ -84,14 +95,18 @@ def generate(runner, model, prompt, previous, feedback, folder):
     if state.get('status') == 'complete':
         path = Path(state['candidate'])
         if digest(path) != state['sha256']:
+            logger.error('Plan recovery failed: model=%s reason=candidate_changed', model)
             raise Blocked('Saved alternative plan changed')
         # Model identity and read-only session integrity were verified before receipt.
         result = state['result']
         if digest(result['events_path']) != state['events_sha256']:
+            logger.error('Plan recovery failed: model=%s reason=events_changed', model)
             raise Blocked('Saved planner events changed')
         if snapshot(Path(state['workspace']), normalize_settings=True) != state['workspace_snapshot']:
+            logger.error('Plan recovery failed: model=%s reason=workspace_changed', model)
             raise Blocked('Saved planner workspace changed')
         verify_model(result, model)
+        logger.info('Plan recovered from checkpoint: model=%s', model)
         return path
     if renew(state, {'failures': 0}, runtime_revision()):
         save(checkpoint, state)
