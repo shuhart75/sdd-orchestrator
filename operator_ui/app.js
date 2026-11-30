@@ -151,29 +151,194 @@ function renderRoute(value) {
     item.append(body);list.append(item);
   }
 }
+// Orca pattern: Determine session health and urgency
+function sessionHealth(op) {
+  const health = { indicator: 'active', tooltip: 'Сессия активна', urgency: 'normal' };
+
+  if (!op.current) {
+    health.indicator = 'stale';
+    health.tooltip = 'Последнее наблюдение, не текущая сессия';
+    return health;
+  }
+
+  const remaining = op.timeout_seconds - op.idle_seconds;
+  const urgencyRatio = remaining / op.timeout_seconds;
+
+  if (urgencyRatio < 0) {
+    health.indicator = 'attention';
+    health.urgency = 'critical';
+    health.tooltip = 'Превышен лимит ожидания';
+  } else if (urgencyRatio < 0.2) {
+    health.indicator = 'attention';
+    health.urgency = 'critical';
+    health.tooltip = `${duration(remaining)} до таймаута`;
+  } else if (urgencyRatio < 0.4) {
+    health.indicator = 'attention';
+    health.urgency = 'warning';
+    health.tooltip = `${duration(remaining)} до таймаута`;
+  }
+
+  // Check for errors
+  if (op.activity?.errors?.length || op.errors?.length) {
+    health.indicator = 'attention';
+    health.urgency = 'critical';
+    health.tooltip = 'Есть ошибки в сессии';
+  }
+
+  return health;
+}
+
+// Orca pattern: Group sessions by attention state
+function groupSessionsByAttention(operations) {
+  const groups = { attention: [], work: [], settled: [] };
+
+  for (const op of operations) {
+    const health = sessionHealth(op);
+    if (health.indicator === 'stale') {
+      groups.settled.push(op);
+    } else if (health.indicator === 'attention') {
+      groups.attention.push(op);
+    } else {
+      groups.work.push(op);
+    }
+  }
+
+  return groups;
+}
+
 function renderSessions(value){
-  const list=$('session-list'); const opened=new Set([...list.querySelectorAll('details[open]')].map(n=>n.dataset.key));list.replaceChildren();
+  const list=$('session-list');
+  const opened=new Set([...list.querySelectorAll('details[open]')].map(n=>n.dataset.key));
+  list.replaceChildren();
+
   const ops=value.execution.operations;
   $('sessions-summary').textContent=ops.some(op=>!op.current)?'СОХРАНЁННЫЙ СНИМОК':'ТЕКУЩИЕ';
-  if(!ops.length){list.append(node('p','empty',value.run.requires_resume?'Сессии контроллера остановлены. Состояние служб проверяется отдельно.':'Активных сессий в последнем снимке нет.'));return;}
-  // Orca crew rows group attention/work before settled rows; keep stale observations distinct.
-  const ordered=[...ops].sort((a,b)=>Number(b.current)-Number(a.current)||Number(a.purpose==='observation')-Number(b.purpose==='observation'));
-  for(const [index,op] of ordered.entries()){
-    const row=node('article','session-row'); const header=node('div','session-header');
-    header.append(node('span','session-name',op.model||op.title||'Операция'),node('span','elapsed',duration(op.elapsed_seconds)));
-    row.append(header,node('div','session-detail',op.label||op.title||phases[op.stage]||''));
-    if(!op.current)row.append(node('div','session-detail','Последнее наблюдение, не текущая сессия'));
-    const details=node('details');details.dataset.key=[op.task_id,op.model,op.phase,op.purpose,index].join(':');details.open=opened.has(details.dataset.key);
-    details.append(node('summary',null,'Подробности'),node('p','session-detail',`Без новых событий: ${duration(op.idle_seconds)} · Лимит: ${duration(op.timeout_seconds)}`));
-    const activity=op.activity||{};
-    details.append(node('p','context',op.task_id==='integration'?'Цель: проверить весь собранный результат по требованиям, устранить межкомпонентные дефекты и пройти независимое ревью.':'Этап: '+(op.phase||op.stage||op.title||'не указан')));
-    if(Number.isFinite(activity.tool_calls))details.append(node('p','session-detail',`Вызовов инструментов: ${activity.tool_calls}; ответов: ${activity.tool_results}; ожидают ответа: ${activity.pending_calls}.`));
-    for(const action of activity.pending_actions||[])details.append(node('p','context','Ожидается результат: '+action));
-    if(!(activity.recent_events||[]).length)details.append(node('p','muted','Подробные события этой сессии ещё не получены. По одному времени работы нельзя определить, что делает модель.'));
-    for(const event of activity.recent_events||[])details.append(node('p','context',date(event.at)+' · '+event.action+' · '+event.outcome));
-    details.append(node('p','muted','События показывают действия, но не подтверждают прохождение проверок.'));
-    row.append(details);list.append(row);
+
+  if(!ops.length){
+    list.append(node('p','empty',value.run.requires_resume?'Сессии контроллера остановлены. Состояние служб проверяется отдельно.':'Активных сессий в последнем снимке нет.'));
+    return;
   }
+
+  // Orca pattern: Group by attention state
+  const groups = groupSessionsByAttention(ops);
+
+  // Render attention group first (highest priority)
+  if (groups.attention.length) {
+    const header = node('div', 'session-group-header attention');
+    header.append(
+      node('span', 'session-group-icon', '⚠'),
+      node('span', 'session-group-title', 'Requires Attention'),
+      node('span', 'session-group-count', String(groups.attention.length))
+    );
+    list.append(header);
+
+    for (const [index, op] of groups.attention.entries()) {
+      list.append(renderSessionRow(op, index, opened));
+    }
+  }
+
+  // Render active work
+  if (groups.work.length) {
+    const header = node('div', 'session-group-header work');
+    header.append(
+      node('span', 'session-group-icon', '▶'),
+      node('span', 'session-group-title', 'Active Work'),
+      node('span', 'session-group-count', String(groups.work.length))
+    );
+    list.append(header);
+
+    for (const [index, op] of groups.work.entries()) {
+      list.append(renderSessionRow(op, index + groups.attention.length, opened));
+    }
+  }
+
+  // Render settled (collapsed by default for cleaner view)
+  if (groups.settled.length) {
+    const disclosure = node('details', 'session-group-disclosure');
+    const summary = node('summary', 'session-group-header settled');
+    summary.append(
+      node('span', 'session-group-icon', '○'),
+      node('span', 'session-group-title', 'Recent Observations'),
+      node('span', 'session-group-count', String(groups.settled.length))
+    );
+    disclosure.append(summary);
+
+    for (const [index, op] of groups.settled.entries()) {
+      disclosure.append(renderSessionRow(op, index + groups.attention.length + groups.work.length, opened));
+    }
+
+    list.append(disclosure);
+  }
+}
+
+// Orca pattern: Render individual session row with health indicators
+function renderSessionRow(op, index, opened) {
+  const row = node('article', 'session-row');
+  const header = node('div', 'session-header');
+  const health = sessionHealth(op);
+
+  // Add status indicator
+  const indicator = node('span', 'session-status-indicator ' + health.indicator);
+  indicator.title = health.tooltip;
+
+  // Add elapsed time with urgency styling
+  const elapsedSpan = node('span', 'elapsed', duration(op.elapsed_seconds));
+  if (health.urgency === 'critical') elapsedSpan.classList.add('elapsed-critical');
+  else if (health.urgency === 'warning') elapsedSpan.classList.add('elapsed-warning');
+
+  header.append(
+    indicator,
+    node('span', 'session-name', op.model || op.title || 'Операция'),
+    elapsedSpan
+  );
+
+  row.append(header, node('div', 'session-detail', op.label || op.title || phases[op.stage] || ''));
+
+  if (!op.current) {
+    row.append(node('div', 'session-detail', 'Последнее наблюдение, не текущая сессия'));
+  }
+
+  const details = node('details');
+  details.dataset.key = [op.task_id, op.model, op.phase, op.purpose, index].join(':');
+  details.open = opened.has(details.dataset.key);
+
+  details.append(
+    node('summary', null, 'Подробности'),
+    node('p', 'session-detail', `Без новых событий: ${duration(op.idle_seconds)} · Лимит: ${duration(op.timeout_seconds)}`)
+  );
+
+  const activity = op.activity || {};
+  details.append(
+    node('p', 'context', op.task_id === 'integration'
+      ? 'Цель: проверить весь собранный результат по требованиям, устранить межкомпонентные дефекты и пройти независимое ревью.'
+      : 'Этап: ' + (op.phase || op.stage || op.title || 'не указан')
+    )
+  );
+
+  if (Number.isFinite(activity.tool_calls)) {
+    details.append(node('p', 'session-detail',
+      `Вызовов инструментов: ${activity.tool_calls}; ответов: ${activity.tool_results}; ожидают ответа: ${activity.pending_calls}.`
+    ));
+  }
+
+  for (const action of activity.pending_actions || []) {
+    details.append(node('p', 'context', 'Ожидается результат: ' + action));
+  }
+
+  if (!(activity.recent_events || []).length) {
+    details.append(node('p', 'muted',
+      'Подробные события этой сессии ещё не получены. По одному времени работы нельзя определить, что делает модель.'
+    ));
+  }
+
+  for (const event of activity.recent_events || []) {
+    details.append(node('p', 'context', date(event.at) + ' · ' + event.action + ' · ' + event.outcome));
+  }
+
+  details.append(node('p', 'muted', 'События показывают действия, но не подтверждают прохождение проверок.'));
+
+  row.append(details);
+  return row;
 }
 function renderObservers(value){
   const list=$('observer-list');
@@ -263,11 +428,50 @@ function renderAnswers(value){
   for(const q of value.answers){const item=node('details','answer-item');item.dataset.id=q.id;item.open=opened.has(q.id);item.append(node('summary',null,q.question),node('p','answer-text',q.answer.text));if(q.answer.explanation)item.append(node('p','context',q.answer.explanation));item.append(node('p','answer-meta','Сохранён '+date(q.answer.answered_at)));list.append(item);}
 }
 async function refresh(){
-  if(refreshing)return;refreshing=true;$('refresh').disabled=true;
-  try{const next=await api('/api/state');if(latest&&latest.run.key!==next.run.key){cards.clear();$('question-list').replaceChildren();}latest=next;renderManagement(latest);renderSummary(latest);renderRecovery(latest);renderRoute(latest);renderSessions(latest);renderObservers(latest);renderQuestions(latest);renderAnswers(latest);
-    $('connection-error').hidden=true;$('connection').textContent='Подключено';$('connection-dot').classList.add('connected');$('updated').textContent='Получено '+new Date().toLocaleTimeString('ru-RU');
-  }catch(error){$('connection-error').hidden=false;$('connection-error').textContent=error.message+' Данные на экране не обновляются.';$('connection').textContent='Нет связи';$('connection-dot').classList.remove('connected');}
-  finally{refreshing=false;$('refresh').disabled=false;}
+  if(refreshing)return;
+  refreshing=true;
+  $('refresh').disabled=true;
+
+  // Show loading state if request takes >200ms
+  const loadingTimeout = setTimeout(() => {
+    $('connection-dot').classList.add('loading');
+  }, 200);
+
+  try{
+    const next=await api('/api/state');
+    clearTimeout(loadingTimeout);
+
+    if(latest&&latest.run.key!==next.run.key){
+      cards.clear();
+      $('question-list').replaceChildren();
+    }
+
+    latest=next;
+    renderManagement(latest);
+    renderSummary(latest);
+    renderRecovery(latest);
+    renderRoute(latest);
+    renderSessions(latest);
+    renderObservers(latest);
+    renderQuestions(latest);
+    renderAnswers(latest);
+
+    $('connection-error').hidden=true;
+    $('connection').textContent='Подключено';
+    $('connection-dot').classList.add('connected');
+    $('connection-dot').classList.remove('loading');
+    $('updated').textContent='Получено '+new Date().toLocaleTimeString('ru-RU');
+  }catch(error){
+    clearTimeout(loadingTimeout);
+    $('connection-error').hidden=false;
+    $('connection-error').textContent=error.message+' Данные на экране не обновляются.';
+    $('connection').textContent='Нет связи';
+    $('connection-dot').classList.remove('connected', 'loading');
+  }
+  finally{
+    refreshing=false;
+    $('refresh').disabled=false;
+  }
 }
 const actionNames={resume:'Продолжение работы',new:'Новая работа',stop:'Остановка',restart:'Перезапуск',diagnostics:'Диагностика',export:'Экспорт результата'};
 const operationStates={queued:'В очереди',running:'Выполняется',waiting:'Нужен ответ в мастере',succeeded:'Операция завершена',failed:'Не выполнено',stopped:'Работа остановлена'};
