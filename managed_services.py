@@ -66,7 +66,6 @@ def manifest(root, paths):
                 raise ValueError(f'Service artifact is a broken or invalid symlink: {name}') from exc
         files = [target] if target.is_file() else list(target.rglob('*'))
         for path in files:
-        for path in files:
             if path.is_symlink():
                 raise ValueError('Service artifacts must not contain symlinks')
             if path.is_file():
