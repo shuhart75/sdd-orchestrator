@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from contextlib import contextmanager
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path, PureWindowsPath
 import re
@@ -15,6 +16,7 @@ import threading
 import time
 import uuid
 
+from logging_setup import setup_logger
 from policy import prepare_permissions, nexus_environment, audit_dependency_sources, make_policy_prompt
 from transport import run_session, finish_process, preflight_session_ok, review_feedback_usable, review_diagnostic_errors
 from evidence import bind_quote
@@ -264,9 +266,14 @@ class Runner:
         self.services = managed_services.Manager(self)
         import dynamic_scope
         self.scopes = dynamic_scope.Manager(self)
+        self.logger = setup_logger(__name__, self.root / 'logs')
+        self.logger.info('Controller initialized: run=%s status=%s',
+                        self.root.name, self.state.get('status'))
 
     def persist(self):
         save(self.state_path, self.state)
+        self.logger.debug('State persisted: status=%s tasks=%d',
+                         self.state.get('status'), len(self.state.get('tasks', {})))
 
     def progress(self, message):
         self._display.message(message)
@@ -1034,7 +1041,16 @@ executed test names/counts, not just a successful command or test compilation.
     def worker(self, task, record):
         from execution_cycle import execute_task
         import browser_workflow
-        return execute_task(self, browser_workflow.task_context(self.root, task_acceptance.with_incoming(self, task)), record)
+        self.logger.info('Task started: task_id=%s status=%s workspace=%s',
+                        task['id'], record.get('status'), record.get('workspace'))
+        try:
+            result = execute_task(self, browser_workflow.task_context(self.root, task_acceptance.with_incoming(self, task)), record)
+            self.logger.info('Task completed: task_id=%s final_status=%s',
+                            task['id'], result.get('status'))
+            return result
+        except Exception as exc:
+            self.logger.error('Task failed: task_id=%s error=%s', task['id'], str(exc)[:200], exc_info=True)
+            raise
 
     def checkpoint(self, record):
         if 'workspace' not in record:
@@ -1066,17 +1082,23 @@ executed test names/counts, not just a successful command or test compilation.
     def _integrate(self, task, record):
         """Journal apply+commit so an interruption never requires discarding WIP."""
         self.guard()
+        self.logger.info('Integration started: task_id=%s base=%s patch_sha256=%s',
+                        task['id'], record.get('integration_base'),
+                        record.get('patch', {}).get('sha256'))
         import scope_repair
         task = scope_repair.effective_task(self, task, record, integration=True)
         patch = Path(record['patch']['patch'])
         if not patch.is_file() or digest(patch) != record['patch']['sha256']:
+            self.logger.error('Integration failed: task_id=%s reason=patch_changed', task['id'])
             raise Blocked('Accepted patch changed before integration')
         before = record.get('integration_base')
         current = git(self.main, 'rev-parse', 'HEAD')
         if before is None:
             if snapshot(self.main)['status']:
+                self.logger.error('Integration failed: task_id=%s reason=workspace_dirty', task['id'])
                 raise Blocked('Integration workspace contains unrelated changes')
             if current != self.state.get('main_head', self.cfg['baseline']):
+                self.logger.error('Integration failed: task_id=%s reason=head_changed', task['id'])
                 raise Blocked('Integration HEAD changed outside the controller')
             record.update(status='accepted', integration_base=current)
             self.persist()  # accepted result is already attached to state
@@ -1086,6 +1108,7 @@ executed test names/counts, not just a successful command or test compilation.
                 recovery = self.root / 'recovery' / (task['id'] + '.patch')
                 actual = export_patch(self.main, before, task['writes'], recovery)
                 if actual['sha256'] != record['patch']['sha256']:
+                    self.logger.error('Integration failed: task_id=%s reason=interrupted_patch_mismatch', task['id'])
                     raise Blocked('Interrupted integration differs from the accepted patch; preserved for inspection')
             else:
                 apply_patch(self.main, patch)
@@ -1094,14 +1117,17 @@ executed test names/counts, not just a successful command or test compilation.
             # A crash may happen after commit succeeds but before state is saved.
             head = current
         if snapshot(self.main)['status']:
+            self.logger.error('Integration failed: task_id=%s reason=dirty_after_commit', task['id'])
             raise Blocked('Committed integration also has unrelated dirty changes')
         delta = subprocess.run(['git', '-C', str(self.main), 'diff', '--binary', '--full-index',
             '--no-ext-diff', '--no-renames', before, head, '--'], check=True, stdout=subprocess.PIPE).stdout
         if hashlib.sha256(delta).hexdigest() != record['patch']['sha256']:
+            self.logger.error('Integration failed: task_id=%s reason=commit_patch_mismatch', task['id'])
             raise Blocked('Integration commit does not contain the accepted patch exactly; hook changes preserved')
         record.update(status='done', integrated_head=head)
         self.state['main_head'] = head
         self.persist()
+        self.logger.info('Integration succeeded: task_id=%s head=%s', task['id'], head[:12])
         return record
 
     def start(self, retry_blocked=False):

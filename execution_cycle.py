@@ -9,7 +9,9 @@ from execution_scheduling import ResourceLane, choose, quality
 import hashlib
 import browser_workflow
 import json
+import logging
 from evidence import bind_quote
+from logging_setup import setup_logger
 from transport import execution_result_usable
 from retry_budget import renew, runtime_revision
 from step_recovery import record_failure, REVIEW_STRATEGIES
@@ -26,6 +28,8 @@ from dynamic_scope import ScopeWait
 
 from workspace import clone_snapshot, export_patch, snapshot, SnapshotChanged
 from session_outcome import classify as session_outcome
+
+logger = None  # Initialized on first use
 
 MODELS = ('DeepSeek-V4.1-Flash-1017', 'GLM-5.3-Flash')
 STRATEGIES = (
@@ -706,14 +710,27 @@ def _automatic_fatal_recovery(runner, task, candidates, folder, scope, fatal):
 
 
 def execute_task(runner, task, record):
+    # Initialize logger on first use
+    global logger
+    if logger is None:
+        logger = setup_logger(__name__, runner.root / 'logs')
+
+    logger.info('Execute task started: task_id=%s workspace=%s base=%s',
+                task['id'], record.get('workspace'), record.get('base'))
+
     # Each pass reads persisted candidates again. No old in-memory result is
     # accepted after recovery, and a user cancellation always terminates the loop.
     for attempt in range(4):
         try:
-            return _execute_task_once(runner, task, record)
+            result = _execute_task_once(runner, task, record)
+            logger.info('Execute task completed: task_id=%s status=%s',
+                       task['id'], result.get('status'))
+            return result
         except _RetryPortfolio:
+            logger.warning('Portfolio retry: task_id=%s attempt=%d/4', task['id'], attempt + 1)
             if attempt == 3:
                 from controller import Blocked
+                logger.error('Portfolio exhausted: task_id=%s', task['id'])
                 raise Blocked('Automatic portfolio recovery budget exhausted')
 
 
