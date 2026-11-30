@@ -665,5 +665,30 @@ $('message-form').onsubmit=async event=>{event.preventDefault();const key=messag
   }catch(error){if(messageRun===key)$('message-feedback').textContent=error.message;}
   finally{messageFlights.delete(key);if(messageRun===key)$('message-submit').disabled=false;}
 };
-refresh();setInterval(()=>{if(!document.hidden)refresh();},3000);
+async function fetchHealth(){
+  try{
+    const health=await api('/api/health');
+    renderHealth(health);
+  }catch(error){
+    $('health-score').textContent='—';
+    $('health-level').textContent='';
+    $('health-components').replaceChildren();
+  }
+}
+function renderHealth(health){
+  if(!health||typeof health.score!=='number')return;
+  $('health-score').textContent=String(health.score);
+  const levelLabels={healthy:'Здоровая',caution:'Осторожно',warning:'Внимание',critical:'Критично'};
+  $('health-level').textContent=levelLabels[health.level]||health.level;
+  $('health-level').className='health-level '+health.level;
+  const components=$('health-components');components.replaceChildren();
+  const componentLabels={success_rate:'Успешность',recovery:'Восстановление',velocity:'Скорость',stability:'Стабильность',observer:'Наблюдатели'};
+  if(health.components){
+    for(const[key,value]of Object.entries(health.components)){
+      const label=componentLabels[key]||key;
+      components.append(node('div','health-component',`${label}: ${Math.round(value)}`));
+    }
+  }
+}
+refresh();fetchHealth();setInterval(()=>{if(!document.hidden){refresh();fetchHealth();}},3000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh();});

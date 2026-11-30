@@ -422,6 +422,64 @@ progress::-moz-progress-bar {
   background: var(--accent);
 }
 
+/* ==================== HEALTH WIDGET ==================== */
+
+.health-widget {
+  grid-column: span 1;
+}
+
+.health-display {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin: 6px 0;
+}
+
+.health-display strong {
+  font-size: 36px;
+  font-weight: 600;
+  letter-spacing: -1px;
+  margin: 0;
+}
+
+.health-level {
+  font-size: 13px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+
+.health-level.healthy {
+  color: var(--accent);
+}
+
+.health-level.caution {
+  color: #d4a259;
+}
+
+.health-level.warning {
+  color: var(--amber);
+}
+
+.health-level.critical {
+  color: var(--error);
+}
+
+.health-components {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 6px;
+  margin-top: 10px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.health-component {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* ==================== PANELS ==================== */
 
 .panel {

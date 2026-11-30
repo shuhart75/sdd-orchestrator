@@ -206,6 +206,22 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/state':
                 with self.server.state_lock:
                     self.json(200, self.server.view())
+            elif path == '/api/health':
+                if not self.server.config:
+                    self.json(503, {'error': 'Запуск не выбран'})
+                    return
+                with self.server.state_lock:
+                    from run_status import metrics_snapshot
+                    metrics = metrics_snapshot(self.server.root)
+                    self.json(200, metrics.get('health', {}))
+            elif path == '/api/metrics':
+                if not self.server.config:
+                    self.json(503, {'error': 'Запуск не выбран'})
+                    return
+                with self.server.state_lock:
+                    from run_status import metrics_snapshot
+                    metrics = metrics_snapshot(self.server.root)
+                    self.json(200, metrics)
             elif path.startswith('/api/artifact/'):
                 artifact = self.server.actions.artifact(path.rsplit('/', 1)[-1])
                 self.send_data(200, artifact.read_bytes(), 'application/octet-stream')
