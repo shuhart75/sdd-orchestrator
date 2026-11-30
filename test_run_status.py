@@ -10,6 +10,34 @@ from controller import save
 
 
 class ProgressTests(unittest.TestCase):
+    def test_candidate_checks_keep_provenance_through_repair(self):
+        from execution_cycle import fingerprint
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            save(root/'state.json', {'tasks': {}, 'integration': {'status': 'running'}})
+            save(root/'plan.json', {'tasks': []})
+            value = {'model': 'GLM', 'stage': 'review', 'status': 'running',
+                     'workspace': '/candidate/glm', 'attempts': 4,
+                     'workspace_snapshot': {'file': 'hash'}, 'checked_scope': 'scope',
+                     'checks': [{'check': {'argv': ['test']}, 'ok': True, 'returncode': 0,
+                                 'timed_out': False, 'log': 'check.log'}]}
+            value['checks_binding'] = {'workspace_snapshot_sha256': fingerprint(value['workspace_snapshot']),
+                                      'checked_scope': 'scope', 'attempt': 4}
+            for stage, freshness in [('review', 'recorded-version'), ('execute', 'historical')]:
+                value['stage'] = stage
+                run_status.candidate(SimpleNamespace(root=root), {'id': 'integration'}, value)
+                result = run_status.snapshot(root)
+                candidate = result['integration_candidates'][0]
+                self.assertEqual(candidate['checks_freshness'], freshness)
+                self.assertEqual(candidate['checks'][0]['returncode'], 0)
+                self.assertEqual(candidate['workspace'], '/candidate/glm')
+                self.assertEqual(result['integration_checks'], [])
+            value['stage'] = 'review'
+            value['workspace_snapshot']['file'] = 'edited'
+            self.assertEqual(run_status.checks_freshness(value), 'historical')
+            value.pop('checks_binding')
+            self.assertEqual(run_status.checks_freshness(value), 'unknown')
+
     def value(self):
         def row(name, status):
             return {'id': name, 'status': status, 'waiting_for': [], 'error': None,

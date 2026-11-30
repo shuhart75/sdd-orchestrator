@@ -55,6 +55,21 @@ class ObserverTests(unittest.TestCase):
         with patch('run_status.snapshot', return_value=snapshot or self.snapshot()):
             return observers.packet(self.root, previous)
 
+    def test_integration_candidate_results_are_separate_and_observable(self):
+        snapshot = self.snapshot()
+        snapshot['integration_candidates'] = [
+            {'model': 'a', 'stage': 'execute', 'checks_freshness': 'historical',
+             'checks': [{'ok': True, 'returncode': 0, 'log': 'a.log'}], 'updated_at': 1},
+            {'model': 'b', 'stage': 'checks', 'checks_freshness': 'unknown', 'checks': []}]
+        first = self.packet(snapshot)
+        self.assertEqual(first['integration_candidates'], snapshot['integration_candidates'])
+        key = observers.fingerprint(first)
+        snapshot['integration_candidates'][0]['updated_at'] = 2
+        self.assertEqual(observers.fingerprint(self.packet(snapshot)), key)
+        snapshot['integration_candidates'][0]['checks'][0]['returncode'] = 1
+        self.assertNotEqual(observers.fingerprint(self.packet(snapshot)), key)
+        self.assertIn('not a current pass', first['checks_interpretation'])
+
     def test_recovery_is_evidence_and_triggers_observation(self):
         snapshot = self.snapshot()
         first = self.packet(snapshot)
