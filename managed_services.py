@@ -125,21 +125,19 @@ class Manager:
         from controller import read, save, under
         spec = validate(spec, Path(work))
         self.runner.audit(Path(work), operations=[spec])
-        files = manifest(Path(work), spec['artifacts'])
-        identity = oq.fingerprint({'spec': spec, 'files': files})
-        slot = self.folder / identity
+
+        # NOTE: manifest() will be called AFTER dereferencing symlinks in frozen workspace
+        # to avoid rejecting symlinks that build tools create automatically
+
+        identity_temp = oq.fingerprint({'spec': spec, 'artifacts': spec['artifacts']})
+        slot = self.folder / identity_temp
         with self.lock:
-            record = slot / 'service.json'
-            if record.exists():
-                value = read(record)
-                if value['identity'] != identity:
-                    raise ValueError('Service identity mismatch')
-                return value
-            slot.mkdir(parents=True, exist_ok=True)
             frozen = slot / 'work'
             if frozen.exists():
                 # An incomplete preparation is never used as a frozen launch.
                 frozen = slot / ('work-' + str(time.time_ns()))
+
+            slot.mkdir(parents=True, exist_ok=True)
             clone_snapshot(work, frozen, include_dirty=True)
 
             # Dereference symlinks in artifacts before freezing
@@ -148,7 +146,7 @@ class Manager:
                 dest = under(frozen, name)
 
                 if not source.exists():
-                    raise ValueError(f'Service artifact does not exist: {name}')
+                    raise ValueError(f'Service artifact does not exist in work: {name}')
 
                 # If artifact is a symlink, dereference it
                 if source.is_symlink():
@@ -181,6 +179,35 @@ class Manager:
                     shutil.copytree(source, dest, symlinks=False)
                 else:
                     shutil.copy2(source, dest)
+
+            # NOW calculate manifest from dereferenced frozen workspace
+            files = manifest(frozen, spec['artifacts'])
+            identity = oq.fingerprint({'spec': spec, 'files': files})
+
+            # Check if identity changed after dereferencing
+            if identity != identity_temp:
+                # Need to move to correct slot
+                correct_slot = self.folder / identity
+                if correct_slot.exists():
+                    shutil.rmtree(frozen)
+                    record = correct_slot / 'service.json'
+                    if record.exists():
+                        value = read(record)
+                        if value['identity'] != identity:
+                            raise ValueError('Service identity mismatch')
+                        return value
+                else:
+                    correct_slot.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(frozen), str(correct_slot / 'work'))
+                    slot = correct_slot
+                    frozen = slot / 'work'
+
+            record = slot / 'service.json'
+            if record.exists():
+                value = read(record)
+                if value['identity'] != identity:
+                    raise ValueError('Service identity mismatch')
+                return value
 
             if manifest(frozen, spec['artifacts']) != files:
                 raise ValueError('Artifacts changed while freezing service inputs')
