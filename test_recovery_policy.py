@@ -18,6 +18,7 @@ class RecoveryPolicyTests(unittest.TestCase):
             decision = decide('execute', cause)
             self.assertEqual(decision['action'], 'repair-tool-use')
             self.assertTrue(decision['instruction_change'])
+            self.assertEqual(decide('review', cause)['kind'], 'review-protocol')
             self.assertIn('preserv', _diagnosis(cause, {})['instruction'].lower())
             state = {}
             self.assertEqual(record_failure(state, 'execute', cause, 1)['step_failures'], 1)

@@ -15,7 +15,7 @@ def decide(stage, cause):
         return {'action': 'block', 'kind': None, 'instruction_change': False}
     if cause in ('transport', 'timeout'):
         return {'action': 'retry-later', 'kind': 'transport', 'instruction_change': False}
-    if cause in ('tool-permission', 'tool-errors'):
+    if stage == 'execute' and cause in ('tool-permission', 'tool-errors'):
         return {'action': 'repair-tool-use', 'kind': cause, 'instruction_change': True}
     if cause in ('environment', 'execute-context'):
         return {'action': 'repair-environment' if cause == 'environment' else 'repair-response',
