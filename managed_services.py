@@ -49,9 +49,23 @@ def manifest(root, paths):
         if any(Path(root, *Path(name).parts[:i]).is_symlink() for i in range(1, len(Path(name).parts)+1)):
             raise ValueError('Service artifact path must not traverse symlinks')
         target = under(root, name)
-        if not target.exists() or target.is_symlink():
-            raise ValueError('Service artifact is missing or a symlink: ' + name)
+        if not target.exists():
+            # More detailed error for missing artifacts
+            raise ValueError(f'Service artifact is missing: {name} (expected at {target})')
+        if target.is_symlink():
+            # Check if symlink points inside workspace (potentially safe)
+            try:
+                resolved = target.resolve()
+                if resolved.is_relative_to(Path(root).resolve()):
+                    # Symlink points inside workspace - could be safe but still reject for consistency
+                    raise ValueError(f'Service artifact is a symlink (points to {resolved}): {name}. '
+                                   'Build output must be real files/directories, not symlinks.')
+                else:
+                    raise ValueError(f'Service artifact is a symlink pointing outside workspace: {name} -> {resolved}')
+            except (OSError, ValueError) as exc:
+                raise ValueError(f'Service artifact is a broken or invalid symlink: {name}') from exc
         files = [target] if target.is_file() else list(target.rglob('*'))
+        for path in files:
         for path in files:
             if path.is_symlink():
                 raise ValueError('Service artifacts must not contain symlinks')
