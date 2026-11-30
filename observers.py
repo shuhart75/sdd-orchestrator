@@ -160,6 +160,11 @@ def packet(root, previous=None):
                'integration_checks': [{'index': index+1, 'cwd': check.get('cwd'),
                                        'argv_excerpt': bounded_text(check.get('argv', []), 600)}
                                       for index, check in enumerate(plan.get('integration_checks', []))],
+               'integration_candidates': value.get('integration_candidates', []),
+               'integration_check_results': value.get('integration_checks', []),
+               'checks_interpretation': 'Candidate results belong only to their recorded workspace and version. '
+                   'Historical or unknown freshness is not a current pass. Missing telemetry is not proof '
+                   'checks were never run. Task acceptance and final acceptance remain separate.',
                'operations': operations, 'recent_events': windows,
                'recovery': recovery_packet(value.get('recovery')),
                'questions': [{'task': q.get('task'), 'question': bounded_text(q.get('question', ''), 800)}
@@ -203,6 +208,9 @@ def fingerprint(value):
     stable = {'done': value['done'], 'status': value['status'], 'questions': value['questions'],
               'integration': value.get('integration'), 'ready': value.get('ready'),
               'recovery': value.get('recovery'),
+              'integration_candidates': [{k: v for k, v in c.items() if k != 'updated_at'}
+                  for c in value.get('integration_candidates', [])],
+              'integration_check_results': value.get('integration_check_results'),
               'tasks': [{**t, 'candidates': [{k: v for k, v in c.items() if k != 'updated_at'}
                          for c in t.get('candidates', [])]} for t in value['tasks']]}
     return hashlib.sha256(json.dumps(stable, sort_keys=True, ensure_ascii=False).encode()).hexdigest()

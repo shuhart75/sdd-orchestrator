@@ -60,7 +60,7 @@ def reference(packet, pointer):
     if not isinstance(pointer, str) or not pointer.startswith('/') or len(pointer) > 300:
         raise ValueError('Expected a telemetry JSON pointer')
     if pointer.split('/')[1] not in ('tasks', 'operations', 'recent_events', 'questions',
-            'integration', 'integration_checks', 'delta', 'done', 'ready', 'previous',
+            'integration', 'integration_checks', 'integration_candidates', 'integration_check_results', 'delta', 'done', 'ready', 'previous',
             'service_stop', 'telemetry_stale', 'telemetry_incomplete', 'recovery'):
         raise ValueError('Not an observation reference')
     value = packet

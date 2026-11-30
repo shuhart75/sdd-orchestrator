@@ -6,6 +6,28 @@ from step_recovery import record_failure
 
 
 class RecoveryPolicyTests(unittest.TestCase):
+    def test_tool_failure_has_targeted_recovery_not_transport_retry(self):
+        from session_outcome import classify
+        from execution_cycle import _execution_failure_kind, _diagnosis
+        result = {'returncode': 1, 'terminal_result': True, 'errors': ['Terminal failure'],
+                  'tool_results': [{'is_error': True}]}
+        for permission, cause in [(False, 'tool-errors'), (True, 'tool-permission')]:
+            result['permission_denials'] = [{'tool_name': 'browser'}] if permission else []
+            self.assertEqual(classify(result, 'execute')['action'], 'retry')
+            self.assertEqual(_execution_failure_kind(result), cause)
+            decision = decide('execute', cause)
+            self.assertEqual(decision['action'], 'repair-tool-use')
+            self.assertTrue(decision['instruction_change'])
+            self.assertEqual(decide('review', cause)['kind'], 'review-protocol')
+            self.assertIn('preserv', _diagnosis(cause, {})['instruction'].lower())
+            state = {}
+            self.assertEqual(record_failure(state, 'execute', cause, 1)['step_failures'], 1)
+            self.assertEqual(record_failure(state, 'execute', 'transport', 1)['step_failures'], 1)
+        self.assertEqual(classify({**result, 'timed_out': True}, 'execute')['cause'], 'timeout')
+        self.assertEqual(classify({**result, 'cancelled': True}, 'execute')['action'], 'cancel')
+        self.assertEqual(classify({'returncode': 1, 'errors': [], 'text': 'permission denied'},
+                                  'execute')['cause'], 'transport')
+
     def test_orthogonal_actions(self):
         cases = [('review', 'timeout', 'retry-later', False),
                  ('adjudicate', 'transport', 'retry-later', False),

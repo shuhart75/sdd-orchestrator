@@ -160,6 +160,11 @@ def _drift_failure(fatal):
                'Saved execution candidate changed outside its recorded step' for e in errors)
 
 
+def _execution_failure_kind(result):
+    cause = session_outcome(result, 'execute')['cause']
+    return cause if cause in ('tool-permission', 'tool-errors') else 'transport'
+
+
 def _diagnosis(kind, detail):
     # The model supplies defect data, never executable instruction amendments.
     from execution_inputs import PREPARE
@@ -169,6 +174,13 @@ def _diagnosis(kind, detail):
                            'do not resend accumulated transcripts. Preserve existing files and mandatory checks.',
         'request-protocol': 'Repair only the operator/service request using the stated envelope. '
                             'Preserve code and checks; do not repeat an answered request or bypass a refusal.',
+        'tool-permission': 'A tool was refused. Inspect the recorded failed calls and preserved work. '
+                           'Do not repeat or disguise a denied action, change permissions, or bypass policy. '
+                           'Use a permitted capability only when authorized for the same operation; '
+                           'otherwise report the missing capability through the existing operator request protocol.',
+        'tool-errors': 'Inspect the failed tool calls in the recorded session log. Correct invalid arguments '
+                       'using the tool schema or resolve the reported prerequisite. Preserve completed work; '
+                       'do not repeat identical calls or bypass a policy refusal. Keep all acceptance checks.',
         'transport': 'The session did not finish successfully. Inspect preserved work before continuing; '
                      'do not repeat already completed edits blindly.',
         'model': 'Model identity was not confirmed. Use this exact configured model and do not delegate '
@@ -980,7 +992,7 @@ def _execute_task_once(runner, task, record):
             cause = {'review-protocol': 'protocol', 'review-context': 'context-limit',
                      'review': 'finding'}.get(kind, kind)
             decision = recovery_decision(value['stage'], cause)
-            policies = ((diagnosis['instruction'],) * 3 if kind in ('environment', 'execute-context')
+            policies = ((diagnosis['instruction'],) * 3 if kind in ('environment', 'execute-context', 'tool-permission', 'tool-errors')
                         else REVIEW_STRATEGIES if kind in ('review-protocol', 'review-context') else STRATEGIES)
             correction = {**diagnosis, **retry, 'stage': value['stage'],
                           'bounded_instruction': policies[strategy] if decision['instruction_change'] else '',
@@ -1190,7 +1202,7 @@ def _execute_task_once(runner, task, record):
                             # cannot authorize it, and checks must not silently skip it.
                             value['pending_control'] = control
                             persist()
-                            fail('transport', {'errors': result.get('errors', []),
+                            fail(_execution_failure_kind(result), {'errors': result.get('errors', []),
                                                'pending_control': control, 'log': result['events_path']})
                             continue
                         value['pending_control'] = control
@@ -1282,7 +1294,7 @@ def _execute_task_once(runner, task, record):
                             fail('execute-context', {'errors': result.get('errors', []), 'log': result['events_path']})
                             continue
                         if disposition['action'] != 'check':
-                            fail('transport', {'errors': result.get('errors', []), 'log': result['events_path']})
+                            fail(_execution_failure_kind(result), {'errors': result.get('errors', []), 'log': result['events_path']})
                             continue
                         if disposition['incomplete']:
                             runner.progress(task['id'] + ' / ' + value['model'] +
@@ -1329,6 +1341,10 @@ def _execute_task_once(runner, task, record):
                         value['checks'] = checks
                         value['checked_scope'] = fingerprint({'writes': checked_task['writes'], 'checks': checked_task['checks']})
                         value['workspace_snapshot'] = snapshot(work, normalize_settings=True)
+                        value['checks_binding'] = {
+                            'workspace_snapshot_sha256': fingerprint(value['workspace_snapshot']),
+                            'checked_scope': value['checked_scope'], 'attempt': value['attempts'],
+                            'recorded_at': time.time()}
                         for check in checks:
                             value['evidence_files'][check['log']] = digest(check['log'])
                         missing_browser = browser_workflow.missing_evidence(runner.root, task, work, value)

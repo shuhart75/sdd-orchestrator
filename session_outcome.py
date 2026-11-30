@@ -22,6 +22,9 @@ def classify(result, role):
     incomplete = (result.get('timed_out') or context or provider or not result.get('terminal_result')
                   or result.get('returncode') != 0)
     cause = ('context-limit' if context else provider if provider else 'timeout' if result.get('timed_out') else
+             'tool-permission' if result.get('permission_denials') else
+             'tool-errors' if any(isinstance(t, dict) and t.get('is_error') is True
+                                  for t in result.get('tool_results', [])) else
              'transport' if incomplete else 'tool-errors' if errors or result.get('permission_denials') else 'complete')
     if not incomplete and result.get('ok') and not errors and not result.get('permission_denials'):
         action = 'check' if role == 'execute' else 'validate'

@@ -103,6 +103,31 @@ class ExecutionDenialTests(unittest.TestCase):
         prepare.assert_not_called()
         self.assertEqual((self.check_count, self.review_count), (0, 0))
 
+    def test_failed_permission_session_repairs_tool_use_before_checks(self):
+        self.primary_only = True
+        calls = []
+        def session(*args, **kwargs):
+            calls.append(args)
+            result = self.denied_session(*args, **kwargs)
+            if len(calls) == 1:
+                result['returncode'] = 1
+                result['errors'].append('Terminal root result reports failure')
+                receipt_path = Path(result['events_path']).parent/'session-receipt.json'
+                receipt = read(receipt_path)
+                receipt['result'] = result
+                save(receipt_path, receipt)
+            return result
+        self.run_task(session=session)
+        record = next(v for v in self.records() if v.get('history'))
+        correction = record['history'][0]
+        self.assertEqual(correction['kind'], 'tool-permission')
+        self.assertEqual(correction['decision']['action'], 'repair-tool-use')
+        self.assertIn('Do not repeat or disguise', str(calls[1]))
+        self.assertEqual(len(calls), 2)
+        self.assertGreater(self.check_count, 0)
+        self.assertGreater(self.review_count, 0)
+        self.assertEqual(record['stage'], 'accepted')
+
     def old_gate(self, *args, **kwargs):
         result = self.denied_session(*args, **kwargs)
         raise Blocked('Permission preflight/runtime denial; inspect ' + result['events_path'])

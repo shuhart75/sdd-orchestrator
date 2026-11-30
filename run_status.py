@@ -1,5 +1,6 @@
 """Small user-facing projection; activity never substitutes for acceptance."""
 import json
+import hashlib
 from collections import Counter
 import task_route
 from pathlib import Path
@@ -42,6 +43,21 @@ def candidate_label(value):
     return value['model'] + ': ' + phase
 
 
+def checks_freshness(value):
+    binding = value.get('checks_binding')
+    if value.get('stage') == 'execute':
+        return 'historical'
+    if not binding:
+        return 'unknown'
+    snapshot = hashlib.sha256(json.dumps(value.get('workspace_snapshot'), sort_keys=True,
+                                       ensure_ascii=False).encode()).hexdigest()
+    if (binding.get('workspace_snapshot_sha256') != snapshot
+            or binding.get('attempt') != value.get('attempts')
+            or binding.get('checked_scope') != value.get('checked_scope')):
+        return 'historical'
+    return 'recorded-version'
+
+
 def candidate(runner, task, value):
     name = oq.fingerprint([task['id'], value['model']])[:24]
     history = []
@@ -55,7 +71,12 @@ def candidate(runner, task, value):
         'task': task['id'], 'model': value['model'], 'stage': value['stage'],
         'status': value['status'], 'resource_wait': value.get('resource_wait'), 'history': history,
         'acceptance_wait': value.get('acceptance_wait'),
-        'checks': [{'ok': c.get('ok'), 'log': c.get('log')} for c in value.get('checks', [])],
+        'workspace': value.get('workspace'), 'attempt': value.get('attempts'),
+        'checks_binding': value.get('checks_binding'),
+        # This projection describes recorded evidence, never live acceptance.
+        'checks_freshness': checks_freshness(value),
+        'checks': [{k: c.get(k) for k in ('check', 'ok', 'returncode', 'timed_out', 'log', 'category')}
+                   for c in value.get('checks', []) if isinstance(c, dict)],
         'updated_at': time.time()})
 
 
@@ -132,6 +153,7 @@ def snapshot(root, state=None):
             'integration_error': state.get('integration', {}).get('error'),
             'integration_waits': [p['acceptance_wait'] for p in progress if p['task'] == 'integration'
                                   and p['status'] == 'external-blocker' and p.get('acceptance_wait')],
+            'integration_candidates': [p for p in progress if p['task'] == 'integration'],
             'integration_attempts': state.get('integration', {}).get('attempts'),
             'integration_checks': [{'returncode': c.get('returncode'), 'timed_out': c.get('timed_out', False)}
                                    for c in state.get('integration', {}).get('checks', []) if isinstance(c, dict)],
@@ -352,6 +374,7 @@ RECOVERY_ACTIONS = {
     'repair-implementation': 'исправить результат и повторить проверки',
     'repair-model': 'перепроверить выбранную модель',
     'repair-environment': 'проверить и восстановить окружение',
+    'repair-tool-use': 'исправить способ обращения к инструменту',
     'pause': 'сохранить работу до продолжения', 'block': 'сохранить блокировку',
     'revalidate-saved-gate': 'перепроверить сохранённую блокировку и условия продолжения',
     'recapture-checkpoint': 'повторно снять согласованный снимок рабочей копии',
