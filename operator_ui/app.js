@@ -667,14 +667,39 @@ $('message-form').onsubmit=async event=>{event.preventDefault();const key=messag
 };
 async function fetchHealth(){
   try{
-    const health=await api('/api/health');
-    renderHealth(health);
+    const metrics=await api('/api/metrics');
+    renderHealth(metrics.health);
+    checkStalls(metrics.lifetime);
   }catch(error){
     $('health-score').textContent='—';
     $('health-level').textContent='';
     $('health-components').replaceChildren();
   }
 }
+function checkStalls(metrics){
+  const stallAlert=$('stall-alert');
+  const stallDesc=$('stall-description');
+
+  if(metrics.stalled){
+    const hours=(metrics.stall_idle_seconds/3600).toFixed(1);
+    let message=`Нет прогресса ${hours} часов`;
+    if(metrics.stall_operation){
+      message+=`. Операция: ${metrics.stall_operation}`;
+    }
+    if(metrics.stall_reason==='operation_idle'){
+      message+='. Возможно, сессия зависла или ожидает внешних данных.';
+    }
+    stallDesc.textContent=message;
+    stallAlert.hidden=false;
+  }else if(metrics.runtime_exceeded){
+    const hours=metrics.runtime_hours.toFixed(1);
+    stallDesc.textContent=`Запуск работает ${hours} часов (лимит 48ч). Рекомендуется остановить и проверить причины.`;
+    stallAlert.hidden=false;
+  }else{
+    stallAlert.hidden=true;
+  }
+}
+$('stall-diagnostics').onclick=()=>chooseAction('diagnostics');
 function renderHealth(health){
   if(!health||typeof health.score!=='number')return;
   $('health-score').textContent=String(health.score);

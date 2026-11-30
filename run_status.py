@@ -380,6 +380,24 @@ def _aggregate_metrics(root, state, start_time, end_time):
             except (ValueError, OSError):
                 pass
 
+        # Add stall detection for lifetime metrics
+        from stall_detection import detect_stall, check_runtime_exceeded
+        stall = detect_stall(root, max_idle_hours=2.0)
+        if stall:
+            metrics['stalled'] = True
+            metrics['stall_idle_seconds'] = stall.get('idle_seconds', 0)
+            metrics['stall_reason'] = stall.get('reason', 'unknown')
+            metrics['stall_operation'] = stall.get('operation')
+        else:
+            metrics['stalled'] = False
+
+        runtime_check = check_runtime_exceeded(root, max_runtime_hours=48.0)
+        if runtime_check:
+            metrics['runtime_exceeded'] = True
+            metrics['runtime_hours'] = runtime_check.get('runtime_hours', 0)
+        else:
+            metrics['runtime_exceeded'] = False
+
     repeated = Counter(metrics['failure_causes'].values())
     metrics['repeated_failures'] = sum(count for count in repeated.values() if count >= 3)
 

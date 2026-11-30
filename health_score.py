@@ -212,8 +212,26 @@ def _stability_score(metrics: dict) -> float:
     - Time since last failure (more time = higher score)
     - Penalty for repeated failures
     - Penalty for recent exhausted incidents
+    - **NEW**: Severe penalty for detected stalls
     """
     max_points = 15.0
+
+    # Check for stalls first - this is critical
+    if metrics.get('stalled'):
+        stall_hours = metrics.get('stall_idle_seconds', 0) / 3600
+        if stall_hours > 4:
+            return 0.0  # Critical stall >4h
+        elif stall_hours > 2:
+            return max_points * 0.2  # Severe stall 2-4h
+        else:
+            return max_points * 0.4  # Warning stall <2h
+
+    # Check for excessive runtime
+    runtime_hours = metrics.get('elapsed_seconds', 0) / 3600
+    if runtime_hours > 48:
+        return max_points * 0.1  # Excessive runtime penalty
+    elif runtime_hours > 24:
+        return max_points * 0.3  # Long runtime warning
 
     last_failure_at = metrics.get('last_failure_at')
     current_time = time.time()
