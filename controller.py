@@ -1128,12 +1128,17 @@ executed test names/counts, not just a successful command or test compilation.
         # CRITICAL FIX: Run integration checks on main workspace after patch is applied
         self.logger.info('Integration checks starting: task_id=%s head=%s', task['id'], head[:12])
 
+        # Store integration state so we can resume if interrupted
+        record['integration_head'] = head
+        self.persist()
+
         # Run the checks on the integrated main workspace
         checks = task.get('acceptance', {}).get('checks', [])
         if checks:
             try:
                 integration_results = self.checks(self.main, checks, 'integration-' + task['id'], stop_event=self.stop)
                 record['integration_checks'] = integration_results
+                self.persist()  # Persist check results immediately
 
                 # Verify all checks passed
                 all_passed = all(c.get('ok') for c in integration_results)
@@ -1141,6 +1146,9 @@ executed test names/counts, not just a successful command or test compilation.
                     failed_checks = [c['check'] for c in integration_results if not c.get('ok')]
                     self.logger.error('Integration checks failed: task_id=%s failed_checks=%s',
                                      task['id'], failed_checks)
+                    # Store failure state before raising
+                    record['integration_check_failure'] = failed_checks
+                    self.persist()
                     raise Blocked(f'Integration checks failed: {", ".join(failed_checks)}')
 
                 self.logger.info('Integration checks passed: task_id=%s checks=%d',
@@ -1209,6 +1217,8 @@ executed test names/counts, not just a successful command or test compilation.
                 self.state['tasks'][task['id']] = record
                 if record['status'] == 'accepted' or 'integration_base' in record:
                     record['status'] = 'accepted'
+                    self.logger.info('Resuming integration: task_id=%s has_integration_base=%s has_integration_checks=%s',
+                                   task['id'], 'integration_base' in record, 'integration_checks' in record)
                     self.integrate(task, record)
                 else:
                     record['status'] = 'pending'
