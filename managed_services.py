@@ -141,10 +141,47 @@ class Manager:
                 # An incomplete preparation is never used as a frozen launch.
                 frozen = slot / ('work-' + str(time.time_ns()))
             clone_snapshot(work, frozen, include_dirty=True)
-            for name in files:
-                source, dest = Path(work) / name, under(frozen, name)
+
+            # Dereference symlinks in artifacts before freezing
+            for name in spec['artifacts']:
+                source = Path(work) / name
+                dest = under(frozen, name)
+
+                if not source.exists():
+                    raise ValueError(f'Service artifact does not exist: {name}')
+
+                # If artifact is a symlink, dereference it
+                if source.is_symlink():
+                    self.runner.logger.warning('Service artifact is symlink, dereferencing: %s', name)
+                    resolved = source.resolve()
+                    if not resolved.exists():
+                        raise ValueError(f'Service artifact is broken symlink: {name}')
+
+                    # Remove symlink and copy real content
+                    if dest.exists():
+                        if dest.is_dir():
+                            shutil.rmtree(dest)
+                        else:
+                            dest.unlink()
+
+                    if resolved.is_dir():
+                        shutil.copytree(resolved, dest, symlinks=False)
+                        self.runner.progress(f'Стенд: разыменован symlink-каталог {name}')
+                    else:
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(resolved, dest, follow_symlinks=True)
+                        self.runner.progress(f'Стенд: разыменован symlink-файл {name}')
+                    continue
+
+                # Normal copy for non-symlinks
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(source, dest)
+                if source.is_dir():
+                    if dest.exists():
+                        shutil.rmtree(dest)
+                    shutil.copytree(source, dest, symlinks=False)
+                else:
+                    shutil.copy2(source, dest)
+
             if manifest(frozen, spec['artifacts']) != files:
                 raise ValueError('Artifacts changed while freezing service inputs')
             key = oq.request(self.runner.root, task, 'service:' + spec['id'],
