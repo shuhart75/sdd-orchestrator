@@ -250,6 +250,56 @@ def stop_process_scope(process):
         pass
 
 
+def stop_process_scope_by_pid(pid):
+    """Terminate process group by PID. Used for cleanup of stale processes."""
+    if WINDOWS:
+        # On Windows, we can only kill Jobs we created. Try direct termination.
+        owned = _jobs.get(pid)
+        if owned:
+            api, handle = owned
+            if not api.TerminateJobObject(handle, 1):
+                raise OSError('Cannot terminate owned Windows Job')
+            api.CloseHandle(handle)
+            _jobs.pop(pid, None)
+            return
+        # Not our job - try direct process termination
+        try:
+            import psutil
+            process = psutil.Process(pid)
+            for child in process.children(recursive=True):
+                try:
+                    child.terminate()
+                except psutil.NoSuchProcess:
+                    pass
+            process.terminate()
+            process.wait(timeout=5)
+        except ImportError:
+            # Fallback: just kill the main process
+            os.kill(pid, signal.SIGTERM)
+        return
+    # POSIX: kill process group
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        # Fallback: kill just the process
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+    deadline = time.monotonic() + .5
+    while time.monotonic() < deadline:
+        if not process_exists(pid):
+            return
+        time.sleep(.025)
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
 def _child(event_handle, encoded_argv):
     api = _kernel32()
     event = int(event_handle)

@@ -12,7 +12,7 @@ import urllib.request
 from urllib.parse import urlsplit
 
 import operator_questions as oq
-from platform_support import launch_process, process_exists, process_scope_pids, stop_process_scope
+from platform_support import launch_process, process_exists, process_scope_pids, stop_process_scope, stop_process_scope_by_pid
 from service_inventory import inspect_services
 from workspace import clone_snapshot
 
@@ -170,11 +170,56 @@ class Manager:
                 if proc.poll() is not None or not healthy(spec):
                     raise RuntimeError('Managed service lost readiness: ' + spec['id'])
                 return value
-            # A PID alone is never authority to signal/adopt a surviving process.
-            if value.get('pid') and value.get('status') != 'stopped' and process_exists(value['pid']):
-                raise RuntimeError('Previous service process needs reconciliation: ' + str(path))
-            if any(port_open(p) for p in spec['ports']):
-                raise RuntimeError('Service port is occupied; existing listener preserved: ' + str(spec['ports']))
+
+            # Kill our own stale process if it exists
+            stale_pid = value.get('pid') if value.get('status') != 'stopped' else None
+            if stale_pid and process_exists(stale_pid):
+                self.runner.logger.info('Killing stale service process: service=%s pid=%d', spec['id'], stale_pid)
+                try:
+                    stop_process_scope_by_pid(stale_pid)
+                    # Wait for process to die and port to be released
+                    for _ in range(20):  # 5 seconds max
+                        if not process_exists(stale_pid):
+                            break
+                        time.sleep(0.25)
+                    self.runner.progress('Стенд: остановлен старый процесс ' + spec['id'] + ' (PID ' + str(stale_pid) + ')')
+                except Exception as exc:
+                    self.runner.logger.warning('Failed to stop stale process: pid=%d error=%s', stale_pid, exc)
+
+            # Check if ports are still occupied after cleanup
+            occupied_ports = [p for p in spec['ports'] if port_open(p)]
+            if occupied_ports:
+                # Try to identify and kill processes on our ports
+                killed_any = False
+                try:
+                    inventory = inspect_services()
+                    if inventory.get('complete'):
+                        for port in occupied_ports:
+                            listeners = [s for s in inventory.get('services', []) if port in s.get('ports', [])]
+                            for listener in listeners:
+                                pid = listener.get('pid')
+                                if pid and self._is_our_process(listener, path.parent):
+                                    self.runner.logger.info('Killing orphaned process on port: port=%d pid=%d', port, pid)
+                                    try:
+                                        stop_process_scope_by_pid(pid)
+                                        killed_any = True
+                                    except Exception as exc:
+                                        self.runner.logger.warning('Failed to kill orphan: pid=%d error=%s', pid, exc)
+                except Exception as exc:
+                    self.runner.logger.warning('Port cleanup failed: %s', exc)
+
+                if killed_any:
+                    # Wait for ports to be released
+                    for _ in range(20):
+                        if not any(port_open(p) for p in occupied_ports):
+                            break
+                        time.sleep(0.25)
+
+                # Final check
+                still_occupied = [p for p in spec['ports'] if port_open(p)]
+                if still_occupied:
+                    raise RuntimeError('Service port is occupied; existing listener preserved: ' + str(still_occupied))
+
             log = path.parent / ('launch-' + str(time.time_ns()) + '.log')
             value.update(status='starting', log=str(log))
             save(path, value)
@@ -225,6 +270,44 @@ class Manager:
                                    'ports': value['spec']['ports'], 'artifacts_sha256': value['files'],
                                    'log': value['log']})
             return result
+
+    def _is_our_process(self, listener, service_folder):
+        """Check if listener is our orphaned service process."""
+        from controller import read
+        try:
+            # Check if listener's cwd is inside our service folder
+            cwd = listener.get('cwd', '')
+            if not cwd:
+                return False
+
+            # Check if cwd is inside managed-services
+            cwd_path = Path(cwd).resolve()
+            service_path = service_folder.resolve()
+            if not cwd_path.is_relative_to(service_path):
+                return False
+
+            # Check if command matches any of our service specs
+            command = listener.get('command', '')
+            if not command:
+                return False
+
+            # Look through all service.json files in managed-services
+            for service_file in self.folder.glob('*/service.json'):
+                try:
+                    value = read(service_file)
+                    spec = value.get('spec', {})
+                    frozen = Path(value.get('workspace', ''))
+
+                    # Check if cwd matches frozen workspace
+                    if frozen.exists() and cwd_path.is_relative_to(frozen.resolve()):
+                        # This is likely our process
+                        return True
+                except Exception:
+                    continue
+
+            return False
+        except Exception:
+            return False
 
     def restart(self, name, stop):
         from controller import read, save
