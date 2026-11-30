@@ -480,6 +480,105 @@ progress::-moz-progress-bar {
   text-overflow: ellipsis;
 }
 
+/* ==================== INTEGRATION STEPPER ==================== */
+
+.integration-stepper {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--panel);
+  padding: 20px 23px;
+  margin-bottom: 20px;
+}
+
+.integration-stepper h3 {
+  margin: 0 0 16px;
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.stepper-steps {
+  display: flex;
+  gap: 12px;
+  margin-bottom: 20px;
+  align-items: center;
+}
+
+.stepper-step {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 13px;
+  font-weight: 600;
+  border: 2px solid var(--line);
+  background: var(--bg);
+  color: var(--muted);
+  transition: all var(--transition-medium);
+}
+
+.stepper-step.completed {
+  background: #293c30;
+  border-color: #42634d;
+  color: var(--accent);
+}
+
+.stepper-step.active {
+  background: var(--panel);
+  border-color: var(--accent);
+  color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(166, 213, 182, 0.12);
+  animation: pulse-stepper 2s ease-in-out infinite;
+}
+
+.stepper-step.pending {
+  background: var(--bg);
+  border-color: var(--line);
+  color: var(--muted);
+}
+
+@keyframes pulse-stepper {
+  0%, 100% {
+    box-shadow: 0 0 0 3px rgba(166, 213, 182, 0.12);
+  }
+  50% {
+    box-shadow: 0 0 0 5px rgba(166, 213, 182, 0.18);
+  }
+}
+
+.stepper-current {
+  border-top: 1px solid var(--line);
+  padding-top: 16px;
+}
+
+.stepper-label {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.8px;
+  color: var(--muted);
+  margin: 0 0 8px;
+}
+
+.stepper-check {
+  font-size: 14px;
+  color: var(--text);
+  margin: 0 0 8px;
+  overflow-wrap: anywhere;
+}
+
+.stepper-time {
+  font-size: 12px;
+  color: var(--muted);
+  margin: 0;
+}
+
+.stepper-time.slow {
+  color: var(--amber);
+  font-weight: 500;
+}
+
 /* ==================== PANELS ==================== */
 
 .panel {

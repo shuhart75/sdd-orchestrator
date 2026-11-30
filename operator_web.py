@@ -222,6 +222,38 @@ class Handler(BaseHTTPRequestHandler):
                     from run_status import metrics_snapshot
                     metrics = metrics_snapshot(self.server.root)
                     self.json(200, metrics)
+            elif path == '/api/integration-status':
+                if not self.server.config:
+                    self.json(503, {'error': 'Запуск не выбран'})
+                    return
+                with self.server.state_lock:
+                    console_status = self.server.root / 'console-status.json'
+                    if not console_status.is_file():
+                        self.json(200, {'active': False})
+                        return
+                    from controller import read
+                    status = read(console_status)
+                    operations = status.get('operations', [])
+                    integration_ops = [op for op in operations if op.get('kind') == 'checks' and
+                                      op.get('description', '').startswith('integration-')]
+                    if not integration_ops:
+                        self.json(200, {'active': False})
+                        return
+                    latest = integration_ops[-1]
+                    task_id = latest.get('description', '').replace('integration-', '')
+                    check_index = latest.get('check_index', 0)
+                    check_total = latest.get('check_total', 0)
+                    check_desc = latest.get('check_description', '')
+                    elapsed = latest.get('elapsed_seconds', 0)
+                    result = {
+                        'active': True,
+                        'task_id': task_id,
+                        'current_index': check_index,
+                        'total': check_total,
+                        'current_check': check_desc,
+                        'elapsed': elapsed
+                    }
+                    self.json(200, result)
             elif path.startswith('/api/artifact/'):
                 artifact = self.server.actions.artifact(path.rsplit('/', 1)[-1])
                 self.send_data(200, artifact.read_bytes(), 'application/octet-stream')

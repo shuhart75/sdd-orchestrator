@@ -438,6 +438,32 @@ function renderAnswers(value){
   if(!value.answers.length){list.append(node('p','empty','Сохранённых ответов пока нет.'));return;}
   for(const q of value.answers){const item=node('details','answer-item');item.dataset.id=q.id;item.open=opened.has(q.id);item.append(node('summary',null,q.question),node('p','answer-text',q.answer.text));if(q.answer.explanation)item.append(node('p','context',q.answer.explanation));item.append(node('p','answer-meta','Сохранён '+date(q.answer.answered_at)));list.append(item);}
 }
+async function renderIntegrationStepper(){
+  const stepper=$('integration-stepper');
+  try{
+    const status=await api('/api/integration-status');
+    if(!status.active){stepper.hidden=true;return;}
+    stepper.hidden=false;
+    const steps=$('stepper-steps'),current=$('stepper-current');
+    steps.replaceChildren();
+    const idx=status.current_index||0;
+    const total=status.total||0;
+    for(let i=0;i<total;i++){
+      const step=node('div','stepper-step');
+      if(i<idx){step.classList.add('completed');step.textContent='✓';}
+      else if(i===idx){step.classList.add('active');step.textContent=String(i+1);}
+      else{step.classList.add('pending');step.textContent=String(i+1);}
+      steps.append(step);
+    }
+    const elapsed=status.elapsed||0;
+    const slow=elapsed>120;
+    current.replaceChildren(
+      node('p','stepper-label','Проверка '+(idx+1)+' из '+total),
+      node('p','stepper-check',status.current_check||'Выполняется...'),
+      node('p',slow?'stepper-time slow':'stepper-time','Время: '+duration(elapsed)+(slow?' ⚠ Возможно зависание':''))
+    );
+  }catch(error){stepper.hidden=true;}
+}
 async function refresh(){
   if(refreshing)return;
   refreshing=true;
@@ -466,6 +492,7 @@ async function refresh(){
     renderObservers(latest);
     renderQuestions(latest);
     renderAnswers(latest);
+    await renderIntegrationStepper();
 
     $('connection-error').hidden=true;
     $('connection').textContent='Подключено';

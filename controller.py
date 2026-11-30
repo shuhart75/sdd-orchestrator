@@ -1005,7 +1005,10 @@ executed test names/counts, not just a successful command or test compilation.
                                       stderr=subprocess.STDOUT)
                 deadline = time.monotonic() + check.get('timeout', 600)
                 timed_out = False
-                token = self._display.start('Проверка ' + name + ' ' + str(len(reports)+1) + '/' + str(len(checks)), timeout=check.get('timeout', 600))
+                check_metadata = {'kind': 'checks', 'description': name, 'check_index': len(reports),
+                                 'check_total': len(checks), 'check_description': check.get('check', '')}
+                token = self._display.start('Проверка ' + name + ' ' + str(len(reports)+1) + '/' + str(len(checks)),
+                                           timeout=check.get('timeout', 600), metadata=check_metadata)
                 outcome = 'остановка с ошибкой'
                 try:
                     while proc.poll() is None and not stopping.is_set():
@@ -1135,8 +1138,16 @@ executed test names/counts, not just a successful command or test compilation.
         # Run the checks on the integrated main workspace
         checks = task.get('acceptance', {}).get('checks', [])
         if checks:
+            # Cap integration check timeouts at 180 seconds to prevent excessive hangs
+            integration_checks = []
+            for check in checks:
+                capped_check = dict(check)
+                original_timeout = check.get('timeout', 600)
+                capped_check['timeout'] = min(original_timeout, 180)
+                integration_checks.append(capped_check)
+
             try:
-                integration_results = self.checks(self.main, checks, 'integration-' + task['id'], stop_event=self.stop)
+                integration_results = self.checks(self.main, integration_checks, 'integration-' + task['id'], stop_event=self.stop)
                 record['integration_checks'] = integration_results
                 self.persist()  # Persist check results immediately
 
