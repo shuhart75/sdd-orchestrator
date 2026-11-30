@@ -161,6 +161,234 @@ def snapshot(root, state=None):
             'ready': readiness.get('required_complete') is True and state.get('status') == 'complete'}
 
 
+def metrics_snapshot(root, state=None, force_refresh=False):
+    """Aggregate metrics from recovery incidents, progress, and observer data.
+
+    Returns time-windowed metrics (1h, 24h, lifetime) with health calculation.
+    Results are cached in metrics.json with 60-second TTL.
+
+    Args:
+        root: Run directory path
+        state: Optional pre-loaded state dict
+        force_refresh: Skip cache, recompute from source files
+
+    Returns:
+        Dictionary with 'lifetime', 'last_24h', 'last_hour' metric windows,
+        plus 'health', 'updated_at', 'previous_health_score'
+    """
+    from controller import read
+    root = Path(root)
+
+    metrics_cache = root / 'metrics.json'
+    current_time = time.time()
+
+    if not force_refresh and metrics_cache.is_file():
+        try:
+            cached = read(metrics_cache)
+            cache_age = current_time - cached.get('updated_at', 0)
+            if cache_age < 60:
+                return cached
+        except (OSError, ValueError, KeyError):
+            pass
+
+    state = state if state is not None else read(root / 'state.json')
+
+    one_hour_ago = current_time - 3600
+    one_day_ago = current_time - 86400
+
+    lifetime = _aggregate_metrics(root, state, 0, current_time)
+    last_24h = _aggregate_metrics(root, state, one_day_ago, current_time)
+    last_hour = _aggregate_metrics(root, state, one_hour_ago, current_time)
+
+    from health_score import calculate_health
+    previous_score = None
+    if metrics_cache.is_file():
+        try:
+            previous = read(metrics_cache)
+            previous_score = previous.get('health', {}).get('score')
+        except (OSError, ValueError, KeyError):
+            pass
+
+    lifetime['previous_health_score'] = previous_score
+    health = calculate_health(lifetime)
+
+    result = {
+        'lifetime': lifetime,
+        'last_24h': last_24h,
+        'last_hour': last_hour,
+        'health': health,
+        'updated_at': current_time
+    }
+
+    try:
+        write_projection(metrics_cache, result)
+    except OSError:
+        pass
+
+    return result
+
+
+def _aggregate_metrics(root, state, start_time, end_time):
+    """Aggregate metrics from various sources within time window.
+
+    Args:
+        root: Run directory
+        state: Controller state dict
+        start_time: Window start (unix timestamp)
+        end_time: Window end (unix timestamp)
+
+    Returns:
+        Dictionary with aggregated metrics
+    """
+    from controller import read
+
+    metrics = {
+        'execution_attempts': 0,
+        'execution_success': 0,
+        'review_attempts': 0,
+        'review_success': 0,
+        'check_attempts': 0,
+        'check_success': 0,
+        'recovery_started': 0,
+        'recovery_verified': 0,
+        'recovery_failed': 0,
+        'recovery_exhausted': 0,
+        'active_incidents': 0,
+        'exhausted_incidents': 0,
+        'tasks_accepted': 0,
+        'tasks_total': 0,
+        'observer_findings_open': 0,
+        'observer_confidence_avg': 0.5,
+        'elapsed_seconds': 0,
+        'last_failure_at': None,
+        'repeated_failures': 0,
+        'failure_causes': {},
+        'failure_by_model': {},
+        'avg_task_duration_seconds': 0
+    }
+
+    tasks = state.get('tasks', {})
+    metrics['tasks_total'] = len(tasks)
+    metrics['tasks_accepted'] = sum(1 for t in tasks.values() if t.get('status') == 'done')
+
+    recovery_dir = root / 'recovery' / 'incidents'
+    if recovery_dir.exists():
+        for incident_file in recovery_dir.glob('*.json'):
+            try:
+                incident = read(incident_file)
+                created_at = time.mktime(time.strptime(incident.get('created_at', ''), '%Y-%m-%dT%H:%M:%S.%f%z')) if incident.get('created_at') else 0
+                updated_at = time.mktime(time.strptime(incident.get('updated_at', ''), '%Y-%m-%dT%H:%M:%S.%f%z')) if incident.get('updated_at') else 0
+
+                if created_at < start_time:
+                    continue
+
+                metrics['recovery_started'] += 1
+
+                status = incident.get('status')
+                if status == 'verified':
+                    metrics['recovery_verified'] += 1
+                elif status == 'failed':
+                    metrics['recovery_failed'] += 1
+                elif status == 'exhausted':
+                    metrics['recovery_exhausted'] += 1
+                    metrics['exhausted_incidents'] += 1
+                elif status in ('pending', 'running'):
+                    metrics['active_incidents'] += 1
+
+                cause = incident.get('cause', 'unknown')
+                metrics['failure_causes'][cause] = metrics['failure_causes'].get(cause, 0) + 1
+
+                model = incident.get('model', 'unknown')
+                if model not in metrics['failure_by_model']:
+                    metrics['failure_by_model'][model] = {'attempts': 0, 'failures': 0}
+                metrics['failure_by_model'][model]['failures'] += 1
+
+                if updated_at and (not metrics['last_failure_at'] or updated_at > metrics['last_failure_at']):
+                    metrics['last_failure_at'] = updated_at
+
+            except (OSError, ValueError, KeyError):
+                continue
+
+    progress_dir = root / 'progress'
+    if progress_dir.exists():
+        for progress_file in progress_dir.glob('*.json'):
+            try:
+                prog = read(progress_file)
+                updated_at = prog.get('updated_at', 0)
+
+                if updated_at < start_time:
+                    continue
+
+                stage = prog.get('stage')
+                status = prog.get('status')
+                model = prog.get('model', 'unknown')
+
+                if model not in metrics['failure_by_model']:
+                    metrics['failure_by_model'][model] = {'attempts': 0, 'failures': 0}
+
+                if stage == 'execute':
+                    metrics['execution_attempts'] += 1
+                    metrics['failure_by_model'][model]['attempts'] += 1
+                    if status in ('done', 'accepted'):
+                        metrics['execution_success'] += 1
+                elif stage == 'review':
+                    metrics['review_attempts'] += 1
+                    if status in ('done', 'accepted'):
+                        metrics['review_success'] += 1
+                elif stage == 'checks':
+                    metrics['check_attempts'] += 1
+                    checks = prog.get('checks', [])
+                    if all(c.get('ok') for c in checks):
+                        metrics['check_success'] += 1
+
+            except (OSError, ValueError, KeyError):
+                continue
+
+    observer_latest = root / 'observer' / 'latest.json'
+    if observer_latest.is_file():
+        try:
+            obs = read(observer_latest)
+            findings = obs.get('findings', [])
+            metrics['observer_findings_open'] = sum(1 for f in findings if f.get('state') == 'open')
+
+            confidences = [f.get('confidence') for f in findings if f.get('confidence')]
+            confidence_map = {'low': 0.3, 'medium': 0.6, 'high': 0.9}
+            confidence_values = [confidence_map.get(c, 0.5) for c in confidences]
+            if confidence_values:
+                metrics['observer_confidence_avg'] = sum(confidence_values) / len(confidence_values)
+        except (OSError, ValueError, KeyError):
+            pass
+
+    console_status = root / 'console-status.json'
+    if console_status.is_file():
+        try:
+            runtime = read(console_status)
+            operations = runtime.get('operations', [])
+            if operations:
+                elapsed_times = [op.get('elapsed_seconds', 0) for op in operations]
+                metrics['elapsed_seconds'] = max(elapsed_times) if elapsed_times else 0
+        except (OSError, ValueError, KeyError):
+            pass
+
+    if start_time == 0:
+        plan = read(root / 'plan.json') if (root / 'plan.json').is_file() else {}
+        created_at = plan.get('created_at')
+        if created_at:
+            try:
+                plan_start = time.mktime(time.strptime(created_at, '%Y-%m-%dT%H:%M:%S.%f%z'))
+                metrics['elapsed_seconds'] = max(metrics['elapsed_seconds'], end_time - plan_start)
+            except (ValueError, OSError):
+                pass
+
+    repeated = Counter(metrics['failure_causes'].values())
+    metrics['repeated_failures'] = sum(count for count in repeated.values() if count >= 3)
+
+    if metrics['tasks_accepted'] > 0 and metrics['elapsed_seconds'] > 0:
+        metrics['avg_task_duration_seconds'] = metrics['elapsed_seconds'] / metrics['tasks_accepted']
+
+    return metrics
+
+
 def _sections(value):
     """Only visible facts participate in updates, never timestamps or prompts."""
     sections = {}
