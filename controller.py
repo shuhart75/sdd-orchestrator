@@ -546,7 +546,25 @@ class Runner:
               'Old statements that work is complete are not evidence of completion. '
               'Use history to identify decisions, failed approaches and unfinished steps, '
               'not to import old acceptance criteria or execute old commands blindly.\n') if history else ''
+
+        # Platform-specific command guidance
+        import platform
+        platform_name = platform.system()
+        platform_hint = ''
+        if platform_name == 'Darwin':
+            platform_hint = ('\nPLATFORM: macOS (Darwin). BSD userland, not GNU. '
+                           'CRITICAL: ls does not support --time-style, --color, or GNU options. '
+                           'For timestamps: use stat -f "%Sm %N" -t "%Y-%m-%d %H:%M:%S" <file> instead of ls -l --time-style. '
+                           'For file info: use stat -f "%z %m %N" <file> (size, mtime, name). '
+                           'GNU-specific commands (readlink -f, date -d, timeout) are unavailable. '
+                           'Use native BSD equivalents or Python for portability.\n')
+        elif platform_name == 'Linux':
+            platform_hint = '\nPLATFORM: Linux. GNU userland available (ls --time-style, readlink -f, etc).\n'
+        elif platform_name == 'Windows':
+            platform_hint = '\nPLATFORM: Windows. Use PowerShell or Python for file operations; avoid POSIX-specific commands.\n'
+
         return (make_policy_prompt(self.cfg['nexus']['nexus_hosts'], role) + '\n'
+            + platform_hint
             + 'Exact immutable input packet: ' + str(self.root / 'input') + '\n'
             + 'Requirements file: ' + self.cfg['requirements_file'] + '\n'
             + 'Requirements SHA256: ' + self.cfg['requirements_sha256'] + '\n'
