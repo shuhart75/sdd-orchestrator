@@ -1124,6 +1124,34 @@ executed test names/counts, not just a successful command or test compilation.
         if hashlib.sha256(delta).hexdigest() != record['patch']['sha256']:
             self.logger.error('Integration failed: task_id=%s reason=commit_patch_mismatch', task['id'])
             raise Blocked('Integration commit does not contain the accepted patch exactly; hook changes preserved')
+
+        # CRITICAL FIX: Run integration checks on main workspace after patch is applied
+        self.logger.info('Integration checks starting: task_id=%s head=%s', task['id'], head[:12])
+
+        # Run the checks on the integrated main workspace
+        checks = task.get('acceptance', {}).get('checks', [])
+        if checks:
+            try:
+                integration_results = self.checks(self.main, checks, 'integration-' + task['id'], stop_event=self.stop)
+                record['integration_checks'] = integration_results
+
+                # Verify all checks passed
+                all_passed = all(c.get('ok') for c in integration_results)
+                if not all_passed:
+                    failed_checks = [c['check'] for c in integration_results if not c.get('ok')]
+                    self.logger.error('Integration checks failed: task_id=%s failed_checks=%s',
+                                     task['id'], failed_checks)
+                    raise Blocked(f'Integration checks failed: {", ".join(failed_checks)}')
+
+                self.logger.info('Integration checks passed: task_id=%s checks=%d',
+                               task['id'], len(integration_results))
+            except Exception as exc:
+                self.logger.error('Integration check execution failed: task_id=%s error=%s',
+                                 task['id'], str(exc), exc_info=True)
+                raise
+        else:
+            self.logger.warning('No integration checks defined: task_id=%s', task['id'])
+
         record.update(status='done', integrated_head=head)
         self.state['main_head'] = head
         self.persist()
