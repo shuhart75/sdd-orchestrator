@@ -48,15 +48,26 @@ function renderSummary(value) {
   $('nav-sessions').textContent=uncertain?'?':String(active.length);
   $('nav-questions').textContent=String(count);$('question-count').textContent=String(count);
   $('session-note').textContent=uncertain?'Наблюдение требует обновления':run.requires_resume?'Контроллер не выполняет работу':'Включая аудиторов';
-  $('status-heading').textContent=value.summary||label(run.status);
   const finalStage=value.stages?.find(s=>s.id==='integration');
-  $('status-description').textContent=run.ready?'Все задачи и итоговая приёмка завершены.':
-    run.accepted_tasks===run.total_tasks&&run.total_tasks?`Все ${run.total_tasks} задач приняты. ${uncertain?'Текущее исполнение итоговой приёмки не подтверждено.':finalStage?.status==='running'?'Идёт итоговая приёмка результата.':finalStage?.status==='done'?'Итоговая приёмка пройдена, ожидается подтверждение готовности.':'Итоговая приёмка: '+label(finalStage?.status)+'.'}`:
-    run.requires_resume?'Контроллер остановлен. Продолжите работу через мастер выше.':'Подробности текущей работы показаны в этапах и сессиях ниже.';
-  if(run.pending_inputs)$('status-description').textContent=run.requires_resume?'Вводные сохранены. Продолжите запуск, чтобы применить их и проверить результат.':'Вводные сохранены. Контроллер применит их после завершения текущих операций.';
+
+  // Priority: show action-required state if questions are waiting
+  if(count>0){
+    $('status-kicker').textContent='ТРЕБУЕТСЯ ДЕЙСТВИЕ';
+    $('status-heading').textContent=count===1?'Нужен ваш ответ на вопрос':'Нужен ваш ответ на '+count+' вопрос'+(count>4?'ов':count>1?'а':'');
+    $('status-description').textContent='Работа приостановлена до получения вашего решения. Контроллер продолжит выполнение после того, как вы ответите на вопросы ниже.';
+  } else {
+    $('status-kicker').textContent='СОСТОЯНИЕ ЗАПУСКА';
+    $('status-heading').textContent=value.summary||label(run.status);
+    $('status-description').textContent=run.ready?'Все задачи и итоговая приёмка завершены.':
+      run.accepted_tasks===run.total_tasks&&run.total_tasks?`Все ${run.total_tasks} задач приняты. ${uncertain?'Текущее исполнение итоговой приёмки не подтверждено.':finalStage?.status==='running'?'Идёт итоговая приёмка результата.':finalStage?.status==='done'?'Итоговая приёмка пройдена, ожидается подтверждение готовности.':'Итоговая приёмка: '+label(finalStage?.status)+'.'}`:
+      run.requires_resume?'Контроллер остановлен. Продолжите работу через мастер выше.':'Подробности текущей работы показаны в этапах и сессиях ниже.';
+    if(run.pending_inputs)$('status-description').textContent=run.requires_resume?'Вводные сохранены. Продолжите запуск, чтобы применить их и проверить результат.':'Вводные сохранены. Контроллер применит их после завершения текущих операций.';
+  }
+
   document.querySelector('.status-banner').classList.toggle('attention',Boolean(count||uncertain||run.attention.requires_action||run.status==='interrupted'));
   if(!run.ready&&run.accepted_tasks===run.total_tasks&&run.total_tasks){$('remaining').textContent='Итоговая приёмка';$('remaining-note').textContent=label(finalStage?.status);}
   $('answer-shortcut').hidden=!count;
+  if(count>0)$('answer-shortcut').textContent='Ответить на вопросы →';
   $('log-path').textContent=run.log_path;
 }
 function renderRecovery(value){

@@ -356,6 +356,15 @@ h3 {
   background: #2b2922;
 }
 
+.status-banner.attention .eyebrow {
+  color: var(--amber);
+  font-weight: 600;
+}
+
+.status-banner.attention h2 {
+  color: var(--amber);
+}
+
 /* ==================== METRICS ==================== */
 
 .metrics {
