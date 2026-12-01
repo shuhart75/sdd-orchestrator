@@ -593,7 +593,14 @@ function renderManagement(value){
   if(picker.dataset.signature!==signature){picker.replaceChildren();if(!m.runs.length){const option=node('option',null,'Сохранённых запусков нет');option.value='';picker.append(option);}for(const run of m.runs){const option=node('option',null,run.name+' · '+label(run.status));option.value=run.key;picker.append(option);}picker.dataset.signature=signature;}
   picker.value=m.runs.length?m.selected:'';
   const busy=m.operations.some(op=>['queued','running','waiting'].includes(op.status)&&['new','resume','restart','export'].includes(op.action));
-  $('controller-state').textContent=runtime.active?(runtime.stop_requested?'ОСТАНАВЛИВАЕТСЯ':'КОНТРОЛЛЕР РАБОТАЕТ'):'КОНТРОЛЛЕР ОСТАНОВЛЕН';
+
+  // Check controller age and show warning if stale
+  const uptimeHours = runtime.uptime_seconds ? Math.floor(runtime.uptime_seconds / 3600) : null;
+  const isStale = uptimeHours !== null && uptimeHours >= 24;
+
+  $('controller-state').textContent=runtime.active?(runtime.stop_requested?'ОСТАНАВЛИВАЕТСЯ':isStale?'ТРЕБУЕТСЯ ПЕРЕЗАПУСК':'КОНТРОЛЛЕР РАБОТАЕТ'):'КОНТРОЛЛЕР ОСТАНОВЛЕН';
+  $('controller-state').className = 'tag' + (isStale ? ' stale-controller' : '');
+
   const selected=m.runs.some(r=>r.key===m.selected);
   $('action-resume').disabled=!selected||runtime.active||busy;
   $('action-new').disabled=runtime.active||busy;
@@ -604,7 +611,26 @@ function renderManagement(value){
   $('action-diagnostics').textContent=collecting?'Собираем диагностику…':'Снять диагностику';
   renderDiagnostics(m);
   $('action-export').disabled=!selected||runtime.active||busy||!value.run.ready;
-  $('control-note').textContent=runtime.reason||(runtime.stop_requested?'Запрос принят. Ожидаем завершения работы и освобождения блокировки.':'Закрытие вкладки не останавливает работу. Все подтверждения мастера появятся здесь.');
+
+  // Build control note with uptime info
+  let controlNote = '';
+  if (runtime.reason) {
+    controlNote = runtime.reason;
+  } else if (runtime.stop_requested) {
+    controlNote = 'Запрос принят. Ожидаем завершения работы и освобождения блокировки.';
+  } else {
+    controlNote = 'Закрытие вкладки не останавливает работу. Все подтверждения мастера появятся здесь.';
+    if (uptimeHours !== null && runtime.active) {
+      const days = Math.floor(uptimeHours / 24);
+      const hours = uptimeHours % 24;
+      const uptimeStr = days > 0 ? `${days} дн ${hours} ч` : `${hours} ч`;
+      controlNote += ` Контроллер работает ${uptimeStr}.`;
+      if (isStale) {
+        controlNote += ' ⚠ Рекомендуется перезапуск для применения обновлений кода.';
+      }
+    }
+  }
+  $('control-note').textContent = controlNote;
   const brief=$('operation-latest');brief.replaceChildren();const recent=m.operations.find(op=>['queued','running','waiting'].includes(op.status))||m.operations[0];if(recent){brief.append(node('p','muted',(actionNames[recent.action]||recent.action)+' · '+(operationStates[recent.status]||recent.status)));if(recent.notice)brief.append(node('p','muted',recent.notice));if(recent.error)brief.append(node('p','question-message',recent.error));if(recent.artifact&&recent.status==='succeeded'){const button=node('button','button secondary','Скачать результат операции');button.onclick=()=>downloadArtifact(recent);brief.append(button);}}
   brief.hidden=!startup.hidden&&recent?.id===attempt?.id;
   const list=$('operation-list');list.replaceChildren();
