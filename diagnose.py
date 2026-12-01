@@ -56,7 +56,7 @@ def find_app_root():
         return macos_path
 
     # Попробовать Linux путь
-    linux_path = Path.home() / '.local' / 'share' / 'gigacode-sdd'
+    linux_path = Path.home() / '.local' / 'state' / 'gigacode-sdd'
     if linux_path.exists():
         return linux_path
 
