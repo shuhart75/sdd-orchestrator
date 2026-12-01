@@ -1,16 +1,13 @@
 #!/usr/bin/env python3
-"""SDD Orchestrator Diagnostic and Auto-Fix Script
+"""SDD Orchestrator: наблюдения состояния без завершения процессов по портам.
 
-Проверяет состояние системы и автоматически исправляет распространенные проблемы:
-- Занятые порты (убивает orphaned процессы)
-- Проверяет работу self-healing системы
-- Проверяет инициализацию rule_integration
-- Показывает статистику и рекомендации
-- Автоматически перезапускает контроллер на новом коде (опция --restart)
+Проверяет логи, правила и инциденты. --restart явно запрашивает
+кооперативную остановку и продолжение; отсутствие строки в логе не доказывает
+устаревшую версию и не разрешает автоматический перезапуск.
 
 Использование:
   python3 diagnose.py              # диагностика + рекомендации
-  python3 diagnose.py --restart    # диагностика + автоматический перезапуск контроллера
+  python3 diagnose.py --restart    # явный кооперативный перезапуск контроллера
   python3 diagnose.py /path/to/run # указать конкретный run
 """
 
@@ -482,7 +479,7 @@ def main():
             print_ok("rule_integration инициализирован")
         else:
             print_warning("rule_integration НЕ найден в логах")
-            print_info("Возможно, контроллер запущен со старым кодом")
+            print_info('Версия по отсутствию строки в журнале неизвестна')
 
         if log_status['has_investigation_manager']:
             print_ok("investigation_manager инициализирован")
@@ -521,13 +518,13 @@ def main():
     print_header("Рекомендации")
 
     recommendations = []
-    needs_restart = False
+    needs_restart = auto_restart
 
     if occupied_ports:
         recommendations.append('Есть слушатели портов; сверьте их с выбранными службами запуска.')
 
     if not sh_status['enabled']:
-        recommendations.append("⚠ Self-Healing система не активна - возможно нужен перезапуск контроллера")
+        recommendations.append('Нет подтверждения активности self-healing; проверьте конфигурацию и журнал компонента.')
 
     if log_status.get('exists') and not log_status.get('has_rule_integration'):
         recommendations.append('В доступном хвосте логов нет инициализации правил; версия контроллера по этому признаку неизвестна.')

@@ -13,7 +13,7 @@ import urllib.request
 from urllib.parse import urlsplit
 
 import operator_questions as oq
-from platform_support import launch_process, process_exists, process_scope_pids, stop_process_scope, stop_process_scope_by_pid
+from platform_support import launch_process, process_scope_pids, stop_process_scope
 from service_inventory import inspect_services
 from workspace import clone_snapshot
 

@@ -72,6 +72,7 @@ def candidate(runner, task, value):
         'status': value['status'], 'resource_wait': value.get('resource_wait'), 'history': history,
         'acceptance_wait': value.get('acceptance_wait'),
         'workspace': value.get('workspace'), 'attempt': value.get('attempts'),
+        'scope': value.get('scope'),
         'metrics_events': value.get('metrics_events', []),
         'checks_binding': value.get('checks_binding'),
         # This projection describes recorded evidence, never live acceptance.
@@ -310,31 +311,45 @@ def _aggregate_metrics(root, state, start_time, end_time):
             except (OSError, ValueError, KeyError):
                 continue
 
-    progress_dir = root / 'progress'
-    if progress_dir.exists():
-        for progress_file in progress_dir.glob('*.json'):
-            try:
-                prog = read(progress_file)
-                model = prog.get('model', 'unknown')
+    # Candidate checkpoints retain previous portfolio scopes, whereas the UI
+    # projection for a task/model is overwritten by the next scope. Count each
+    # scope once and keep legacy projections as a fallback.
+    sources = {}
+    for progress_file in sorted((root / 'progress').glob('*.json')):
+        try:
+            prog = read(progress_file)
+            sources[(prog.get('task'), prog.get('model'), prog.get('scope'))] = prog
+        except (OSError, ValueError):
+            continue
+    for checkpoint in sorted((root / 'execution-cycles').glob('*/*/candidate.json')):
+        try:
+            prog = read(checkpoint)
+            if prog.get('task') and prog.get('scope'):
+                sources[(prog['task'], prog.get('model'), prog['scope'])] = prog
+        except (OSError, ValueError):
+            continue
+    for prog in sources.values():
+        try:
+            model = prog.get('model', 'unknown')
 
-                if model not in metrics['failure_by_model']:
-                    metrics['failure_by_model'][model] = {'attempts': 0, 'failures': 0}
+            if model not in metrics['failure_by_model']:
+                metrics['failure_by_model'][model] = {'attempts': 0, 'failures': 0}
 
-                # Durable events survive stage changes and resume. Legacy
-                # projections lack history: do not invent lifetime successes.
-                for event in prog.get('metrics_events', []):
-                    if not start_time <= event['at'] <= end_time:
-                        continue
-                    prefix = {'execute': 'execution', 'checks': 'check', 'review': 'review'}.get(event['stage'])
-                    if prefix:
-                        metrics[prefix + '_attempts'] += 1
-                        if event.get('ok') is True:
-                            metrics[prefix + '_success'] += 1
-                        if prefix == 'execution':
-                            metrics['failure_by_model'][model]['attempts'] += 1
+            # Durable events survive stage changes and resume. Legacy
+            # projections lack history: do not invent lifetime successes.
+            for event in prog.get('metrics_events', []):
+                if not start_time <= event['at'] <= end_time:
+                    continue
+                prefix = {'execute': 'execution', 'checks': 'check', 'review': 'review'}.get(event['stage'])
+                if prefix:
+                    metrics[prefix + '_attempts'] += 1
+                    if event.get('ok') is True:
+                        metrics[prefix + '_success'] += 1
+                    if prefix == 'execution':
+                        metrics['failure_by_model'][model]['attempts'] += 1
 
-            except (OSError, ValueError, KeyError):
-                continue
+        except (OSError, ValueError, KeyError):
+            continue
 
     observer_latest = root / 'observer' / 'latest.json'
     if observer_latest.is_file():

@@ -126,6 +126,10 @@ class InvestigationManager:
 
         # Step 2: Analyze root cause
         analysis = self.analyzer.analyze(investigation)
+        analysis_path = self.root / ('analysis-' + self._occurrence(incident_data) + '.json')
+        from controller import save
+        save(analysis_path, {'incident_id': incident_id, 'analysis': analysis,
+                            'investigation': investigation.get('report_path'), 'verified': False})
         logger.info('Root cause analysis: %s (confidence: %.2f)',
                    analysis.get('root_cause'),
                    analysis.get('confidence', 0))
@@ -134,8 +138,15 @@ class InvestigationManager:
         rule = None
         rule_stored = False
 
-        if analysis.get('confidence', 0) >= 0.70:
-            rule = self.generator.generate(analysis, incident)
+        hypothesis_advice = analysis.get('pattern') == 'llm_analyzed'
+        if analysis.get('confidence', 0) >= 0.70 or hypothesis_advice:
+            proposed = dict(analysis)
+            if hypothesis_advice:
+                # Tool-free model output may inform the next guarded execution;
+                # it never selects an automatic mutation or confirms a fix.
+                proposed['recommended_action'] = 'add_context_rule'
+                proposed['root_cause'] = 'Unverified incident hypothesis: ' + str(analysis.get('root_cause'))
+            rule = self.generator.generate(proposed, incident)
             logger.info('Rule generated: %s', rule.get('rule_id'))
 
             # Step 4: Store rule
@@ -152,6 +163,7 @@ class InvestigationManager:
         return {
             'incident_id': incident_id,
             'investigation_saved': bool(investigation.get('report_path')) and not investigation.get('error'),
+            'analysis_path': str(analysis_path),
             'root_cause': analysis.get('root_cause'),
             'confidence': analysis.get('confidence'),
             'pattern': analysis.get('pattern'),
@@ -181,21 +193,23 @@ class InvestigationManager:
 
         # Determine incident type from cause/stage
         cause = incident_data.get('cause', '')
+        message = incident_data.get('reason') or incident_data.get('evidence_excerpt') or ''
+        diagnostic = (cause + ' ' + message).lower()
         stage = incident_data.get('stage', '')
 
         incident_type = 'recovery_failure'
-        if 'artifact' in cause.lower() or 'symlink' in cause.lower():
+        if 'artifact' in diagnostic or 'symlink' in diagnostic:
             incident_type = 'service_artifact_error'
-        elif 'port' in cause.lower():
+        elif 'port' in diagnostic:
             incident_type = 'port_conflict_error'
-        elif 'dependency' in cause.lower() or 'module' in cause.lower():
+        elif 'dependency' in diagnostic or 'module' in diagnostic:
             incident_type = 'dependency_error'
-        elif 'timeout' in cause.lower():
+        elif 'timeout' in diagnostic:
             incident_type = 'timeout_error'
 
         return {
             'type': incident_type,
-            'message': incident_data.get('reason', ''),
+            'message': message,
             'task': task_id,
             'candidate': candidate,
             'timestamp': incident_data.get('updated_at', datetime.now().isoformat()),

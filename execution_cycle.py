@@ -803,7 +803,7 @@ def _execute_task_once(runner, task, record):
             work = origin if index == 0 else runner.root / 'workers' / (task['id'] + '-alternative-' + uuid.uuid4().hex[:12])
             if index:
                 clone_snapshot(origin, work, include_dirty=True)
-            value = {'workspace': str(work), 'base': record['base'], 'scope': scope, 'model': model,
+            value = {'workspace': str(work), 'base': record['base'], 'scope': scope, 'model': model, 'task': task['id'],
                      'attempts': record.get('attempts', 0) if index == 0 else 0,
                      'failures': 0, 'strategy': 0, 'stagnation': 0, 'status': 'pending',
                      'stage': 'execute', 'history': [], 'evidence_files': {},

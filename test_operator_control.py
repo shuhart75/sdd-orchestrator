@@ -70,7 +70,7 @@ class ControlTests(unittest.TestCase):
         child = Mock()
         child.poll.return_value = None
         payload = self.payload()
-        with patch('operator_actions.subprocess.Popen', return_value=child) as launch:
+        with patch('platform_support.launch_process', return_value=child) as launch:
             receipt = self.actions.submit(self.config, payload)
             self.assertEqual(self.actions.submit(self.config, payload), receipt)
             launch.assert_called_once()
@@ -86,7 +86,7 @@ class ControlTests(unittest.TestCase):
     def test_stale_revision_cannot_launch_changed_config(self):
         payload = self.payload()
         save(self.config, {'different': True})
-        with patch('operator_actions.subprocess.Popen') as launch:
+        with patch('platform_support.launch_process') as launch:
             with self.assertRaises(ValueError):
                 self.actions.submit(self.config, payload)
             launch.assert_not_called()

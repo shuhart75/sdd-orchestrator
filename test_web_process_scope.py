@@ -58,6 +58,28 @@ class WebProcessScopeTests(unittest.TestCase):
             scope.terminate(value, force=True)
         kill.assert_not_called()
 
+    def test_native_birth_identity_is_stable_and_differs_between_processes(self):
+        current = scope.identity(os.getpid())
+        self.assertIsNotNone(current)
+        self.assertEqual(current, scope.identity(os.getpid()))
+        child = subprocess.Popen([sys.executable, '-c', 'import time;time.sleep(60)'])
+        try:
+            self.assertIsNotNone(scope.identity(child.pid))
+            self.assertNotEqual(current, scope.identity(child.pid))
+        finally:
+            child.kill()
+            child.wait(timeout=10)
+
+    def test_second_healthy_web_instance_does_not_clean_first(self):
+        first = scope.Scope(self.root / 'scopes')
+        self.addCleanup(first.close)
+        child = first.launch([sys.executable, '-c', 'import time;time.sleep(60)'])
+        second = scope.Scope(self.root / 'scopes')
+        self.addCleanup(second.close)
+        second.close()
+        self.assertIsNone(child.poll())
+        self.assertFalse((first.folder / 'closing.json').exists())
+
     def test_restart_reconciles_abandoned_scope_and_preserves_history(self):
         old = self.root / 'scopes/old'
         (old / 'members').mkdir(parents=True)
@@ -71,8 +93,7 @@ class WebProcessScopeTests(unittest.TestCase):
         self.assertTrue((old / 'cleaned.json').exists())
         self.assertTrue((old / 'members' / (str(child.pid) + '.json')).exists())
 
-    @unittest.skipIf(os.name == 'nt', 'SIGKILL is POSIX; Windows uses kill-on-close Jobs')
-    def test_http_owner_sigkill_triggers_independent_guardian_cleanup(self):
+    def test_http_owner_kill_triggers_independent_cleanup(self):
         ready = self.root / 'ready.json'
         program = ('import json,pathlib,sys,time;from web_process_scope import Scope;'
                    f's=Scope({str(self.root / "scopes")!r});'

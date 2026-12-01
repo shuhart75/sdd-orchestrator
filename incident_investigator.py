@@ -165,7 +165,7 @@ class IncidentInvestigator:
                             })
 
             # Sort by timestamp
-            timeline.sort(key=lambda x: x.get('timestamp', ''))
+            timeline.sort(key=lambda x: str(x.get('timestamp') or ''))
 
         except Exception as e:
             logger.warning('Failed to build timeline: %s', e)

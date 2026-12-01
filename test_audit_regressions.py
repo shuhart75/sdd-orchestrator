@@ -130,6 +130,47 @@ class RuleRegressionTests(unittest.TestCase):
         result = RuleApplicator(Mock())._execute_rule({'rule_id': 'x', 'rule_type': 'workflow_modification'}, {})
         self.assertFalse(result['success'])
 
+    def test_artifact_error_blocks_and_skipped_rule_does_not_inflate_stats(self):
+        manager = Mock()
+        manager.get_applicable_rules.return_value = [
+            {'rule_id': 'skip', 'action': 'install_dependency'},
+            {'rule_id': 'broken', 'action': 'dereference_artifacts', 'execution': {'artifact': '../escape'}}]
+        result = RuleApplicator(manager).apply_rules('after_build', 'be', {'workspace': str(self.root)})
+        self.assertTrue(result['blocked'])
+        self.assertEqual(result['skipped_count'], 1)
+        self.assertEqual(result['success_count'], 0)
+        self.assertEqual(result['applied_count'], 1)
+        manager.record_rule_application.assert_called_once_with('broken', False, False)
+
+    def test_occurrence_changes_retry_and_unsaved_investigation_is_not_processed(self):
+        from investigation_manager import InvestigationManager
+        manager = InvestigationManager(SimpleNamespace(root=self.root))
+        incident = {'id': 'same', 'status': 'exhausted', 'updated_at': '2026-12-01T10:00:00Z'}
+        with patch.object(manager, '_investigate_incident', return_value={'rule_stored': False, 'investigation_saved': False}) as investigate:
+            manager.check_and_investigate({'incidents': [incident]})
+            manager.check_and_investigate({'incidents': [incident]})
+            self.assertEqual(investigate.call_count, 2)
+        with patch.object(manager, '_investigate_incident', return_value={'rule_stored': True, 'investigation_saved': True}) as investigate:
+            manager.check_and_investigate({'incidents': [incident]})
+            manager.check_and_investigate({'incidents': [incident]})
+            manager.check_and_investigate({'incidents': [{**incident, 'occurrences': 2}]})
+            self.assertEqual(investigate.call_count, 2)
+
+    def test_model_hypothesis_is_saved_and_delivered_only_as_unverified_advice(self):
+        from investigation_manager import InvestigationManager
+        manager = InvestigationManager(SimpleNamespace(root=self.root))
+        incident = {'id': 'unknown', 'task_id': 'be', 'status': 'failed', 'reason': 'new error'}
+        with patch.object(manager.investigator, 'investigate', return_value={'report_path': 'evidence.json'}), \
+             patch.object(manager.analyzer, 'analyze', return_value={'root_cause': 'hypothesis', 'confidence': .69,
+                 'pattern': 'llm_analyzed', 'recommended_action': 'install_dependency', 'details': {'fix': 'inspect input'}}):
+            result = manager._investigate_incident(incident)
+        self.assertTrue(result['rule_stored'])
+        self.assertTrue(Path(result['analysis_path']).exists())
+        rule = manager.repository.get(result['rule_id'])
+        self.assertEqual(rule['rule_type'], 'context_addition')
+        self.assertIn('Unverified', rule['execution']['content'])
+        self.assertFalse(read(result['analysis_path'])['verified'])
+
     def test_rule_ids_are_unique_and_dependency_is_advice_not_installation(self):
         generator = RuleGenerator(SimpleNamespace(root=self.root))
         ids = {generator._generate_rule_id('test', {'task': 'be'}) for _ in range(100)}
@@ -171,6 +212,17 @@ class EvidenceRegressionTests(unittest.TestCase):
         self.assertEqual(detect_stall(self.root)['reason'], 'operation_idle')
         save(self.root / 'state.json', {'status': 'complete'})
         self.assertIsNone(detect_stall(self.root))
+
+    def test_metrics_keep_previous_scope_without_double_counting_projection(self):
+        from run_status import _aggregate_metrics
+        for scope in ('previous', 'current'):
+            value = {'task': 'be', 'model': 'm', 'scope': scope, 'metrics_events': [
+                {'at': time.time(), 'stage': 'execute', 'ok': True}]}
+            save(self.root/'execution-cycles'/scope/'m/candidate.json', value)
+        save(self.root/'progress/a.json', value)
+        metrics = _aggregate_metrics(self.root, {}, 0, time.time() + 1)
+        self.assertEqual(metrics['execution_attempts'], 2)
+        self.assertEqual(metrics['execution_success'], 2)
 
     def test_diagnostic_reads_component_log_and_never_kills_by_port(self):
         import diagnose

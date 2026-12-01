@@ -115,7 +115,8 @@ def live(value):
 
 
 def capture(folder):
-    owned = {v['pid'] for v in members(folder) if live(v)}
+    records = {v['pid']: v for v in members(folder) if live(v)}
+    owned = set(records)
     parents = process_tree()
     # An immediate double-fork can disappear between ancestry samples. The
     # private scope token survives setsid/reparenting; ports/cwd do not qualify.
@@ -124,6 +125,7 @@ def capture(folder):
             try:
                 register(folder, pid)
                 owned.add(pid)
+                records[pid] = {'pid': pid, 'birth': identity(pid)}
             except OSError:
                 pass
     changed = True
@@ -131,11 +133,14 @@ def capture(folder):
         changed = False
         for pid, parent in parents.items():
             if parent in owned and pid not in owned:
+                if not live(records[parent]):
+                    continue
                 try:
                     register(folder, pid)
                 except OSError:
                     continue  # A short-lived descendant may already have exited.
                 owned.add(pid)
+                records[pid] = {'pid': pid, 'birth': identity(pid)}
                 changed = True
     return owned
 
