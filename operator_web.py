@@ -58,39 +58,8 @@ class OperatorServer(ThreadingHTTPServer):
         self.log_handler.setFormatter(logging.Formatter('%(asctime)s %(message)s'))
         self.logger.addHandler(self.log_handler)
 
-        # Cleanup orphaned processes on common dev ports
-        self._cleanup_orphaned_ports()
-
-    def _cleanup_orphaned_ports(self):
-        """Kill orphaned processes on common development ports to prevent 'port occupied' errors."""
-        common_ports = range(3000, 3011)  # Common dev server ports
-        try:
-            from service_inventory import inspect_services
-            inventory = inspect_services()
-
-            if not inventory.get('complete'):
-                self.logger.warning('Could not inspect services for port cleanup')
-                return
-
-            killed_count = 0
-            for service in inventory.get('services', []):
-                for port in service.get('ports', []):
-                    if port in common_ports:
-                        pid = service.get('pid')
-                        if pid:
-                            try:
-                                from platform_support import stop_process_scope_by_pid
-                                stop_process_scope_by_pid(pid)
-                                killed_count += 1
-                                self.logger.info('Killed orphaned process on port %d (PID %d)', port, pid)
-                            except Exception as e:
-                                self.logger.warning('Failed to kill process on port %d: %s', port, e)
-
-            if killed_count > 0:
-                self.logger.info('Cleaned up %d orphaned processes', killed_count)
-
-        except Exception as e:
-            self.logger.warning('Port cleanup failed: %s', e)
+        # Note: Port cleanup removed - it was killing legitimate project services
+        # Use diagnose.py to clean up orphaned ports if needed
 
     def server_close(self):
         super().server_close()
