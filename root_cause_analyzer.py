@@ -339,15 +339,16 @@ Format response as JSON:
     def _call_llm_for_analysis(self, prompt: str) -> Optional[str]:
         """Call LLM for analysis."""
         try:
-            # Use runner's model configuration
-            # This is a simplified version - integrate with actual LLM client
-            logger.info('Calling LLM for root cause analysis')
-
-            # TODO: Integrate with actual LLM client (Anthropic API, etc)
-            # For now, return None to indicate LLM not available
-            # In production, this would call the LLM and return response
-
-            return None
+            # Reuse the observer's isolated, tool-free CLI profile. Never add
+            # an external API dependency or run an unrestricted model session.
+            session = getattr(self.runner, 'incident_analysis_session', None)
+            if session is None:
+                logger.info('Isolated analysis session unavailable; preserving unknown cause')
+                return None
+            result = session(prompt)
+            if not result.get('ok') or result.get('tool_calls'):
+                return None
+            return result.get('text')
 
         except Exception as e:
             logger.exception('LLM call failed: %s', e)
@@ -358,10 +359,14 @@ Format response as JSON:
         try:
             # Try to parse as JSON
             result = json.loads(analysis)
+            confidence = float(result.get('confidence', 0))
+            if not 0 <= confidence <= 1 or not isinstance(result.get('details', {}), dict):
+                raise ValueError('Invalid analysis confidence/details')
 
             return {
                 'root_cause': result.get('root_cause', 'Unknown'),
-                'confidence': float(result.get('confidence', 0.5)),
+                # A model hypothesis is not authority for automatic mutation.
+                'confidence': min(confidence, .69),
                 'pattern': 'llm_analyzed',
                 'evidence_used': [],
                 'llm_analysis': analysis,

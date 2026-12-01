@@ -6,12 +6,47 @@ and provides query interface for rule application.
 
 import json
 import logging
+import re
+import threading
+import time
+from functools import wraps
+from platform_support import FileLock
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Any
 
 
 logger = logging.getLogger(__name__)
+_LOCK = threading.RLock()
+_HELD = threading.local()
+
+
+def synchronized(method):
+    @wraps(method)
+    def call(self, *args, **kwargs):
+        with _LOCK:
+            held = getattr(_HELD, 'paths', set())
+            key = str(self.rules_dir.resolve())
+            if key in held:
+                return method(self, *args, **kwargs)
+            deadline = time.monotonic() + 10
+            while True:
+                lock = FileLock(self.rules_dir / 'repository.lock')
+                try:
+                    lock.__enter__()
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError('Rule repository is busy')
+                    time.sleep(.02)
+            _HELD.paths = held | {key}
+            try:
+                self._index, self._stats = self._load_index(), self._load_stats()
+                return method(self, *args, **kwargs)
+            finally:
+                _HELD.paths = held
+                lock.__exit__(None, None, None)
+    return call
 
 
 class RuleRepository:
@@ -28,6 +63,7 @@ class RuleRepository:
         self._index = self._load_index()
         self._stats = self._load_stats()
 
+    @synchronized
     def store(self, rule: Dict[str, Any]) -> bool:
         """
         Store a generated rule.
@@ -40,7 +76,7 @@ class RuleRepository:
         """
         try:
             rule_id = rule.get('rule_id')
-            if not rule_id:
+            if not isinstance(rule_id, str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,200}', rule_id):
                 logger.error('Cannot store rule without rule_id')
                 return False
 
@@ -51,8 +87,8 @@ class RuleRepository:
 
             # Store rule file
             rule_file = self.rules_dir / f'{rule_id}.json'
-            with open(rule_file, 'w', encoding='utf-8') as f:
-                json.dump(rule, f, indent=2, ensure_ascii=False)
+            from controller import save
+            save(rule_file, rule)
 
             # Update index
             self._index[rule_id] = {
@@ -88,6 +124,7 @@ class RuleRepository:
             logger.exception('Failed to store rule %s: %s', rule.get('rule_id'), e)
             return False
 
+    @synchronized
     def get(self, rule_id: str) -> Optional[Dict[str, Any]]:
         """
         Retrieve a specific rule by ID.
@@ -103,6 +140,8 @@ class RuleRepository:
                 return None
 
             rule_file = self.rules_dir / self._index[rule_id]['file']
+            if rule_file.parent != self.rules_dir or rule_file.is_symlink():
+                raise ValueError('Invalid rule file')
             if not rule_file.exists():
                 logger.warning('Rule file missing: %s', rule_file)
                 return None
@@ -123,6 +162,7 @@ class RuleRepository:
             logger.exception('Failed to load rule %s: %s', rule_id, e)
             return None
 
+    @synchronized
     def query(self, task: Optional[str] = None,
               rule_type: Optional[str] = None,
               when: Optional[str] = None,
@@ -172,6 +212,7 @@ class RuleRepository:
 
         return matches
 
+    @synchronized
     def update(self, rule_id: str, updated_rule: Dict[str, Any]) -> bool:
         """
         Update an existing rule.
@@ -190,8 +231,10 @@ class RuleRepository:
 
             # Store updated rule
             rule_file = self.rules_dir / self._index[rule_id]['file']
-            with open(rule_file, 'w', encoding='utf-8') as f:
-                json.dump(updated_rule, f, indent=2, ensure_ascii=False)
+            if rule_file.parent != self.rules_dir or rule_file.is_symlink() or updated_rule.get('rule_id') != rule_id:
+                raise ValueError('Invalid rule update')
+            from controller import save
+            save(rule_file, updated_rule)
 
             # Update index metadata
             self._index[rule_id].update({
@@ -211,6 +254,7 @@ class RuleRepository:
             logger.exception('Failed to update rule %s: %s', rule_id, e)
             return False
 
+    @synchronized
     def disable(self, rule_id: str, reason: str = '') -> bool:
         """
         Disable a rule without deleting it.
@@ -239,6 +283,7 @@ class RuleRepository:
             logger.exception('Failed to disable rule %s: %s', rule_id, e)
             return False
 
+    @synchronized
     def enable(self, rule_id: str) -> bool:
         """
         Re-enable a disabled rule.
@@ -265,6 +310,7 @@ class RuleRepository:
             logger.exception('Failed to enable rule %s: %s', rule_id, e)
             return False
 
+    @synchronized
     def record_application(self, rule_id: str, success: bool,
                           prevented_incident: bool = False) -> bool:
         """
@@ -322,6 +368,7 @@ class RuleRepository:
             logger.exception('Failed to record application for %s: %s', rule_id, e)
             return False
 
+    @synchronized
     def get_stats(self, rule_id: Optional[str] = None) -> Dict[str, Any]:
         """
         Get statistics for rules.
@@ -352,6 +399,7 @@ class RuleRepository:
             'underperformers': self._get_underperformers(5)
         }
 
+    @synchronized
     def export(self, output_file: Path) -> bool:
         """
         Export all rules to a single file for backup or sharing.
@@ -385,6 +433,7 @@ class RuleRepository:
             logger.exception('Failed to export rules: %s', e)
             return False
 
+    @synchronized
     def import_rules(self, input_file: Path, merge: bool = True) -> Dict[str, Any]:
         """
         Import rules from export file.
@@ -412,13 +461,17 @@ class RuleRepository:
 
                 if rule_id in self._index:
                     if merge:
-                        self.update(rule_id, rule)
-                        updated += 1
+                        if self.update(rule_id, rule):
+                            updated += 1
+                        else:
+                            skipped += 1
                     else:
                         skipped += 1
                 else:
-                    self.store(rule)
-                    imported += 1
+                    if self.store(rule):
+                        imported += 1
+                    else:
+                        skipped += 1
 
             result = {
                 'imported': imported,
@@ -444,15 +497,12 @@ class RuleRepository:
                 return json.load(f)
         except Exception as e:
             logger.warning('Failed to load index: %s', e)
-            return {}
+            raise
 
     def _save_index(self):
         """Save rule index to disk."""
-        try:
-            with open(self.index_file, 'w', encoding='utf-8') as f:
-                json.dump(self._index, f, indent=2, ensure_ascii=False)
-        except Exception as e:
-            logger.error('Failed to save index: %s', e)
+        from controller import save
+        save(self.index_file, self._index)
 
     def _load_stats(self) -> Dict[str, Any]:
         """Load rule statistics from disk."""
@@ -464,15 +514,12 @@ class RuleRepository:
                 return json.load(f)
         except Exception as e:
             logger.warning('Failed to load stats: %s', e)
-            return {}
+            raise
 
     def _save_stats(self):
         """Save rule statistics to disk."""
-        try:
-            with open(self.stats_file, 'w', encoding='utf-8') as f:
-                json.dump(self._stats, f, indent=2, ensure_ascii=False)
-        except Exception as e:
-            logger.error('Failed to save stats: %s', e)
+        from controller import save
+        save(self.stats_file, self._stats)
 
     def _task_matches(self, task: str, applicable_tasks: List[str]) -> bool:
         """Check if task matches any of the applicable task patterns."""

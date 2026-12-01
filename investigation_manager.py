@@ -66,7 +66,7 @@ class InvestigationManager:
                 continue
 
             # Skip already processed
-            if incident_id in self.processed_incidents:
+            if self._occurrence(incident_data) in self.processed_incidents:
                 continue
 
             new_incidents.append(incident_data)
@@ -83,9 +83,14 @@ class InvestigationManager:
                 results.append(result)
 
                 # Mark as processed
-                with self.lock:
-                    self.processed_incidents.add(incident_data.get('id'))
-                    self._save_processed_incidents()
+                if result.get('rule_stored') and result.get('investigation_saved'):
+                    with self.lock:
+                        self.processed_incidents.add(self._occurrence(incident_data))
+                        try:
+                            self._save_processed_incidents()
+                        except OSError:
+                            self.processed_incidents.discard(self._occurrence(incident_data))
+                            raise
 
             except Exception as e:
                 logger.exception('Investigation failed for incident %s: %s',
@@ -146,7 +151,7 @@ class InvestigationManager:
 
         return {
             'incident_id': incident_id,
-            'investigation_saved': investigation.get('investigated_at') is not None,
+            'investigation_saved': bool(investigation.get('report_path')) and not investigation.get('error'),
             'root_cause': analysis.get('root_cause'),
             'confidence': analysis.get('confidence'),
             'pattern': analysis.get('pattern'),
@@ -207,7 +212,7 @@ class InvestigationManager:
         }
 
     def get_applicable_rules(self, task: Optional[str] = None,
-                            when: Optional[str] = None) -> List[Dict[str, Any]]:
+                            when: Optional[str] = None, rule_type: Optional[str] = None) -> List[Dict[str, Any]]:
         """
         Get rules applicable to current context.
 
@@ -218,7 +223,13 @@ class InvestigationManager:
         Returns:
             List of applicable rules
         """
-        return self.repository.query(task=task, when=when, enabled_only=True)
+        return self.repository.query(task=task, when=when, rule_type=rule_type, enabled_only=True)
+
+    @staticmethod
+    def _occurrence(incident):
+        import operator_questions
+        return operator_questions.fingerprint({k: incident.get(k) for k in
+            ('id', 'updated_at', 'attempt', 'occurrences', 'reason', 'evidence_excerpt')})
 
     def get_stats(self) -> Dict[str, Any]:
         """
@@ -322,11 +333,6 @@ class InvestigationManager:
     def _save_processed_incidents(self):
         """Save set of processed incident IDs."""
         processed_file = self.root / 'processed.json'
-        try:
-            with open(processed_file, 'w', encoding='utf-8') as f:
-                json.dump({
-                    'incidents': list(self.processed_incidents),
-                    'updated_at': datetime.now().isoformat()
-                }, f, indent=2, ensure_ascii=False)
-        except Exception as e:
-            logger.error('Failed to save processed incidents: %s', e)
+        from controller import save
+        save(processed_file, {'incidents': sorted(self.processed_incidents),
+                              'updated_at': datetime.now().isoformat()})

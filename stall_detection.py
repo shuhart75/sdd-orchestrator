@@ -33,6 +33,8 @@ def detect_stall(root: Path, max_idle_hours: float = 2.0) -> Optional[dict]:
         return None
 
     current_time = time.time()
+    if state.get('status') in ('complete', 'interrupted', 'stopped', 'blocked', 'waiting-user', 'pending'):
+        return None
     max_idle_seconds = max_idle_hours * 3600
 
     observed_at = console_status.get('observed_at', 0)
@@ -51,10 +53,10 @@ def detect_stall(root: Path, max_idle_hours: float = 2.0) -> Optional[dict]:
         return None
 
     for op in operations:
-        if not op.get('current'):
+        if op.get('current') is False:
             continue
 
-        idle_seconds = op.get('idle_seconds', 0)
+        idle_seconds = op.get('idle_seconds') or 0
         timeout_seconds = op.get('timeout_seconds', 3600)
 
         if idle_seconds > max_idle_seconds:
@@ -91,6 +93,8 @@ def check_runtime_exceeded(root: Path, max_runtime_hours: float = 48.0) -> Optio
         return None
 
     created_at = plan.get('created_at')
+    if state.get('status') in ('complete', 'interrupted', 'stopped', 'blocked', 'waiting-user', 'pending'):
+        return None
     if not created_at:
         return None
 
@@ -136,6 +140,8 @@ def detect_progress_stall(root: Path, window_hours: float = 4.0) -> Optional[dic
     except (OSError, ValueError, KeyError):
         return None
 
+    if state.get('status') != 'running':
+        return None
     tasks = state.get('tasks', {})
     if not tasks:
         return None
@@ -146,6 +152,18 @@ def detect_progress_stall(root: Path, window_hours: float = 4.0) -> Optional[dic
     if done_tasks == total_tasks:
         return None
 
+    from datetime import datetime
+    cutoff = time.time() - window_hours * 3600
+    dates = []
+    for task in tasks.values():
+        stamp = task.get('completed_at') or task.get('finished_at')
+        try:
+            dates.append(float(stamp) if isinstance(stamp, (int, float)) else datetime.fromisoformat(stamp.replace('Z', '+00:00')).timestamp())
+        except (ValueError, AttributeError, TypeError):
+            continue
+    # Missing history is unknown, not proof of no progress.
+    if not dates or max(dates) >= cutoff:
+        return None
     return {
         'stalled': True,
         'window_hours': window_hours,

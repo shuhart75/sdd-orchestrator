@@ -283,6 +283,19 @@ class ManagedServicesTests(unittest.TestCase):
             'ports': read(self.runner.services.folder / identity / 'service.json')['spec']['ports']}
             for identity, proc in self.runner.services.active.items()]}
 
+    def test_web_scope_helper_does_not_hide_service_listener(self):
+        from web_process_scope import Scope, ENV
+        scope = Scope(self.root / 'web-scopes')
+        self.addCleanup(scope.close)
+        self.addCleanup(self.runner.services.close)
+        spec = self.spec()
+        value = self.prepared(spec)
+        self.runner.env[ENV] = str(scope.folder)
+        self.runner.cfg['service_startup_timeout'] = 15
+        started = self.runner.services.ensure(value['identity'], self.runner.stop)
+        self.assertEqual(started['status'], 'ready')
+        self.assertTrue(started['listener_identities'])
+
     def test_local_service_health_reuse_stop_and_restart_preserve_frozen_artifact(self):
         inventory = patch('managed_services.inspect_services', side_effect=self.owned_inventory)
         inventory.start()

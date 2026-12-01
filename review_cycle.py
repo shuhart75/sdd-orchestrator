@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import threading
 import time
-from logging_setup import setup_logger
+from logging_setup import setup_logger, get_logger
 from recovery_policy import decide as recovery_decision, retry_at, wait_until, transport_cause
 
 logger = None  # Initialized on first use
@@ -42,7 +42,9 @@ def validate_result(root, result, expected, requirements, model=None, prior=None
     if model and reported != {model}:
         global logger
         if logger is None:
-            logger = setup_logger(__name__, root / 'logs')
+            # Validation must not mutate the pinned reviewer workspace after
+            # its snapshot has been recorded, including on rejected metadata.
+            logger = get_logger(__name__)
         logger.error('Review protocol error: model=%s reason=model_identity_mismatch reported=%s',
                     model, reported)
         raise plan_review.ProtocolError('Requested reviewer model was not confirmed by CLI metadata')

@@ -182,8 +182,23 @@ def resolve_argv(argv, env=None):
 
 def launch_process(argv, **kwargs):
     argv = resolve_argv(argv, kwargs.get('env'))
+    from web_process_scope import ENV
+    scope = (kwargs.get('env') or os.environ).get(ENV)
+    if scope:
+        argv = [sys.executable, str(Path(__file__).with_name('web_process_scope.py')),
+                '--gate', scope, json.dumps(argv)]
     if not WINDOWS:
-        return subprocess.Popen(argv, **kwargs, **launch_kwargs())
+        process = subprocess.Popen(argv, **kwargs, **launch_kwargs())
+        if scope:
+            from web_process_scope import register
+            try:
+                register(scope, process.pid)
+            except OSError:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+                    raise
+        return process
     api = _kernel32()
     event = api.CreateEventW(None, True, False, None)
     job = api.CreateJobObjectW(None, None)
@@ -193,6 +208,25 @@ def launch_process(argv, **kwargs):
         if job:
             api.CloseHandle(job)
         raise OSError('Cannot create Windows process ownership scope')
+    if scope:
+        # A web-owned outer Job contains all descendants, including detached
+        # subprocesses. Kernel cleanup also works if the HTTP parent crashes.
+        from ctypes import wintypes as w
+        class BasicLimits(ctypes.Structure):
+            _fields_ = [('process_time', ctypes.c_int64), ('job_time', ctypes.c_int64),
+                        ('flags', w.DWORD), ('minimum', ctypes.c_size_t), ('maximum', ctypes.c_size_t),
+                        ('active', w.DWORD), ('affinity', ctypes.c_size_t),
+                        ('priority', w.DWORD), ('scheduling', w.DWORD)]
+        class ExtendedLimits(ctypes.Structure):
+            _fields_ = [('basic', BasicLimits), ('io', ctypes.c_uint64 * 6),
+                        ('memory', ctypes.c_size_t * 4)]
+        limits = ExtendedLimits()
+        limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        api.SetInformationJobObject.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD]
+        if not api.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+            api.CloseHandle(event)
+            api.CloseHandle(job)
+            raise OSError('Cannot configure web process cleanup Job')
     process = None
     try:
         # Inherit a reference before the parent closes its handle. A named
@@ -207,6 +241,9 @@ def launch_process(argv, **kwargs):
         if not api.AssignProcessToJobObject(job, int(process._handle)):
             raise OSError('Cannot assign child to Windows Job; parent policy may prohibit nested jobs')
         _jobs[process.pid] = (api, job)
+        if scope:
+            from web_process_scope import register
+            register(scope, process.pid)
         if not api.SetEvent(event):
             raise OSError('Cannot release owned Windows process')
         return process

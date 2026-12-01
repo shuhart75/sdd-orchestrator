@@ -23,10 +23,11 @@ def revision(config):
 
 
 class Actions:
-    def __init__(self, folder):
+    def __init__(self, folder, scope=None):
         self.folder = Path(folder)
         self.folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.children = []
+        self.scope = scope
 
     def path(self, key):
         if not isinstance(key, str) or not ID.fullmatch(key):
@@ -107,12 +108,13 @@ class Actions:
                     raise
             else:
                 save(folder/'state.json', {'status': 'queued'})
-                kwargs = {'start_new_session': True} if os.name != 'nt' else {'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP}
                 try:
                     with (folder/'worker.log').open('ab') as log:
-                        child = subprocess.Popen([sys.executable, str(Path(__file__).with_name('operator_worker.py')),
+                        from platform_support import launch_process
+                        launch = self.scope.launch if self.scope else launch_process
+                        child = launch([sys.executable, str(Path(__file__).with_name('operator_worker.py')),
                             '--operation', str(folder)], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                            env={**os.environ, 'PYTHONUTF8': '1'}, **kwargs)
+                            env={**os.environ, 'PYTHONUTF8': '1'})
                     self.children.append(child)
                 except OSError as exc:
                     save(folder/'state.json', {'status': 'failed', 'error': str(exc)})
