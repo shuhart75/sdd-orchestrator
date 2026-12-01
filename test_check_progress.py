@@ -125,6 +125,13 @@ class CheckProgressTests(unittest.TestCase):
         self.assertEqual(restarted.value['steps'][0]['report'], self.report)
         self.assertIsNone(restarted.begin(0, self.check))
 
+    def test_changed_batch_cannot_resurrect_receipt_when_old_batch_returns(self):
+        self.complete()
+        different = Journal(self.runner, self.work, [self.check, {'argv': ['other']}], 'candidate-check')
+        self.assertIsNone(different.begin(0, self.check))
+        different.finish({**self.report, 'ok': False, 'returncode': 1})
+        self.assertIsNone(self.batch().begin(0, self.check))
+
 
 class RunnerCheckResumeTests(unittest.TestCase):
     def test_real_runner_persists_first_result_when_second_check_is_interrupted(self):

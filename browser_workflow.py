@@ -212,6 +212,7 @@ def capture_progress(work, value):
                 if event.get('type') == 'system' and event.get('subtype') == 'init':
                     directory = event.get('cwd')
                     cwd = Path(directory).resolve() if isinstance(directory, str) and directory else None
+                    url, snapshot = None, False
                 message = event.get('message')
                 content = message.get('content') if isinstance(message, dict) else None
                 for item in content if isinstance(content, list) else []:
@@ -232,7 +233,11 @@ def capture_progress(work, value):
                     actions.append({'events_path': str(path), 'tool_use_id': call, 'tool': tool,
                                     'status': 'failed' if item.get('is_error') is True else
                                               'completed' if item.get('is_error') is False else 'unknown',
-                                    'url': url, 'arguments': args})
+                                    'url': args.get('url') if isinstance(args, dict)
+                                           and tool == 'mcp__playwright__browser_navigate' else url,
+                                    'arguments': args,
+                                    'candidate_context_valid': bool(isinstance(args, dict) and cwd is not None
+                                                                    and cwd.is_relative_to(work))})
                     if item.get('is_error') is not False:
                         reject(path, 'browser call failed or outcome unknown', call)
                         if tool in ('mcp__playwright__browser_navigate', 'mcp__playwright__browser_close'):

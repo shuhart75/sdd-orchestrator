@@ -168,6 +168,32 @@ class BrowserWorkflowTests(unittest.TestCase):
         self.assertEqual(progress['rejected'][0]['reason'], 'journal digest changed')
         self.assertIn('independent review', progress['rule'])
 
+    def test_pending_browser_action_is_unknown_not_instruction_to_replay(self):
+        log = self.root/'stdout.jsonl'
+        log.write_text(json.dumps({'message': {'content': [{'type': 'tool_use', 'id': 'pending',
+            'name': 'mcp__playwright__browser_click', 'input': {'ref': 'submit'}}]}}))
+        progress = browser.capture_progress(self.root, {
+            'evidence_files': {str(log): hashlib.sha256(log.read_bytes()).hexdigest()}})
+        self.assertEqual(progress['captures'], [])
+        self.assertEqual(progress['actions'][0]['status'], 'unknown')
+        self.assertIn('reconcile', progress['actions'][0]['rule'])
+
+    def test_outside_candidate_action_does_not_become_valid_evidence(self):
+        log = self.root/'stdout.jsonl'
+        work = self.root/'work'
+        work.mkdir()
+        events = [{'type': 'system', 'subtype': 'init', 'cwd': str(self.root)},
+                  {'message': {'content': [{'type': 'tool_use', 'id': 'nav',
+                    'name': 'mcp__playwright__browser_navigate', 'input': {'url': CHECK['url']}}]}},
+                  {'message': {'content': [{'type': 'tool_result', 'tool_use_id': 'nav', 'is_error': False}]}}]
+        log.write_text('\n'.join(json.dumps(e) for e in events))
+        progress = browser.capture_progress(work, {
+            'evidence_files': {str(log): hashlib.sha256(log.read_bytes()).hexdigest()}})
+        self.assertEqual(progress['captures'], [])
+        self.assertEqual(progress['actions'][0]['url'], CHECK['url'])
+        self.assertFalse(progress['actions'][0]['candidate_context_valid'])
+        self.assertIn('outside candidate', progress['rejected'][0]['reason'])
+
     def test_browser_lease_is_exclusive_cancellable_and_released_after_error(self):
         import threading
         from contextlib import nullcontext

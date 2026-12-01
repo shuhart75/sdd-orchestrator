@@ -60,14 +60,15 @@ class Journal:
                          or not isinstance(previous.get('receipts', {}), dict)
                          or previous.get('workspace') != str(self.work) or previous.get('name') != name):
             raise ValueError('Malformed check progress journal')
-        steps = copy.deepcopy(previous.get('steps', [])) if previous.get('checks_sha256') == fingerprint(checks) else []
+        same_checks = previous.get('checks_sha256') == fingerprint(checks)
+        steps = copy.deepcopy(previous.get('steps', [])) if same_checks else []
         for step in steps:
             if step.get('status') in ('running', 'awaiting-validation'):
                 step['status'] = 'unknown'
                 step['reuse_reason'] = 'previous controller stopped before validating this step'
         self.value = {'schema': 1, 'workspace': str(self.work), 'name': name,
                       'checks_sha256': fingerprint(checks), 'steps': steps, 'started_at': time.time(),
-                      'receipts': previous.get('receipts', {})}
+                      'receipts': previous.get('receipts', {}) if same_checks else {}}
         # Retain receipts across retries, without recursively embedding old batches.
         if previous:
             archive = self.path.with_name(self.path.stem + '-' + str(time.time_ns()) + '.json')
