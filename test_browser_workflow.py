@@ -133,6 +133,41 @@ class BrowserWorkflowTests(unittest.TestCase):
         self.assertFalse(browser.resume_candidate(self.root, {'id': 'ui'}, value))
         self.assertEqual(value['status'], 'external-blocker')
 
+    def test_mixed_external_wait_survives_browser_resume_and_stage_changes(self):
+        from acceptance_wait import refresh
+        browser.activate(self.runner)
+        key = self.question()
+        wait = {'question_ids': [key], 'items': [{'kind': 'analyst-decision',
+                'requirements': ['REQ-OTHER'], 'next_step': 'Choose source'}],
+                'answers_sha256': questions.fingerprint([])}
+        value = {'status': 'external-blocker', 'stage': 'review', 'acceptance_wait': wait}
+        self.assertTrue(browser.resume_candidate(self.root, {'id': 'ui'}, value))
+        self.assertEqual(value['acceptance_wait'], wait)
+        with patch('acceptance_wait.answers', return_value=[]):
+            self.assertFalse(refresh(self.root, {'id': 'ui'}, value))
+        self.assertFalse(browser.resume_candidate(self.root, {'id': 'ui'}, value))
+        self.assertEqual(value['stage'], 'execute')
+
+    def test_application_root_and_real_routes_are_evidence_not_full_scenario_acceptance(self):
+        browser.activate(self.runner)
+        questions.request(self.root, 'ui', 'root', 'Check?', manual_check={**CHECK, 'url': 'http://127.0.0.1:3002'})
+        for url in ('http://127.0.0.1:3002/', 'http://127.0.0.1:3002'):
+            with patch.object(browser, 'captures', return_value=[{'url': url}]):
+                self.assertEqual(browser.missing_evidence(self.root, {'id': 'ui'}, self.root, {}), [])
+        for url in ('http://127.0.0.1:3003/ui', 'https://127.0.0.1:3002/ui', 'not-a-url',
+                    'http://127.0.0.1:3002/simulations'):
+            with patch.object(browser, 'captures', return_value=[{'url': url}]):
+                self.assertTrue(browser.missing_evidence(self.root, {'id': 'ui'}, self.root, {}))
+        self.assertFalse(browser.same_application(CHECK['url'], 'http://127.0.0.1:3002/other'))
+
+    def test_rejected_journal_has_addressable_reason_without_losing_valid_actions(self):
+        log = self.root/'stdout.jsonl'
+        log.write_text('changed journal')
+        progress = browser.capture_progress(self.root, {'evidence_files': {str(log): 'old'}})
+        self.assertEqual(progress['captures'], [])
+        self.assertEqual(progress['rejected'][0]['reason'], 'journal digest changed')
+        self.assertIn('independent review', progress['rule'])
+
     def test_browser_lease_is_exclusive_cancellable_and_released_after_error(self):
         import threading
         from contextlib import nullcontext

@@ -10,7 +10,28 @@ Zero external dependencies - Python 3.10+ stdlib only.
 """
 import logging
 import os
+import hashlib
+import threading
 from pathlib import Path
+
+_setup_lock = threading.RLock()
+
+class AppendHandler(logging.Handler):
+    """Own no persistent file descriptor (also permits Windows run cleanup)."""
+    def __init__(self, path):
+        super().__init__()
+        self.path = path
+
+    def emit(self, record):
+        try:
+            if self.path.is_symlink():
+                raise ValueError('Log path cannot be a symlink: ' + str(self.path))
+            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND
+                         | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+            with os.fdopen(fd, 'a', encoding='utf-8') as stream:
+                stream.write(self.format(record) + '\n')
+        except Exception:
+            self.handleError(record)
 
 
 def setup_logger(name: str, log_dir: Path) -> logging.Logger:
@@ -26,13 +47,15 @@ def setup_logger(name: str, log_dir: Path) -> logging.Logger:
     Raises:
         ValueError: If log path is a symlink (security check)
     """
-    logger = logging.getLogger(name)
+    with _setup_lock:
+        return _setup_logger(name, log_dir)
 
-    if logger.handlers:
-        return logger
 
-    logger.setLevel(logging.INFO)
-    logger.propagate = False
+def _setup_logger(name, log_dir):
+    log_dir = Path(log_dir).absolute()
+    # Different runs in one process must not write into the first run's log.
+    identity = hashlib.sha256(str(log_dir).encode()).hexdigest()[:24]
+    logger = logging.getLogger(name + '.' + identity)
 
     log_dir.mkdir(exist_ok=True)
 
@@ -42,10 +65,13 @@ def setup_logger(name: str, log_dir: Path) -> logging.Logger:
     if log_path.is_symlink():
         raise ValueError(f'Log path cannot be a symlink: {log_path}')
 
-    fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    log_stream = os.fdopen(fd, 'a', encoding='utf-8')
+    if logger.handlers:
+        return logger
 
-    handler = logging.StreamHandler(log_stream)
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+
+    handler = AppendHandler(log_path)
     handler.setFormatter(
         logging.Formatter('%(asctime)s [%(levelname)s] [%(name)s] %(message)s')
     )

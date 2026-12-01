@@ -386,7 +386,9 @@ def current_candidates(out, tasks):
         projection = {'projection': True, 'source': 'run/' + path.relative_to(out.root).as_posix(),
             'task': task, **{key: bounded(value[key], 4096 if key in ('feedback', 'retry_steps') else 512) for key in
                 ('model', 'status', 'stage', 'attempts', 'failures', 'runtime_revision', 'retry_steps',
-                 'feedback', 'resource_wait', 'recovery_wait') if key in value},
+                  'feedback', 'resource_wait', 'recovery_wait', 'acceptance_wait', 'checks_binding') if key in value},
+            'checks': value.get('checks', []),
+            'check_progress': {k: value.get('check_progress', {}).get(k) for k in ('name', 'steps', 'updated_at')},
             'recent_failures': recent, 'history_omitted': max(0, len(history)-6),
             'review_draft': bounded(value.get('review_draft'), 12000),
             'session': {key: bounded(result[key]) for key in
@@ -394,6 +396,12 @@ def current_candidates(out, tasks):
             'note': 'Support projection only; original checkpoints remain unchanged.'}
         name = 'compact/current-execution/' + path.parent.parent.name + '/' + path.parent.name + '.json'
         out.add(name, encoded(projection))
+        # Export the completed execution used for checks, not only the currently
+        # streaming invocation. Keep its failures addressable after stage changes.
+        if isinstance(result.get('events_path'), str):
+            session_path = Path(result['events_path'])
+            if out.safe(session_path):
+                sessions.append(session_path.parent)
         before = len(out.error_sessions)
         for h in history[-6:]:
             if isinstance(h.get('detail'), str):
@@ -460,7 +468,7 @@ def collect_compact(config, destination=None, error=None):
     out.failure_sessions(state)
     out.failure_sessions({'error': str(error)})
     startup_records(out, config, home)
-    for name in ('browser-automation.json', 'progress.json', 'console-status.json', 'service-stop.json', 'dynamic-scopes.json', 'observer/latest.json', 'observer/health.json', 'observer/findings.json'):
+    for name in ('metrics.json', 'browser-automation.json', 'progress.json', 'console-status.json', 'service-stop.json', 'dynamic-scopes.json', 'observer/latest.json', 'observer/health.json', 'observer/findings.json'):
         if (root/name).is_file():
             out.json_file(root/name)
     for path in newest(list((root/'observer/deliveries').glob('*.json')))[:24]:

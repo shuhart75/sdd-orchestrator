@@ -367,6 +367,9 @@ class ManagedServicesTests(unittest.TestCase):
         with patch('managed_services.inspect_services', return_value={'complete': True, 'services': []}):
             with self.assertRaisesRegex(RuntimeError, 'ready'):
                 self.runner.services.ensure(value['identity'], self.runner.stop)
+        failed = read(self.runner.services.folder/value['identity']/'service.json')
+        self.assertIn(failed['error'], ('health-not-ready', 'listener-ownership-unconfirmed'))
+        self.assertIn('readiness_probe', failed)
         self.assertFalse(ms.port_open(spec['ports'][0]))
 
     def test_changed_launch_command_cannot_reuse_approval(self):

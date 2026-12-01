@@ -57,6 +57,17 @@ class AcceptanceWaitTests(unittest.TestCase):
             self.assertEqual(request.call_args.kwargs['manual_check']['url'], CHECK['url'])
             self.assertEqual(value['status'], 'external-blocker')
 
+    def test_legacy_mixed_wait_restored_only_with_unchanged_answers_and_blocked_verdict(self):
+        from acceptance_wait import refresh
+        from operator_questions import fingerprint
+        wait = {'answers_sha256': fingerprint([]), 'items': self.report['acceptance_blockers'],
+                'question_ids': []}
+        for verdict, expected in (('blocked', True), ('pass', False), ('changes', False)):
+            value = {'stage': 'execute', 'review': {'verdict': verdict}, 'acceptance_wait_history': [wait]}
+            with patch('acceptance_wait.answers', return_value=[]):
+                self.assertEqual(refresh(None, self.task, value), expected)
+            self.assertEqual(bool(value.get('acceptance_wait')), expected)
+
     def test_review_parser_never_selects_between_reports_or_nested_fragments(self):
         for text in ('{"verdict":"pass"} {"verdict":"blocked"}',
                      '{broken {"verdict":"pass"}}', '[{"verdict":"pass"}]',

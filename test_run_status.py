@@ -10,6 +10,23 @@ from controller import save
 
 
 class ProgressTests(unittest.TestCase):
+    def test_partial_checks_and_external_wait_visible_during_running_integration(self):
+        from operator_view import project
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            save(root/'state.json', {'tasks': {}, 'integration': {'status': 'running'}})
+            save(root/'plan.json', {'tasks': []})
+            value = {'model': 'GLM', 'stage': 'execute', 'status': 'running',
+                     'acceptance_wait': {'items': [{'requirements': ['REQ-1'], 'next_step': 'Choose source'}]},
+                     'check_progress': {'steps': [{'status': 'completed', 'report': {'ok': True}, 'reused': True}]}}
+            run_status.candidate(SimpleNamespace(root=root), {'id': 'integration'}, value)
+            summary = run_status.snapshot(root)
+            self.assertEqual(summary['integration_waits'], [value['acceptance_wait']])
+            view = project(summary)
+            stage = next(s for s in view['stages'] if s['id'] == 'integration')
+            self.assertIn('сохранено успешных проверок 1', stage['description'])
+            self.assertIn('Choose source', stage['description'])
+
     def test_candidate_checks_keep_provenance_through_repair(self):
         from execution_cycle import fingerprint
         with TemporaryDirectory() as directory:

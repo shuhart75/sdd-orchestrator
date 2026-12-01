@@ -155,6 +155,14 @@ def validate_checks(checks, root):
             raise Blocked('Check cwd does not exist')
         if not isinstance(check.get('timeout', 600), (int, float)) or check.get('timeout', 600) <= 0:
             raise Blocked('Invalid check timeout')
+        if 'resume_safe' in check and type(check['resume_safe']) is not bool:
+            raise Blocked('resume_safe must be a boolean')
+        if check.get('resume_safe'):
+            inputs = check.get('resume_inputs')
+            if not isinstance(inputs, list) or not inputs or not all(isinstance(p, str) and p for p in inputs):
+                raise Blocked('Resume-safe local checks need explicit resume_inputs; never cache live stand checks')
+            for name in inputs:
+                under(root, name)
 
 
 def validate_plan(plan, root, requirements):
@@ -707,13 +715,24 @@ class Runner:
             if name != 'preflight':
                 from operator_dialogue import delivered
                 delivered(self, session_log, task_name, role, dialogue_items)
+            def record_activity(data):
+                # The immutable stream is authoritative; this receipt gives the
+                # next session an addressable partial journal even after a crash.
+                if role != 'review' and name.endswith('-execute'):
+                    save(session_log/'continuation.json', {
+                        'workspace': str(Path(root).resolve()), 'events_path': str(session_log/'stdout.jsonl'),
+                        'prompt_sha256': hashlib.sha256(full_prompt.encode()).hexdigest(),
+                        'activity': data, 'status': 'partial-unverified',
+                        'rule': 'Inspect recorded call outcomes. Reconcile pending side effects before retry; '
+                                'this is neither a successful session nor task acceptance.'})
+                self._display.telemetry(activity_token, data)
             result = run_session(cli, under(root, cwd), full_prompt,
                              session_log, approval_mode='plan' if role == 'review' else self.cfg['approval_mode'],
                              timeout_seconds=limit,
                              env=self.env, stop_event=stop_event if stop_event is not None else self.stop,
                              cleanup_guard=self.cleanup_guard,
                              idle_timeout_seconds=self.cfg.get('session_idle_timeout', 900),
-                             activity_callback=lambda data: self._display.telemetry(activity_token, data))
+                              activity_callback=record_activity)
         if (result.get('cleanup') or {}).get('preserved'):
             self.preserve_cleanup(result['cleanup'])
             save(session_log / 'transport-result.json', result)
@@ -879,6 +898,10 @@ Do not run tests or write files. Return ONLY JSON with this structure:
 "requirements":["REQ-..."],"checks":[{"cwd":"backend","argv":["command","arg"],"timeout":600}]}],
 "integration_checks":[{"cwd":".","argv":["command","arg"],"timeout":600}]}
 Checks must exercise behavior, not just echo/compile. Use actual existing commands. No public downloads.
+For deterministic local checks only, you may declare resume_safe:true and a nonempty resume_inputs
+list of repository-relative additional inputs, including ignored dependencies/build artifacts.
+The controller also binds the whole Git workspace, environment and executable. Never mark live
+stand/network/database/time-dependent or mutating checks resume_safe. Unknown dependencies require rerun.
 Do not invent blockers from unrelated legacy IT failures, but do not suppress relevant failing tests.
 Every requirement must have an owner. Cross-contour work depends on contract/SDD prerequisites.
 For each task add acceptance:{"deliverables":["concrete contribution"],
@@ -1044,7 +1067,9 @@ executed test names/counts, not just a successful command or test compilation.
             log.chmod(0o600)
             return [{'check': item['check'], 'ok': False, 'returncode': None,
                      'timed_out': False, 'category': 'environment', 'prerequisite': item,
-                     'log': str(log)} for item in missing]
+                      'log': str(log)} for item in missing]
+        from check_progress import Journal
+        journal = Journal(self, root, checks, name)
         for check in checks:
             self.progress('Проверка ' + name + ': ' + str(len(reports) + 1) + '/' + str(len(checks)))
             self.guard()
@@ -1055,6 +1080,11 @@ executed test names/counts, not just a successful command or test compilation.
             if not services_before['complete']:
                 raise Blocked('Cannot inspect services before checks; run bootstrap --diagnose')
             self.check_existing_workspace_processes(services_before, root, name)
+            reused = journal.begin(len(reports), check)
+            if reused:
+                reports.append(reused)
+                self.progress('Сохранённый результат проверки подтверждён: ' + str(len(reports)) + '/' + str(len(checks)))
+                continue
             folder = self.logdir(name)
             folder.mkdir(parents=True, mode=0o700)
             with (folder / 'output.log').open('wb') as output:
@@ -1082,20 +1112,25 @@ executed test names/counts, not just a successful command or test compilation.
                         cleanup = finish_process(proc, self.cleanup_guard)
                     finally:
                         self._display.finish(token, outcome)
+                output.flush()
+                os.fsync(output.fileno())
+            report = {'check': check, 'returncode': proc.returncode, 'timed_out': timed_out,
+                      'ok': proc.returncode == 0 and not timed_out and not stopping.is_set(),
+                      'log': str(folder / 'output.log')}
+            journal.observe(report, interrupted=stopping.is_set() or cleanup['preserved'])
             if cleanup['preserved']:
                 self.preserve_cleanup(cleanup)
                 save(folder / 'cleanup.json', cleanup)
                 raise OperationalBlocked('Check process group preserved; cleanup requires inspection')
             self.service_audit(services_before, root, name)
-            reports.append({'check': check, 'returncode': proc.returncode, 'timed_out': timed_out,
-                            'ok': proc.returncode == 0 and not timed_out and not stopping.is_set(),
-                            'log': str(folder / 'output.log')})
+            reports.append(report)
             self.guard()
             after = snapshot(root)
             if git_controls(root) != controls:
                 raise Blocked('Check changed Git configuration or hooks')
             if after['head'] != before['head'] or protected_context(after) != protected_context(before):
                 raise Blocked('Check changed HEAD or SDD context/permissions')
+            journal.finish(reports[-1], interrupted=stopping.is_set())
             if stopping.is_set():
                 raise Interrupted('Interrupted during checks')
         return reports

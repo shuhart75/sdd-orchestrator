@@ -12,7 +12,6 @@ from workspace import clone_snapshot, snapshot, git
 import review_cycle
 from retry_budget import renew, runtime_revision
 
-logger = None  # Initialized on first use
 
 
 class StopAny:
@@ -78,9 +77,7 @@ def correction(error):
 
 
 def generate(runner, model, prompt, previous, feedback, folder):
-    global logger
-    if logger is None:
-        logger = setup_logger(__name__, runner.root / 'logs')
+    logger = setup_logger(__name__, runner.root / 'logs')
 
     logger.info('Plan generation started: model=%s has_previous=%s has_feedback=%s',
                 model, bool(previous), bool(feedback))

@@ -55,7 +55,14 @@ def stages(value):
         result[-1]['description'] += ' Попыток исполнения: ' + str(value['integration_attempts']) + '.'
     if value.get('integration_error') and integration != 'running':
         result[-1]['error'] = value['integration_error']
-    waits = value.get('integration_waits', []) if integration not in ('done', 'running') else []
+    for candidate in value.get('integration_candidates', []):
+        steps = candidate.get('check_progress', {}).get('steps') or []
+        if steps:
+            passed = sum(s.get('status') == 'completed' and s.get('report', {}).get('ok') is True for s in steps)
+            reused = sum(bool(s.get('reused')) for s in steps)
+            result[-1]['description'] += (f" {candidate.get('model')}: сохранено успешных проверок {passed}; "
+                                         f'переиспользовано {reused}. Это не итоговая приёмка.')
+    waits = value.get('integration_waits', []) if integration != 'done' else []
     if waits:
         pending = list(dict.fromkeys(', '.join(item['requirements']) + ': ' + item['next_step']
                        for wait in waits for item in wait.get('items', [])))
