@@ -289,6 +289,14 @@ class ManagedServicesTests(unittest.TestCase):
         self.addCleanup(scope.close)
         self.addCleanup(self.runner.services.close)
         spec = self.spec()
+        # Preserve http.server behavior, but reveal a blocked stdlib startup or
+        # request handler on CI before the readiness deadline and cleanup.
+        spec['argv'] = [sys.executable, '-u', '-c',
+            'import faulthandler,runpy,sys; '
+            'faulthandler.dump_traceback_later(8, repeat=True); '
+            'sys.argv=["http.server",*sys.argv[1:]]; '
+            'runpy.run_module("http.server",run_name="__main__")',
+            str(spec['ports'][0]), '--bind', '127.0.0.1']
         value = self.prepared(spec)
         self.runner.env[ENV] = str(scope.folder)
         self.runner.cfg['service_startup_timeout'] = 15
