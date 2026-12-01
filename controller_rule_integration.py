@@ -3,14 +3,11 @@
 Provides hooks for the controller to apply rules without tight coupling.
 """
 
-import logging
 from typing import Dict, Optional, Any
 
 from investigation_manager import InvestigationManager
 from rule_applicator import RuleApplicator
-
-
-logger = logging.getLogger(__name__)
+from logging_setup import setup_logger
 
 
 class ControllerRuleIntegration:
@@ -24,20 +21,21 @@ class ControllerRuleIntegration:
             runner: Controller runner instance
         """
         self.runner = runner
+        self.logger = setup_logger(__name__, runner.root / 'logs')
         self.enabled = runner.cfg.get('rules_enabled', True)
 
         if self.enabled:
             try:
                 self.investigation_manager = InvestigationManager(runner)
                 self.applicator = RuleApplicator(self.investigation_manager)
-                logger.info('Controller rule integration enabled')
+                self.logger.info('Controller rule integration enabled')
             except Exception as e:
-                logger.warning('Failed to initialize rule integration: %s', e)
+                self.logger.warning('Failed to initialize rule integration: %s', e)
                 self.enabled = False
                 self.investigation_manager = None
                 self.applicator = None
         else:
-            logger.info('Controller rule integration disabled in config')
+            self.logger.info('Controller rule integration disabled in config')
             self.investigation_manager = None
             self.applicator = None
 
@@ -63,7 +61,7 @@ class ControllerRuleIntegration:
             }
             return self.applicator.apply_rules(when='before_build', task=task, context=context)
         except Exception as e:
-            logger.exception('Rule application failed (before_build): %s', e)
+            self.logger.exception('Rule application failed (before_build): %s', e)
             return self._error_result(e)
 
     def apply_after_build(self, task: str, workspace: str) -> Dict[str, Any]:
@@ -195,7 +193,7 @@ class ControllerRuleIntegration:
 
             return additions
         except Exception as e:
-            logger.exception('Failed to get context additions: %s', e)
+            self.logger.exception('Failed to get context additions: %s', e)
             return []
 
     def get_stats(self) -> Dict[str, Any]:
@@ -214,7 +212,7 @@ class ControllerRuleIntegration:
                 **self.investigation_manager.get_stats()
             }
         except Exception as e:
-            logger.exception('Failed to get rule stats: %s', e)
+            self.logger.exception('Failed to get rule stats: %s', e)
             return {'enabled': True, 'error': str(e)}
 
     def _disabled_result(self) -> Dict[str, Any]:
