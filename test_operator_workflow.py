@@ -292,7 +292,18 @@ class ManagedServicesTests(unittest.TestCase):
         value = self.prepared(spec)
         self.runner.env[ENV] = str(scope.folder)
         self.runner.cfg['service_startup_timeout'] = 15
-        started = self.runner.services.ensure(value['identity'], self.runner.stop)
+        try:
+            started = self.runner.services.ensure(value['identity'], self.runner.stop)
+        except RuntimeError as exc:
+            # Only synthetic test-server output, never arbitrary user service logs.
+            # TemporaryDirectory cleanup would otherwise destroy the root cause.
+            failed = read(self.runner.services.folder/value['identity']/'service.json')
+            log = Path(failed['log'])
+            tail = log.read_bytes()[-8192:].decode('utf-8', errors='replace') if log.is_file() else '(missing)'
+            scope_errors = {name: read(scope.folder/name) for name in ('error.json', 'guardian.json')
+                            if (scope.folder/name).is_file()}
+            self.fail(str(exc) + '\nSynthetic server launch output:\n' + tail
+                      + '\nScope diagnostics: ' + json.dumps(scope_errors))
         self.assertEqual(started['status'], 'ready')
         self.assertTrue(started['listener_identities'])
 
