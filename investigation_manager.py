@@ -66,7 +66,7 @@ class InvestigationManager:
                 continue
 
             # Skip already processed
-            if incident_id in self.processed_incidents:
+            if self._occurrence(incident_data) in self.processed_incidents:
                 continue
 
             new_incidents.append(incident_data)
@@ -83,9 +83,14 @@ class InvestigationManager:
                 results.append(result)
 
                 # Mark as processed
-                with self.lock:
-                    self.processed_incidents.add(incident_data.get('id'))
-                    self._save_processed_incidents()
+                if result.get('rule_stored') and result.get('investigation_saved'):
+                    with self.lock:
+                        self.processed_incidents.add(self._occurrence(incident_data))
+                        try:
+                            self._save_processed_incidents()
+                        except OSError:
+                            self.processed_incidents.discard(self._occurrence(incident_data))
+                            raise
 
             except Exception as e:
                 logger.exception('Investigation failed for incident %s: %s',
@@ -121,6 +126,10 @@ class InvestigationManager:
 
         # Step 2: Analyze root cause
         analysis = self.analyzer.analyze(investigation)
+        analysis_path = self.root / ('analysis-' + self._occurrence(incident_data) + '.json')
+        from controller import save
+        save(analysis_path, {'incident_id': incident_id, 'analysis': analysis,
+                            'investigation': investigation.get('report_path'), 'verified': False})
         logger.info('Root cause analysis: %s (confidence: %.2f)',
                    analysis.get('root_cause'),
                    analysis.get('confidence', 0))
@@ -129,8 +138,15 @@ class InvestigationManager:
         rule = None
         rule_stored = False
 
-        if analysis.get('confidence', 0) >= 0.70:
-            rule = self.generator.generate(analysis, incident)
+        hypothesis_advice = analysis.get('pattern') == 'llm_analyzed'
+        if analysis.get('confidence', 0) >= 0.70 or hypothesis_advice:
+            proposed = dict(analysis)
+            if hypothesis_advice:
+                # Tool-free model output may inform the next guarded execution;
+                # it never selects an automatic mutation or confirms a fix.
+                proposed['recommended_action'] = 'add_context_rule'
+                proposed['root_cause'] = 'Unverified incident hypothesis: ' + str(analysis.get('root_cause'))
+            rule = self.generator.generate(proposed, incident)
             logger.info('Rule generated: %s', rule.get('rule_id'))
 
             # Step 4: Store rule
@@ -146,7 +162,8 @@ class InvestigationManager:
 
         return {
             'incident_id': incident_id,
-            'investigation_saved': investigation.get('investigated_at') is not None,
+            'investigation_saved': bool(investigation.get('report_path')) and not investigation.get('error'),
+            'analysis_path': str(analysis_path),
             'root_cause': analysis.get('root_cause'),
             'confidence': analysis.get('confidence'),
             'pattern': analysis.get('pattern'),
@@ -176,21 +193,23 @@ class InvestigationManager:
 
         # Determine incident type from cause/stage
         cause = incident_data.get('cause', '')
+        message = incident_data.get('reason') or incident_data.get('evidence_excerpt') or ''
+        diagnostic = (cause + ' ' + message).lower()
         stage = incident_data.get('stage', '')
 
         incident_type = 'recovery_failure'
-        if 'artifact' in cause.lower() or 'symlink' in cause.lower():
+        if 'artifact' in diagnostic or 'symlink' in diagnostic:
             incident_type = 'service_artifact_error'
-        elif 'port' in cause.lower():
+        elif 'port' in diagnostic:
             incident_type = 'port_conflict_error'
-        elif 'dependency' in cause.lower() or 'module' in cause.lower():
+        elif 'dependency' in diagnostic or 'module' in diagnostic:
             incident_type = 'dependency_error'
-        elif 'timeout' in cause.lower():
+        elif 'timeout' in diagnostic:
             incident_type = 'timeout_error'
 
         return {
             'type': incident_type,
-            'message': incident_data.get('reason', ''),
+            'message': message,
             'task': task_id,
             'candidate': candidate,
             'timestamp': incident_data.get('updated_at', datetime.now().isoformat()),
@@ -207,7 +226,7 @@ class InvestigationManager:
         }
 
     def get_applicable_rules(self, task: Optional[str] = None,
-                            when: Optional[str] = None) -> List[Dict[str, Any]]:
+                            when: Optional[str] = None, rule_type: Optional[str] = None) -> List[Dict[str, Any]]:
         """
         Get rules applicable to current context.
 
@@ -218,7 +237,13 @@ class InvestigationManager:
         Returns:
             List of applicable rules
         """
-        return self.repository.query(task=task, when=when, enabled_only=True)
+        return self.repository.query(task=task, when=when, rule_type=rule_type, enabled_only=True)
+
+    @staticmethod
+    def _occurrence(incident):
+        import operator_questions
+        return operator_questions.fingerprint({k: incident.get(k) for k in
+            ('id', 'updated_at', 'attempt', 'occurrences', 'reason', 'evidence_excerpt')})
 
     def get_stats(self) -> Dict[str, Any]:
         """
@@ -322,11 +347,6 @@ class InvestigationManager:
     def _save_processed_incidents(self):
         """Save set of processed incident IDs."""
         processed_file = self.root / 'processed.json'
-        try:
-            with open(processed_file, 'w', encoding='utf-8') as f:
-                json.dump({
-                    'incidents': list(self.processed_incidents),
-                    'updated_at': datetime.now().isoformat()
-                }, f, indent=2, ensure_ascii=False)
-        except Exception as e:
-            logger.error('Failed to save processed incidents: %s', e)
+        from controller import save
+        save(processed_file, {'incidents': sorted(self.processed_incidents),
+                              'updated_at': datetime.now().isoformat()})

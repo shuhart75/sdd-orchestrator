@@ -126,7 +126,7 @@ class DialogueHTTPTests(web_tests.OperatorWebTests):
         brief=dict(project=str(project),title='Title',description='Result',criteria='',constraints='',references='',attachments=[])
         revision=self.request('GET','/api/state')[1]['management']['revision']
         request={'id':'b'*32,'action':'new','revision':revision,'brief':brief}
-        with patch('operator_task.subprocess.check_output',return_value=str(project)), patch('operator_actions.subprocess.Popen') as spawn:
+        with patch('operator_task.subprocess.check_output',return_value=str(project)), patch.object(self.server.process_scope, 'launch') as spawn:
             spawn.return_value.poll.return_value=None
             self.assertEqual(self.request('POST','/api/actions',request)[0],200)
             self.assertEqual(spawn.call_count,1)

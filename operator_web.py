@@ -38,11 +38,17 @@ class OperatorServer(ThreadingHTTPServer):
         self.root.mkdir(parents=True, exist_ok=True)
         if self.config and (self.config.name != 'config.json' or not (self.root/'state.json').is_file()):
             raise ValueError('Expected config.json of an initialized run')
-        self.actions = Actions(app_root()/'operator-control')
+        from web_process_scope import Scope
+        self.process_scope = Scope(app_root()/'web-process-scopes')
+        self.actions = Actions(app_root()/'operator-control', scope=self.process_scope)
         # Reopening a server must not select an old wizard result over --config.
         self.adopted = {op['id'] for op in self.actions.operations() if op.get('config')}
         self.token = secrets.token_urlsafe(32)
-        super().__init__(('127.0.0.1', port), Handler)
+        try:
+            super().__init__(('127.0.0.1', port), Handler)
+        except BaseException:
+            self.process_scope.close()
+            raise
         self.origin = 'http://127.0.0.1:' + str(self.server_port)
         self.logger = logging.getLogger('operator-web-' + str(self.server_port))
         self.logger.setLevel(logging.INFO)
@@ -58,11 +64,9 @@ class OperatorServer(ThreadingHTTPServer):
         self.log_handler.setFormatter(logging.Formatter('%(asctime)s %(message)s'))
         self.logger.addHandler(self.log_handler)
 
-        # Note: Port cleanup removed - it was killing legitimate project services
-        # Use diagnose.py to clean up orphaned ports if needed
-
     def server_close(self):
         super().server_close()
+        self.process_scope.close()
         self.project_links.close()
         if hasattr(self, 'log_handler'):
             self.logger.removeHandler(self.log_handler)
@@ -406,12 +410,17 @@ def main():
         parser.error('Invalid port')
     server = OperatorServer(args.config.expanduser() if args.config else None, args.port)
     print(server.origin + '/#token=' + server.token, flush=True)
+    import signal
+    previous = signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     try:
         server.serve_forever(poll_interval=.2)
     except KeyboardInterrupt:
         pass
     finally:
-        server.server_close()
+        try:
+            server.server_close()
+        finally:
+            signal.signal(signal.SIGTERM, previous)
 
 
 if __name__ == '__main__':

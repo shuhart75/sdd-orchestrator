@@ -1,16 +1,13 @@
 #!/usr/bin/env python3
-"""SDD Orchestrator Diagnostic and Auto-Fix Script
+"""SDD Orchestrator: наблюдения состояния без завершения процессов по портам.
 
-Проверяет состояние системы и автоматически исправляет распространенные проблемы:
-- Занятые порты (убивает orphaned процессы)
-- Проверяет работу self-healing системы
-- Проверяет инициализацию rule_integration
-- Показывает статистику и рекомендации
-- Автоматически перезапускает контроллер на новом коде (опция --restart)
+Проверяет логи, правила и инциденты. --restart явно запрашивает
+кооперативную остановку и продолжение; отсутствие строки в логе не доказывает
+устаревшую версию и не разрешает автоматический перезапуск.
 
 Использование:
   python3 diagnose.py              # диагностика + рекомендации
-  python3 diagnose.py --restart    # диагностика + автоматический перезапуск контроллера
+  python3 diagnose.py --restart    # явный кооперативный перезапуск контроллера
   python3 diagnose.py /path/to/run # указать конкретный run
 """
 
@@ -108,21 +105,9 @@ def check_ports(ports_to_check=None):
 
 
 def kill_port_processes(port_info, dry_run=False):
-    """Убить процессы на указанных портах"""
-    killed = []
-
-    for info in port_info:
-        port = info['port']
-        for pid in info['pids']:
-            try:
-                if not dry_run:
-                    subprocess.run(['kill', '-9', str(pid)], timeout=5)
-                killed.append({'port': port, 'pid': pid})
-                print_ok(f"Убит процесс PID {pid} на порту {port}")
-            except Exception as e:
-                print_error(f"Не удалось убить процесс PID {pid}: {e}")
-
-    return killed
+    """Compatibility entry point; inventory never grants termination rights."""
+    print_warning('Процессы сохранены. Управляйте службами через их владельца.')
+    return []
 
 
 def check_self_healing(run_path):
@@ -265,17 +250,26 @@ def check_controller_logs(run_path):
     """Проверить логи контроллера на наличие rule_integration"""
     log_file = run_path / 'logs' / 'controller.log'
 
-    if not log_file.exists():
+    if not any(log_file.with_name(name).is_file() for name in
+               ('controller.log', 'controller_rule_integration.log', 'investigation_manager.log')):
         return {'exists': False}
 
     try:
         # Читать последние 1000 строк
-        with open(log_file, 'rb') as f:
-            f.seek(0, 2)
-            size = f.tell()
-            f.seek(max(0, size - 100000))  # ~100KB
-            content = f.read().decode('utf-8', errors='ignore')
+        content = ''
+        if log_file.is_file():
+            with open(log_file, 'rb') as f:
+                f.seek(0, 2)
+                size = f.tell()
+                f.seek(max(0, size - 100000))
+                content = f.read().decode('utf-8', errors='replace')
 
+        for name in ('controller_rule_integration.log', 'investigation_manager.log'):
+            path = log_file.with_name(name)
+            if path.is_file():
+                with path.open('rb') as stream:
+                    stream.seek(max(0, path.stat().st_size - 100000))
+                    content += '\n' + stream.read().decode('utf-8', errors='replace')
         lines = content.split('\n')
 
         result = {
@@ -351,12 +345,12 @@ def restart_controller(run_path):
         from operator_actions import revision
         payload = {
             'id': uuid.uuid4().hex,
-            'action': 'restart',
-            'revision': revision(str(config_path))
+            'action': 'resume',
+            'revision': revision(config_path)
         }
 
         actions.submit(config_path, payload)
-        print_ok("Команда restart отправлена")
+        print_ok('Команда продолжения после подтверждённой остановки отправлена')
 
         # Дождаться запуска
         time.sleep(3)
@@ -388,7 +382,7 @@ def main():
     print(f"{Colors.BOLD}1. Поиск директории приложения...{Colors.END}")
     app_root = find_app_root()
 
-    if not app_root:
+    if not app_root and len(sys.argv) <= 1:
         print_error("Не удалось найти директорию приложения")
         print_info("Попробуйте указать путь вручную:")
         print_info(f"  python3 {sys.argv[0]} /path/to/run")
@@ -425,13 +419,7 @@ def main():
         for info in occupied_ports:
             print(f"    Порт {info['port']}: PID {', '.join(map(str, info['pids']))}")
 
-        # Спросить пользователя
-        response = input(f"\n{Colors.YELLOW}Убить эти процессы? (y/N): {Colors.END}").strip().lower()
-        if response == 'y':
-            killed = kill_port_processes(occupied_ports)
-            print_ok(f"Убито процессов: {len(killed)}")
-        else:
-            print_info("Пропущено (используйте 'y' для автоматической очистки)")
+        print_info('Процессы сохранены; занятый порт сам по себе не является ошибкой.')
 
     # 4. Проверить self-healing систему
     print(f"\n{Colors.BOLD}4. Self-Healing система...{Colors.END}")
@@ -491,7 +479,7 @@ def main():
             print_ok("rule_integration инициализирован")
         else:
             print_warning("rule_integration НЕ найден в логах")
-            print_info("Возможно, контроллер запущен со старым кодом")
+            print_info('Версия по отсутствию строки в журнале неизвестна')
 
         if log_status['has_investigation_manager']:
             print_ok("investigation_manager инициализирован")
@@ -530,18 +518,16 @@ def main():
     print_header("Рекомендации")
 
     recommendations = []
-    needs_restart = False
+    needs_restart = auto_restart
 
     if occupied_ports:
-        recommendations.append("⚠ Есть занятые порты - запустите скрипт снова и выберите 'y' для очистки")
+        recommendations.append('Есть слушатели портов; сверьте их с выбранными службами запуска.')
 
     if not sh_status['enabled']:
-        recommendations.append("⚠ Self-Healing система не активна - возможно нужен перезапуск контроллера")
+        recommendations.append('Нет подтверждения активности self-healing; проверьте конфигурацию и журнал компонента.')
 
     if log_status.get('exists') and not log_status.get('has_rule_integration'):
-        needs_restart = True
-        recommendations.append("⚠ rule_integration не найден в логах - контроллер использует старый код")
-        recommendations.append("  → Требуется перезапуск контроллера для применения нового кода")
+        recommendations.append('В доступном хвосте логов нет инициализации правил; версия контроллера по этому признаку неизвестна.')
 
     if recovery_status.get('by_status', {}).get('exhausted', 0) > 0 and sh_status['investigations_count'] == 0:
         recommendations.append("⚠ Есть exhausted incidents, но нет расследований")
@@ -549,7 +535,7 @@ def main():
 
     if not recommendations:
         print_ok("Всё выглядит хорошо!")
-        print_info("Система самовосстановления работает корректно")
+        print_info('Диагностика не подтверждает устранение всех инцидентов; результаты проверяются отдельно.')
     else:
         for rec in recommendations:
             print(f"  {rec}")

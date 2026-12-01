@@ -2,6 +2,7 @@
 from __future__ import annotations
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -12,7 +13,7 @@ import urllib.request
 from urllib.parse import urlsplit
 
 import operator_questions as oq
-from platform_support import launch_process, process_exists, process_scope_pids, stop_process_scope, stop_process_scope_by_pid
+from platform_support import launch_process, process_scope_pids, stop_process_scope
 from service_inventory import inspect_services
 from workspace import clone_snapshot
 
@@ -143,7 +144,9 @@ class Manager:
             # Dereference symlinks in artifacts before freezing
             for name in spec['artifacts']:
                 source = Path(work) / name
-                dest = under(frozen, name)
+                # Keep the lexical destination: under() resolves the final link.
+                dest = frozen / name
+                under(frozen, str(Path(name).parent))
 
                 if not source.exists():
                     raise ValueError(f'Service artifact does not exist in work: {name}')
@@ -152,11 +155,16 @@ class Manager:
                 if source.is_symlink():
                     self.runner.logger.warning('Service artifact is symlink, dereferencing: %s', name)
                     resolved = source.resolve()
+                    if not resolved.is_relative_to(Path(work).resolve()):
+                        raise ValueError('Service artifact symlink escapes workspace: ' + name)
+                    self._check_links(source, Path(work))
                     if not resolved.exists():
                         raise ValueError(f'Service artifact is broken symlink: {name}')
 
                     # Remove symlink and copy real content
-                    if dest.exists():
+                    if dest.is_symlink():
+                        dest.unlink()
+                    elif dest.exists():
                         if dest.is_dir():
                             shutil.rmtree(dest)
                         else:
@@ -172,10 +180,12 @@ class Manager:
                     continue
 
                 # Normal copy for non-symlinks
+                self._check_links(source, Path(work))
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 if source.is_dir():
                     if dest.exists():
                         shutil.rmtree(dest)
+                    self._check_links(source, Path(work))
                     shutil.copytree(source, dest, symlinks=False)
                 else:
                     shutil.copy2(source, dest)
@@ -189,18 +199,17 @@ class Manager:
                 # Need to move to correct slot
                 correct_slot = self.folder / identity
                 if correct_slot.exists():
-                    shutil.rmtree(frozen)
                     record = correct_slot / 'service.json'
                     if record.exists():
                         value = read(record)
                         if value['identity'] != identity:
                             raise ValueError('Service identity mismatch')
+                        shutil.rmtree(frozen)
                         return value
-                else:
-                    correct_slot.mkdir(parents=True, exist_ok=True)
-                    shutil.move(str(frozen), str(correct_slot / 'work'))
-                    slot = correct_slot
-                    frozen = slot / 'work'
+                correct_slot.mkdir(parents=True, exist_ok=True)
+                target = correct_slot / ('work-' + str(time.time_ns()))
+                shutil.move(str(frozen), str(target))
+                slot, frozen = correct_slot, target
 
             record = slot / 'service.json'
             if record.exists():
@@ -248,69 +257,21 @@ class Manager:
                     raise RuntimeError('Managed service lost readiness: ' + spec['id'])
                 return value
 
-            # Apply rules before service start (port cleanup, validations)
+            # Rules cannot alter an approved frozen workspace or signal processes.
             if hasattr(self.runner, 'rule_integration') and self.runner.rule_integration:
-                try:
-                    rule_result = self.runner.rule_integration.apply_before_service_start(
+                rule_result = self.runner.rule_integration.apply_before_service_start(
                         task=value.get('task', 'unknown'),
                         workspace=str(frozen),
                         service_spec=spec)
-                    if rule_result.get('blocked'):
-                        raise RuntimeError(f"Service startup blocked by rule: {rule_result.get('block_reason')}")
-                    if rule_result.get('applied_count', 0) > 0:
-                        self.runner.logger.info('Applied %d rules before service start: service=%s',
-                                              rule_result['applied_count'], spec['id'])
-                except Exception as exc:
-                    self.runner.logger.warning('Rule application failed before service start: %s', exc)
+                if rule_result.get('blocked'):
+                    raise RuntimeError(f"Service startup blocked by rule: {rule_result.get('block_reason')}")
+                if manifest(frozen, spec['artifacts']) != value['files']:
+                    raise ValueError('Rule changed approved artifacts; new approval required')
 
-            # Kill our own stale process if it exists
-            stale_pid = value.get('pid') if value.get('status') != 'stopped' else None
-            if stale_pid and process_exists(stale_pid):
-                self.runner.logger.info('Killing stale service process: service=%s pid=%d', spec['id'], stale_pid)
-                try:
-                    stop_process_scope_by_pid(stale_pid)
-                    # Wait for process to die and port to be released
-                    for _ in range(20):  # 5 seconds max
-                        if not process_exists(stale_pid):
-                            break
-                        time.sleep(0.25)
-                    self.runner.progress('Стенд: остановлен старый процесс ' + spec['id'] + ' (PID ' + str(stale_pid) + ')')
-                except Exception as exc:
-                    self.runner.logger.warning('Failed to stop stale process: pid=%d error=%s', stale_pid, exc)
-
-            # Check if ports are still occupied after cleanup
+            # A persisted PID/port/cwd is not authority to terminate a process.
             occupied_ports = [p for p in spec['ports'] if port_open(p)]
             if occupied_ports:
-                # Try to identify and kill processes on our ports
-                killed_any = False
-                try:
-                    inventory = inspect_services()
-                    if inventory.get('complete'):
-                        for port in occupied_ports:
-                            listeners = [s for s in inventory.get('services', []) if port in s.get('ports', [])]
-                            for listener in listeners:
-                                pid = listener.get('pid')
-                                if pid and self._is_our_process(listener, path.parent):
-                                    self.runner.logger.info('Killing orphaned process on port: port=%d pid=%d', port, pid)
-                                    try:
-                                        stop_process_scope_by_pid(pid)
-                                        killed_any = True
-                                    except Exception as exc:
-                                        self.runner.logger.warning('Failed to kill orphan: pid=%d error=%s', pid, exc)
-                except Exception as exc:
-                    self.runner.logger.warning('Port cleanup failed: %s', exc)
-
-                if killed_any:
-                    # Wait for ports to be released
-                    for _ in range(20):
-                        if not any(port_open(p) for p in occupied_ports):
-                            break
-                        time.sleep(0.25)
-
-                # Final check
-                still_occupied = [p for p in spec['ports'] if port_open(p)]
-                if still_occupied:
-                    raise RuntimeError('Service port is occupied; existing listener preserved: ' + str(still_occupied))
+                raise RuntimeError('Service port is occupied; existing listener preserved: ' + str(occupied_ports))
 
             log = path.parent / ('launch-' + str(time.time_ns()) + '.log')
             value.update(status='starting', log=str(log))
@@ -330,6 +291,11 @@ class Manager:
                 if healthy(spec):
                     inventory = inspect_services()
                     members = set(process_scope_pids(proc.pid) or [proc.pid])
+                    if os.name != 'nt' and proc.poll() is None:
+                        # The owned session may contain a registration helper,
+                        # npm launcher and the actual listener at distinct PIDs.
+                        members.update(p['pid'] for p in inventory.get('processes', [])
+                                       if p.get('pgid') == proc.pid)
                     listeners = [p for p in inventory.get('services', []) if p['pid'] in members]
                     owned_ports = {port for p in listeners for port in p.get('ports', [])}
                     if not inventory.get('complete') or not set(spec['ports']) <= owned_ports:
@@ -339,6 +305,9 @@ class Manager:
                                                     'ports': p['ports']} for p in listeners]
                     value.update(status='ready', ready_at=time.time())
                     save(path, value)
+                    selected = self._selection()
+                    selected[spec['id']] = identity
+                    save(self.folder / 'selected.json', selected)
                     self.runner.progress('Стенд: ' + spec['id'] + ' готов; ' +
                         str(spec['health'].get('url', spec['ports'])) + '; журнал: ' + str(log))
                     return value
@@ -363,56 +332,70 @@ class Manager:
                                    'log': value['log']})
             return result
 
-    def _is_our_process(self, listener, service_folder):
-        """Check if listener is our orphaned service process."""
+    @staticmethod
+    def _check_links(source, root):
+        """Never copy external/broken/cyclic links into an approved snapshot."""
+        from artifact_snapshot import check_tree
+        check_tree(source, root)
+
+    def _selection(self):
         from controller import read
-        try:
-            # Check if listener's cwd is inside our service folder
-            cwd = listener.get('cwd', '')
-            if not cwd:
-                return False
+        path = self.folder / 'selected.json'
+        if path.is_symlink():
+            raise ValueError('Service selection must not be a symlink')
+        return read(path) if path.exists() else {}
 
-            # Check if cwd is inside managed-services
-            cwd_path = Path(cwd).resolve()
-            service_path = service_folder.resolve()
-            if not cwd_path.is_relative_to(service_path):
-                return False
-
-            # Check if command matches any of our service specs
-            command = listener.get('command', '')
-            if not command:
-                return False
-
-            # Look through all service.json files in managed-services
-            for service_file in self.folder.glob('*/service.json'):
-                try:
-                    value = read(service_file)
-                    spec = value.get('spec', {})
-                    frozen = Path(value.get('workspace', ''))
-
-                    # Check if cwd matches frozen workspace
-                    if frozen.exists() and cwd_path.is_relative_to(frozen.resolve()):
-                        # This is likely our process
-                        return True
-                except Exception:
+    def _selected_records(self, include_released=False):
+        from controller import read, save
+        selected = self._selection()
+        groups = {}
+        for path in sorted(self.folder.glob('*/service.json')):
+            if path.is_symlink() or path.parent.is_symlink():
+                raise ValueError('Service registry must not contain symlinks')
+            value = read(path)
+            groups.setdefault(value['spec']['id'], []).append(value)
+        result = []
+        for name, values in groups.items():
+            if name in selected:
+                matches = [v for v in values if v['identity'] == selected[name]]
+                if len(matches) != 1:
+                    raise ValueError('Selected service version is missing: ' + name)
+                value = matches[0]
+            else:
+                candidates = [v for v in values if v['status'] in ('ready', 'stopped', 'starting')]
+                if not candidates:
                     continue
-
-            return False
-        except Exception:
-            return False
+                if len(candidates) > 1:
+                    options = [v['identity'] for v in candidates]
+                    key = oq.request(self.runner.root, 'service-restore', 'version:' + name,
+                        'Выберите ранее одобренную версию сервиса ' + name + ' для продолжения. История сохранится.',
+                        options=options, details={'versions': candidates}, generation=oq.fingerprint(options))
+                    answer = oq.response(self.runner.root, key)
+                    if not answer or answer['text'] not in options:
+                        raise oq.WaitingForOperator('Нужно выбрать версию сервиса: ' + name)
+                    value = next(v for v in candidates if v['identity'] == answer['text'])
+                else:
+                    value = candidates[0]
+                selected[name] = value['identity']
+            if value['status'] in ('ready', 'stopped', 'starting') or (include_released and value['status'] == 'released'):
+                result.append(value)
+        save(self.folder / 'selected.json', selected)
+        ports = {}
+        for value in result:
+            for port in value['spec']['ports']:
+                if port in ports:
+                    raise ValueError('Selected services conflict on port ' + str(port))
+                ports[port] = value['identity']
+        return result
 
     def restart(self, name, stop):
         from controller import read, save
         with self.lock:
-            matches = [p for p in self.folder.glob('*/service.json')
-                       if read(p)['spec']['id'] == name and read(p)['status'] in ('ready', 'stopped')]
-            if not matches:
-                matches = [p for p in self.folder.glob('*/service.json')
-                           if read(p)['spec']['id'] == name and read(p)['status'] == 'released']
+            matches = [v for v in self._selected_records(include_released=True) if v['spec']['id'] == name]
             if len(matches) != 1:
                 raise ValueError('Restart requires one previously approved service')
-            path = matches[0]
-            value = read(path)
+            value = matches[0]
+            path = self.folder / value['identity'] / 'service.json'
             identity = value['identity']
             if identity in self.active:
                 proc = self.active[identity]
@@ -450,10 +433,8 @@ class Manager:
         if not self.folder.exists():
             return
         inventory = None
-        for path in sorted(self.folder.glob('*/service.json')):
-            if path.is_symlink() or path.parent.is_symlink():
-                raise ValueError('Service registry must not contain symlinks')
-            value = read(path)
+        for value in self._selected_records():
+            path = self.folder / value['identity'] / 'service.json'
             if value['status'] in ('ready', 'stopped', 'starting'):
                 if value.get('pid') and value['status'] != 'stopped':
                     inventory = inventory if inventory is not None else inspect_services()

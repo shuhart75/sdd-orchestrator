@@ -23,6 +23,10 @@
   padding: 0;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 body {
   font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
   background: var(--bg-primary);
@@ -180,6 +184,7 @@ body {
 }
 
 .progress-fill {
+  width: 0;
   height: 100%;
   background: linear-gradient(90deg, var(--accent), var(--success));
   transition: width 0.3s ease;

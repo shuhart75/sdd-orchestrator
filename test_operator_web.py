@@ -162,7 +162,7 @@ class OperatorWebTests(unittest.TestCase):
         from unittest.mock import Mock
         payload = {'id': 'a'*32, 'action': 'resume',
                    'revision': self.server.management()['revision']}
-        with patch('operator_actions.subprocess.Popen', return_value=Mock()) as launch:
+        with patch.object(self.server.process_scope, 'launch', return_value=Mock()) as launch:
             self.assertEqual(self.request('POST', '/api/actions', payload, auth=False)[0], 401)
             self.assertEqual(self.request('POST', '/api/actions', payload,
                                          headers={'Origin': 'https://foreign.example'})[0], 403)

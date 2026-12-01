@@ -86,7 +86,7 @@ class ControllerRuleIntegration:
             }
             return self.applicator.apply_rules(when='after_build', task=task, context=context)
         except Exception as e:
-            logger.exception('Rule application failed (after_build): %s', e)
+            self.logger.exception('Rule application failed (after_build): %s', e)
             return self._error_result(e)
 
     def apply_before_service_start(self, task: str, workspace: str,
@@ -114,10 +114,10 @@ class ControllerRuleIntegration:
             }
             return self.applicator.apply_rules(when='before_service_start', task=task, context=context)
         except Exception as e:
-            logger.exception('Rule application failed (before_service_start): %s', e)
+            self.logger.exception('Rule application failed (before_service_start): %s', e)
             return self._error_result(e)
 
-    def apply_before_service_request(self, task: str, workspace: str) -> Dict[str, Any]:
+    def apply_before_service_request(self, task: str, workspace: str, service_spec=None) -> Dict[str, Any]:
         """
         Apply rules before service_request (validation rules).
 
@@ -135,11 +135,12 @@ class ControllerRuleIntegration:
             context = {
                 'stage': 'service_request',
                 'workspace': workspace,
+                'service_spec': service_spec,
                 'task': task
             }
             return self.applicator.apply_rules(when='before_service_request', task=task, context=context)
         except Exception as e:
-            logger.exception('Rule application failed (before_service_request): %s', e)
+            self.logger.exception('Rule application failed (before_service_request): %s', e)
             return self._error_result(e)
 
     def apply_before_execution(self, task: str, workspace: str) -> Dict[str, Any]:
@@ -164,7 +165,7 @@ class ControllerRuleIntegration:
             }
             return self.applicator.apply_rules(when='before_execution', task=task, context=context)
         except Exception as e:
-            logger.exception('Rule application failed (before_execution): %s', e)
+            self.logger.exception('Rule application failed (before_execution): %s', e)
             return self._error_result(e)
 
     def get_context_additions(self, task: str) -> list:
@@ -234,7 +235,7 @@ class ControllerRuleIntegration:
             'success_count': 0,
             'failure_count': 0,
             'results': [],
-            'blocked': False,
-            'block_reason': None,
+            'blocked': True,
+            'block_reason': str(error),
             'error': str(error)
         }

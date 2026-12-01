@@ -6,6 +6,8 @@ to build comprehensive evidence for root cause analysis.
 
 import json
 import logging
+import re
+import uuid
 import subprocess
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -82,7 +84,7 @@ class IncidentInvestigator:
             }
 
             # Save investigation report
-            self._save_investigation(investigation)
+            investigation['report_path'] = str(self._save_investigation(investigation))
 
             logger.info('Investigation completed: evidence_count=%d timeline_events=%d',
                        len(evidence), len(timeline))
@@ -163,7 +165,7 @@ class IncidentInvestigator:
                             })
 
             # Sort by timestamp
-            timeline.sort(key=lambda x: x.get('timestamp', ''))
+            timeline.sort(key=lambda x: str(x.get('timestamp') or ''))
 
         except Exception as e:
             logger.warning('Failed to build timeline: %s', e)
@@ -185,8 +187,8 @@ class IncidentInvestigator:
             task = incident.get('task')
             candidate = incident.get('candidate')
             if task and candidate:
-                workspace = self.root / 'workspace' / f'{task}-{candidate}'
-                if workspace.exists():
+                workspace = self._workspace(incident)
+                if workspace and workspace.exists():
                     filesystem['workspace'] = {
                         'path': str(workspace),
                         'exists': True,
@@ -212,12 +214,14 @@ class IncidentInvestigator:
             if not task or not candidate:
                 return artifact_info
 
-            workspace = self.root / 'workspace' / f'{task}-{candidate}'
-            if not workspace.exists():
+            workspace = self._workspace(incident)
+            if not workspace or not workspace.exists():
                 return artifact_info
 
             artifact_path = workspace / artifact_name
-            if artifact_path.exists():
+            if not artifact_path.parent.resolve().is_relative_to(workspace.resolve()):
+                raise ValueError('Artifact outside workspace')
+            if artifact_path.is_symlink() or artifact_path.exists():
                 artifact_info['found'] = True
                 artifact_info['path'] = str(artifact_path)
                 artifact_info['is_symlink'] = artifact_path.is_symlink()
@@ -249,6 +253,29 @@ class IncidentInvestigator:
             artifact_info['inspection_error'] = str(e)
 
         return artifact_info
+
+    def _workspace(self, incident):
+        from controller import read
+        paths = []
+        if incident.get('context', {}).get('workspace'):
+            paths.append(incident['context']['workspace'])
+        for path in (self.root / 'execution-cycles').glob('**/candidate.json'):
+            try:
+                value = read(path)
+                if value.get('task') == incident.get('task') and value.get('model') == incident.get('candidate'):
+                    paths.append(value['workspace'])
+            except (OSError, ValueError, KeyError):
+                continue
+        for path in (self.root / 'progress').glob('*.json'):
+            try:
+                value = read(path)
+                if value.get('task') == incident.get('task') and value.get('model') == incident.get('candidate') and value.get('workspace'):
+                    paths.append(value['workspace'])
+            except (OSError, ValueError, KeyError):
+                continue
+        unique = {Path(p).resolve() for p in paths if Path(p).is_absolute()
+                  and Path(p).resolve().is_relative_to((self.root / 'workers').resolve())}
+        return next(iter(unique)) if len(unique) == 1 else None
 
     def _scan_directory_structure(self, path: Path, max_depth: int = 3) -> Dict[str, Any]:
         """Scan directory structure up to max_depth."""
@@ -352,28 +379,18 @@ class IncidentInvestigator:
 
     def _extract_artifact_name(self, message: str) -> Optional[str]:
         """Extract artifact name from error message."""
-        # Pattern: "Service artifact is missing or a symlink: <name>"
-        if 'symlink:' in message:
-            parts = message.split('symlink:')
-            if len(parts) > 1:
-                return parts[1].strip().split()[0]
+        match = re.search(r'(?:symlink|missing|invalid symlink|workspace):\s*([^\s]+)', message)
+        if match:
+            from controller import relative
+            try:
+                return relative(match.group(1))
+            except RuntimeError:
+                return None
         return None
 
     def _save_investigation(self, investigation: Dict[str, Any]):
         """Save investigation report to disk."""
-        try:
-            investigations_dir = self.root / 'investigations'
-            investigations_dir.mkdir(exist_ok=True)
-
-            incident_type = investigation['incident'].get('type', 'unknown')
-            timestamp = datetime.now().strftime('%Y%m%d-%H%M%S')
-            filename = f'{incident_type}-{timestamp}.json'
-
-            report_path = investigations_dir / filename
-            with open(report_path, 'w', encoding='utf-8') as f:
-                json.dump(investigation, f, indent=2, ensure_ascii=False)
-
-            logger.info('Investigation report saved: %s', report_path)
-
-        except Exception as e:
-            logger.warning('Failed to save investigation report: %s', e)
+        from controller import save
+        report_path = self.root / 'investigations' / ('incident-' + uuid.uuid4().hex + '.json')
+        save(report_path, investigation)
+        return report_path

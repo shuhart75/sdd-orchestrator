@@ -1195,15 +1195,9 @@ executed test names/counts, not just a successful command or test compilation.
         self.persist()
 
         # Run the checks on the integrated main workspace
-        checks = task.get('acceptance', {}).get('checks', [])
+        checks = task.get('checks', [])
         if checks:
-            # Cap integration check timeouts at 180 seconds to prevent excessive hangs
-            integration_checks = []
-            for check in checks:
-                capped_check = dict(check)
-                original_timeout = check.get('timeout', 600)
-                capped_check['timeout'] = min(original_timeout, 180)
-                integration_checks.append(capped_check)
+            integration_checks = checks
 
             try:
                 integration_results = self.checks(self.main, integration_checks, 'integration-' + task['id'], stop_event=self.stop)
@@ -1219,7 +1213,7 @@ executed test names/counts, not just a successful command or test compilation.
                     # Store failure state before raising
                     record['integration_check_failure'] = failed_checks
                     self.persist()
-                    raise Blocked(f'Integration checks failed: {", ".join(failed_checks)}')
+                    raise Blocked('Integration checks failed: ' + json.dumps(failed_checks, ensure_ascii=False))
 
                 self.logger.info('Integration checks passed: task_id=%s checks=%d',
                                task['id'], len(integration_results))

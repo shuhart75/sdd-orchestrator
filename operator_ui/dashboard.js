@@ -150,7 +150,9 @@ function renderQuestions(questions) {
 
 async function answerQuestion(questionId, answer) {
   try {
-    await api('/api/answers', { question_id: questionId, answer });
+    const question = latest.questions.find(q => q.id === questionId);
+    const receipt = await api('/api/answers', { id: questionId, revision: question.revision, text: answer, explanation: '' });
+    if (!receipt.saved || receipt.question_id !== questionId) throw new Error('Ответ не подтверждён сервером');
     toast('Ответ отправлен');
     refresh();
   } catch (err) {
@@ -159,16 +161,15 @@ async function answerQuestion(questionId, answer) {
 }
 
 function showQuestionDetails(question) {
-  // TODO: Show modal with full question details
-  alert(JSON.stringify(question.details, null, 2));
+  alert(JSON.stringify(question.context || question, null, 2));
 }
 
 // Hero section
 function renderHero(value) {
   const run = value.run;
   const accepted = run.accepted_tasks || 0;
-  const total = run.total_tasks || 1;
-  const percentage = Math.floor((accepted / total) * 100);
+  const total = run.total_tasks || 0;
+  const percentage = total ? Math.floor((accepted / total) * 100) : 0;
 
   // Status title
   const status = run.status || 'unknown';
@@ -335,10 +336,10 @@ function renderObservers(observers) {
 
     // Count sessions from execution
     const operations = latest?.execution?.operations || [];
-    const llmSessions = operations.filter(op => op.kind === 'llm' && op.current);
+    const llmSessions = operations.filter(op => op.kind === 'llm' && op.current !== false);
     detailsEl.append(node('p', 'muted', `📊 ${llmSessions.length} активных сессий`));
   } else {
-    detailsEl.append(node('p', 'muted', 'Загрузка...'));
+    detailsEl.append(node('p', 'muted', 'Нет подтверждённых результатов аудиторов'));
   }
 }
 
@@ -381,13 +382,11 @@ function renderController(value) {
   const run = value.run || {};
   const operations = value.execution?.operations || [];
 
-  let status = 'Running';
-  let statusClass = 'ok';
+  const runtime = value.management?.runtime || {};
+  let status = runtime.active ? 'Работает' : 'Остановлен';
+  let statusClass = runtime.active ? 'ok' : '';
 
-  if (run.status === 'interrupted' || run.status === 'idle') {
-    status = 'Stopped';
-    statusClass = '';
-  } else if (run.status === 'blocked') {
+  if (run.status === 'blocked') {
     status = 'Blocked';
     statusClass = 'warning';
   }
@@ -400,6 +399,7 @@ function renderController(value) {
     node('p', null, `Операций: ${operations.length}`),
     node('p', 'muted', `Статус: ${run.status || 'unknown'}`)
   );
+  if (runtime.runtime_revision) detailsEl.append(node('p', 'muted', 'Ревизия: ' + runtime.runtime_revision.slice(0, 12)));
 }
 
 function renderServices(value) {
@@ -469,8 +469,8 @@ function renderProjectBrief(value) {
 
   const run = value.run || {};
 
-  if (run.requirements) {
-    container.append(node('pre', null, run.requirements));
+  if (value.task_brief) {
+    container.append(node('pre', null, JSON.stringify(value.task_brief, null, 2)));
   } else {
     container.append(node('p', 'empty-state', 'Постановка задачи недоступна'));
   }
@@ -478,7 +478,14 @@ function renderProjectBrief(value) {
 
 // Chat
 function renderChat(value) {
-  // TODO: Implement chat messages rendering
+  const container = $('chat-messages');
+  container.replaceChildren();
+  for (const message of value.dialogue || []) {
+    const item = node('article', 'chat-message');
+    item.append(node('p', null, message.text || ''), node('p', 'muted', message.status || 'unknown'));
+    container.append(item);
+  }
+  if (!container.childElementCount) container.append(node('p', 'empty-state', 'Нет сохранённых сообщений'));
 }
 
 function initChat() {
@@ -492,7 +499,9 @@ function initChat() {
     if (!text.trim()) return;
 
     try {
-      await api('/api/messages', { text, kind });
+      const draft = { id: crypto.randomUUID().replaceAll('-', ''), text, kind };
+      const receipt = await api('/api/messages', draft);
+      if (!receipt.saved || receipt.id !== draft.id) throw new Error('Сообщение не подтверждено сервером');
       $('chat-input').value = '';
       toast('Сообщение отправлено');
       refresh();
@@ -515,8 +524,11 @@ function initControls() {
 
 async function controlAction(action) {
   try {
-    const result = await api('/api/actions', { action });  // Use /api/actions
-    toast(result.message || 'Команда выполнена');
+    if (!confirm('Отправить команду: ' + action + '?')) return;
+    const payload = { id: crypto.randomUUID().replaceAll('-', ''), action, revision: latest.management.revision };
+    const result = await api('/api/actions', payload);
+    if (!result.accepted || result.id !== payload.id) throw new Error('Команда не подтверждена сервером');
+    toast('Команда принята; результат смотрите в основном интерфейсе');
     refresh();
   } catch (err) {
     toast('Ошибка: ' + err.message);
@@ -538,6 +550,8 @@ function initLogs() {
 
 // Main refresh
 async function refresh() {
+  if (refresh.pending) return;
+  refresh.pending = true;
   try {
     const value = await api('/api/state');  // Use /api/state instead of /api/status
     latest = value;
@@ -553,6 +567,8 @@ async function refresh() {
   } catch (err) {
     console.error('Refresh error:', err);
     toast('Ошибка обновления: ' + err.message);
+  } finally {
+    refresh.pending = false;
   }
 }
 

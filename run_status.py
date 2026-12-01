@@ -72,6 +72,8 @@ def candidate(runner, task, value):
         'status': value['status'], 'resource_wait': value.get('resource_wait'), 'history': history,
         'acceptance_wait': value.get('acceptance_wait'),
         'workspace': value.get('workspace'), 'attempt': value.get('attempts'),
+        'scope': value.get('scope'),
+        'metrics_events': value.get('metrics_events', []),
         'checks_binding': value.get('checks_binding'),
         # This projection describes recorded evidence, never live acceptance.
         'checks_freshness': checks_freshness(value),
@@ -276,10 +278,10 @@ def _aggregate_metrics(root, state, start_time, end_time):
         for incident_file in recovery_dir.glob('*.json'):
             try:
                 incident = read(incident_file)
-                created_at = time.mktime(time.strptime(incident.get('created_at', ''), '%Y-%m-%dT%H:%M:%S.%f%z')) if incident.get('created_at') else 0
-                updated_at = time.mktime(time.strptime(incident.get('updated_at', ''), '%Y-%m-%dT%H:%M:%S.%f%z')) if incident.get('updated_at') else 0
+                created_at = _timestamp(incident.get('created_at'))
+                updated_at = _timestamp(incident.get('updated_at'))
 
-                if created_at < start_time:
+                if created_at < start_time or created_at > end_time:
                     continue
 
                 metrics['recovery_started'] += 1
@@ -303,46 +305,51 @@ def _aggregate_metrics(root, state, start_time, end_time):
                     metrics['failure_by_model'][model] = {'attempts': 0, 'failures': 0}
                 metrics['failure_by_model'][model]['failures'] += 1
 
-                if updated_at and (not metrics['last_failure_at'] or updated_at > metrics['last_failure_at']):
+                if status in ('failed', 'exhausted') and updated_at and (not metrics['last_failure_at'] or updated_at > metrics['last_failure_at']):
                     metrics['last_failure_at'] = updated_at
 
             except (OSError, ValueError, KeyError):
                 continue
 
-    progress_dir = root / 'progress'
-    if progress_dir.exists():
-        for progress_file in progress_dir.glob('*.json'):
-            try:
-                prog = read(progress_file)
-                updated_at = prog.get('updated_at', 0)
+    # Candidate checkpoints retain previous portfolio scopes, whereas the UI
+    # projection for a task/model is overwritten by the next scope. Count each
+    # scope once and keep legacy projections as a fallback.
+    sources = {}
+    for progress_file in sorted((root / 'progress').glob('*.json')):
+        try:
+            prog = read(progress_file)
+            sources[(prog.get('task'), prog.get('model'), prog.get('scope'))] = prog
+        except (OSError, ValueError):
+            continue
+    for checkpoint in sorted((root / 'execution-cycles').glob('*/*/candidate.json')):
+        try:
+            prog = read(checkpoint)
+            if prog.get('task') and prog.get('scope'):
+                sources[(prog['task'], prog.get('model'), prog['scope'])] = prog
+        except (OSError, ValueError):
+            continue
+    for prog in sources.values():
+        try:
+            model = prog.get('model', 'unknown')
 
-                if updated_at < start_time:
+            if model not in metrics['failure_by_model']:
+                metrics['failure_by_model'][model] = {'attempts': 0, 'failures': 0}
+
+            # Durable events survive stage changes and resume. Legacy
+            # projections lack history: do not invent lifetime successes.
+            for event in prog.get('metrics_events', []):
+                if not start_time <= event['at'] <= end_time:
                     continue
+                prefix = {'execute': 'execution', 'checks': 'check', 'review': 'review'}.get(event['stage'])
+                if prefix:
+                    metrics[prefix + '_attempts'] += 1
+                    if event.get('ok') is True:
+                        metrics[prefix + '_success'] += 1
+                    if prefix == 'execution':
+                        metrics['failure_by_model'][model]['attempts'] += 1
 
-                stage = prog.get('stage')
-                status = prog.get('status')
-                model = prog.get('model', 'unknown')
-
-                if model not in metrics['failure_by_model']:
-                    metrics['failure_by_model'][model] = {'attempts': 0, 'failures': 0}
-
-                if stage == 'execute':
-                    metrics['execution_attempts'] += 1
-                    metrics['failure_by_model'][model]['attempts'] += 1
-                    if status in ('done', 'accepted'):
-                        metrics['execution_success'] += 1
-                elif stage == 'review':
-                    metrics['review_attempts'] += 1
-                    if status in ('done', 'accepted'):
-                        metrics['review_success'] += 1
-                elif stage == 'checks':
-                    metrics['check_attempts'] += 1
-                    checks = prog.get('checks', [])
-                    if all(c.get('ok') for c in checks):
-                        metrics['check_success'] += 1
-
-            except (OSError, ValueError, KeyError):
-                continue
+        except (OSError, ValueError, KeyError):
+            continue
 
     observer_latest = root / 'observer' / 'latest.json'
     if observer_latest.is_file():
@@ -375,7 +382,7 @@ def _aggregate_metrics(root, state, start_time, end_time):
         created_at = plan.get('created_at')
         if created_at:
             try:
-                plan_start = time.mktime(time.strptime(created_at, '%Y-%m-%dT%H:%M:%S.%f%z'))
+                plan_start = _timestamp(created_at)
                 metrics['elapsed_seconds'] = max(metrics['elapsed_seconds'], end_time - plan_start)
             except (ValueError, OSError):
                 pass
@@ -398,13 +405,24 @@ def _aggregate_metrics(root, state, start_time, end_time):
         else:
             metrics['runtime_exceeded'] = False
 
-    repeated = Counter(metrics['failure_causes'].values())
-    metrics['repeated_failures'] = sum(count for count in repeated.values() if count >= 3)
+    metrics['repeated_failures'] = sum(count for count in metrics['failure_causes'].values() if count >= 3)
 
     if metrics['tasks_accepted'] > 0 and metrics['elapsed_seconds'] > 0:
         metrics['avg_task_duration_seconds'] = metrics['elapsed_seconds'] / metrics['tasks_accepted']
 
     return metrics
+
+
+def _timestamp(value):
+    from datetime import datetime, timezone
+    if isinstance(value, (int, float)):
+        return value
+    if not value:
+        return 0
+    parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
 
 
 def _sections(value):

@@ -117,7 +117,8 @@ class ReviewCycleTests(unittest.TestCase):
     def test_only_failed_model_retries_and_budget_survives_restart(self):
         bad = review_cycle.MODELS[1]
         def mixed(root, cwd, prompt, role, name, model=None):
-            self.fake(root,cwd,prompt,role,name,model)
+            with self.lock:
+                self.counts[model] = self.counts.get(model, 0) + 1
             return self.result(root,model,model_reported='unexpected' if model == bad else model)
         with patch.object(self.runner, 'session', side_effect=mixed):
             with self.assertRaisesRegex(Blocked, 'budget exhausted'):

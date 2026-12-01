@@ -283,6 +283,47 @@ class ManagedServicesTests(unittest.TestCase):
             'ports': read(self.runner.services.folder / identity / 'service.json')['spec']['ports']}
             for identity, proc in self.runner.services.active.items()]}
 
+    def test_web_scope_helper_does_not_hide_service_listener(self):
+        from web_process_scope import Scope, ENV
+        scope = Scope(self.root / 'web-scopes')
+        self.addCleanup(scope.close)
+        self.addCleanup(self.runner.services.close)
+        spec = self.spec()
+        value = self.prepared(spec)
+        self.runner.env[ENV] = str(scope.folder)
+        self.runner.cfg['service_startup_timeout'] = 15
+        started = self.runner.services.ensure(value['identity'], self.runner.stop)
+        self.assertEqual(started['status'], 'ready')
+        self.assertTrue(started['listener_identities'])
+
+    def test_top_level_artifact_link_is_frozen_without_changing_source(self):
+        source = self.runner.main
+        (source/'backend/output').mkdir()
+        (source/'backend/output/index.html').write_text('built')
+        try:
+            (source/'backend/dist').symlink_to('output', target_is_directory=True)
+        except OSError:
+            self.skipTest('Symlinks unavailable')
+        spec = {**self.spec(), 'artifacts': ['backend/dist']}
+        value = self.prepared(spec)
+        frozen = Path(value['workspace'])
+        self.assertFalse((frozen/'backend/dist').is_symlink())
+        self.assertEqual((frozen/'backend/dist/index.html').read_text(), 'built')
+        self.assertTrue((source/'backend/dist').is_symlink())
+
+    def test_incomplete_identity_slot_cannot_replace_fresh_frozen_artifacts(self):
+        value = self.prepared(self.spec())
+        slot = self.runner.services.folder/value['identity']
+        (slot/'service.json').unlink()  # Simulate a crash before publishing the record.
+        partial = slot/'work'
+        partial.mkdir(exist_ok=True)
+        (partial/'partial').write_text('not a complete snapshot')
+        with patch.object(self.runner, 'audit'):
+            replacement = self.runner.services.prepare(value['spec'], self.runner.main, 'be')
+        self.assertNotEqual(Path(replacement['workspace']), partial)
+        self.assertEqual(ms.manifest(Path(replacement['workspace']), replacement['spec']['artifacts']), value['files'])
+        self.assertTrue((partial/'partial').exists())
+
     def test_local_service_health_reuse_stop_and_restart_preserve_frozen_artifact(self):
         inventory = patch('managed_services.inspect_services', side_effect=self.owned_inventory)
         inventory.start()
