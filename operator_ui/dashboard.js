@@ -515,7 +515,7 @@ function initControls() {
 
 async function controlAction(action) {
   try {
-    const result = await api('/api/control', { action });
+    const result = await api('/api/actions', { action });  // Use /api/actions
     toast(result.message || 'Команда выполнена');
     refresh();
   } catch (err) {
@@ -527,8 +527,8 @@ async function controlAction(action) {
 function initLogs() {
   $('btn-show-logs').addEventListener('click', async () => {
     try {
-      const logs = await api('/api/logs');
-      $('log-display').textContent = logs.content || 'Нет данных';
+      const logs = await api('/api/log');  // Use /api/log
+      $('log-display').textContent = logs.text || 'Нет данных';
       $('log-display').hidden = false;
     } catch (err) {
       toast('Ошибка загрузки логов: ' + err.message);
@@ -539,7 +539,7 @@ function initLogs() {
 // Main refresh
 async function refresh() {
   try {
-    const value = await api('/api/status');
+    const value = await api('/api/state');  // Use /api/state instead of /api/status
     latest = value;
 
     renderQuestions(value.questions);
