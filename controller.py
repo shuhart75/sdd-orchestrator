@@ -569,6 +569,7 @@ class Runner:
         return ''
 
     def context(self, role, include_history=False):
+        import ui_design
         decision = self.root / 'decision.md'
         history = self.cfg.get('prior_context') if include_history else None
         history_hint = ('\nOptional previous-thread evidence: ' + history['evidence_path']
@@ -612,16 +613,8 @@ class Runner:
               '`rsync -L`, or reconfigure the build tool to output real files. '
               'Example: if `npm run build` creates dist/ as symlink, run `mv dist dist-link && cp -rL dist-link dist && rm -rf dist-link`. '
               'Service artifact validation scans recursively and rejects any symlink for security.\n'
-            + 'FRONTEND CORPORATE STANDARDS: When creating UI/web pages, follow professional corporate style:\n'
-              '- NEVER let content touch viewport/container edges. Use proper margins/padding (minimum 16-24px from edges).\n'
-              '- Main content wrapper: max-width 1200-1400px, centered with auto margins, padding 32-64px on sides.\n'
-              '- Sections/cards: padding 24-32px inside, margin 20-32px between sections.\n'
-              '- Forms: space fields 16-24px apart, not thin 1px lines. Labels margin-bottom 8px. Input padding 10-14px.\n'
-              '- Buttons: padding 10-16px horizontal, 8-12px vertical. Gaps between buttons 12-16px.\n'
-              '- Tables: padding in cells 12-16px, not cramped. Header cells 16-20px padding.\n'
-              '- Responsive: reduce padding on mobile (16-24px) but NEVER remove completely.\n'
-              '- Use proper semantic spacing in CSS: gap, margin, padding with rem/px units, not layout hacks.\n'
-              'Example CSS: `.container {max-width:1200px; margin:0 auto; padding:48px 64px;} .card {padding:28px 32px; margin-bottom:24px;}`\n'
+            + ui_design.CONTEXT
+            + (ui_design.REVIEW if role == 'review' else '')
             + self._get_learned_instructions()
             + ('READ_ONLY_RESEARCH\n'
                'Prefer read_file, list_directory, glob and grep_search to inspect existing files. '
@@ -915,6 +908,9 @@ when an environment is unavailable: record not-run, never substitute a weaker pr
 For no-rebuild experiments define the exact built artifacts, checksums and freeze boundary.
 Assign one owner to each expensive stand sequence; downstream tasks consume recorded evidence
 and concrete record identifiers instead of repeating the sequence without a stated reason.
+For UI tasks, assign discovery of applicable project design/layout rules and visual verification
+within existing SDD work. Carry source references, layout tokens/patterns and unresolved assumptions
+into task instructions/acceptance; do not invent corporate dimensions or new approval gates.
 Use pinned packet paths. Reconcile existing tests before adding duplicates and verify actual
 executed test names/counts, not just a successful command or test compilation.
 '''

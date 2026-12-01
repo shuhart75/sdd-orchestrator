@@ -23,8 +23,11 @@ proof of a scenario. Exercise existing required scenarios with permitted browser
 application behavior, API contracts, business wording, and the agreed feature scope.
 For UI changes, capture before/after at the normal desktop size and a narrower viewport. Inspect
 readability, clipped identifiers/text, table column sizing and horizontal scrolling, primary action
-visibility, hierarchy/spacing/contrast, loading/empty/error states and keyboard focus. Fix observed
-layout defects within the task scope, then repeat checks. Do not redesign solely on preference or
+visibility, hierarchy/spacing/contrast, loading/empty/error states and keyboard focus.
+Compare page insets, vertical gaps, content alignment and density against the recorded project
+layout basis at each viewport; record source rule/token, observed mismatch and disposition.
+If no authoritative guide exists, distinguish consistency with reference screens from assumptions.
+Fix observed layout defects within the task scope, then repeat checks. Do not redesign solely on preference or
 invent product requirements. Include concrete visual findings and their disposition in the report.
 Delegated browser checks are mandatory work, not human answers or waivers. Prior manual fallback
 caused by missing tooling does not by itself require another human test now that tools are available.
