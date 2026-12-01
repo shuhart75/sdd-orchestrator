@@ -6,6 +6,12 @@
 - Проверяет работу self-healing системы
 - Проверяет инициализацию rule_integration
 - Показывает статистику и рекомендации
+- Автоматически перезапускает контроллер на новом коде (опция --restart)
+
+Использование:
+  python3 diagnose.py              # диагностика + рекомендации
+  python3 diagnose.py --restart    # диагностика + автоматический перезапуск контроллера
+  python3 diagnose.py /path/to/run # указать конкретный run
 """
 
 import json
@@ -300,8 +306,83 @@ def check_controller_logs(run_path):
         return {'exists': False, 'error': str(e)}
 
 
+def restart_controller(run_path):
+    """Перезапустить контроллер через механизм operator_control"""
+    try:
+        # Импортируем необходимые модули
+        sys.path.insert(0, str(Path(__file__).parent))
+        import operator_control
+        from operator_actions import Actions
+        import hashlib
+        import uuid
+
+        # Проверить статус
+        status = operator_control.status(run_path)
+
+        if not status['controllable']:
+            print_error("Контроллер не поддерживает управление")
+            print_info("Завершите процесс контроллера вручную и запустите снова")
+            return False
+
+        print_info(f"Останавливаем контроллер (instance: {status['instance'][:8]}...)")
+
+        # Запросить остановку
+        request_id = uuid.uuid4().hex
+        operator_control.request_stop(run_path, status['instance'], request_id)
+
+        # Дождаться остановки
+        import time
+        for _ in range(30):  # 30 секунд таймаут
+            time.sleep(1)
+            if not operator_control.active(run_path):
+                print_ok("Контроллер остановлен")
+                break
+        else:
+            print_warning("Контроллер не остановился за 30 секунд")
+            return False
+
+        print_info("Запускаем контроллер с новым кодом...")
+
+        # Создать запрос на restart через Actions
+        app_root_path = run_path.parent.parent
+        actions = Actions(app_root_path / 'operator-control')
+        config_path = run_path / 'config.json'
+
+        from operator_actions import revision
+        payload = {
+            'id': uuid.uuid4().hex,
+            'action': 'restart',
+            'revision': revision(str(config_path))
+        }
+
+        actions.submit(config_path, payload)
+        print_ok("Команда restart отправлена")
+
+        # Дождаться запуска
+        time.sleep(3)
+        for _ in range(30):
+            time.sleep(1)
+            if operator_control.active(run_path):
+                print_ok("Контроллер запущен с новым кодом")
+                return True
+
+        print_warning("Контроллер не запустился за 30 секунд")
+        return False
+
+    except Exception as e:
+        print_error(f"Ошибка перезапуска: {e}")
+        import traceback
+        traceback.print_exc()
+        return False
+
+
 def main():
     print_header("SDD Orchestrator Diagnostic & Auto-Fix")
+
+    # Проверить опцию --restart
+    auto_restart = '--restart' in sys.argv
+    if auto_restart:
+        sys.argv.remove('--restart')
 
     # 1. Найти app root
     print(f"{Colors.BOLD}1. Поиск директории приложения...{Colors.END}")
@@ -449,6 +530,7 @@ def main():
     print_header("Рекомендации")
 
     recommendations = []
+    needs_restart = False
 
     if occupied_ports:
         recommendations.append("⚠ Есть занятые порты - запустите скрипт снова и выберите 'y' для очистки")
@@ -457,8 +539,9 @@ def main():
         recommendations.append("⚠ Self-Healing система не активна - возможно нужен перезапуск контроллера")
 
     if log_status.get('exists') and not log_status.get('has_rule_integration'):
+        needs_restart = True
         recommendations.append("⚠ rule_integration не найден в логах - контроллер использует старый код")
-        recommendations.append("  → Остановите контроллер и запустите заново для применения нового кода")
+        recommendations.append("  → Требуется перезапуск контроллера для применения нового кода")
 
     if recovery_status.get('by_status', {}).get('exhausted', 0) > 0 and sh_status['investigations_count'] == 0:
         recommendations.append("⚠ Есть exhausted incidents, но нет расследований")
@@ -470,6 +553,19 @@ def main():
     else:
         for rec in recommendations:
             print(f"  {rec}")
+
+    # Автоматический рестарт если запрошен
+    if needs_restart and auto_restart:
+        print(f"\n{Colors.BOLD}Автоматический перезапуск контроллера...{Colors.END}")
+        if restart_controller(run_path):
+            print_ok("Контроллер перезапущен с новым кодом")
+            print_info("Запустите диагностику снова через 10-15 секунд для проверки")
+        else:
+            print_error("Не удалось перезапустить автоматически")
+            print_info("Перезапустите через веб-интерфейс (кнопка 'Перезапуск')")
+    elif needs_restart:
+        print(f"\n{Colors.YELLOW}Для автоматического перезапуска используйте:{Colors.END}")
+        print(f"  python3 {sys.argv[0]} --restart")
 
     print()
     return 0
