@@ -343,14 +343,13 @@ class Handler(BaseHTTPRequestHandler):
                     content = stream.read(65536).decode('utf-8', errors='replace')
                 self.json(200, {'text': content, 'truncated': size > 65536})
             else:
-                static = {'/': ('dashboard.html', 'text/html; charset=utf-8'),
+                static = {'/': ('index.html', 'text/html; charset=utf-8'),
+                          '/app.js': ('app.js', 'text/javascript; charset=utf-8'),
+                          '/style.css': ('style.css', 'text/css; charset=utf-8'),
                           '/dashboard': ('dashboard.html', 'text/html; charset=utf-8'),
                           '/dashboard.html': ('dashboard.html', 'text/html; charset=utf-8'),
                           '/dashboard.js': ('dashboard.js', 'text/javascript; charset=utf-8'),
-                          '/dashboard.css': ('dashboard.css', 'text/css; charset=utf-8'),
-                          '/legacy': ('index.html', 'text/html; charset=utf-8'),
-                          '/app.js': ('app.js', 'text/javascript; charset=utf-8'),
-                          '/style.css': ('style.css', 'text/css; charset=utf-8')}
+                          '/dashboard.css': ('dashboard.css', 'text/css; charset=utf-8')}
                 if path not in static:
                     self.json(404, {'error': 'Страница не найдена.'})
                     return
