@@ -58,6 +58,40 @@ class OperatorServer(ThreadingHTTPServer):
         self.log_handler.setFormatter(logging.Formatter('%(asctime)s %(message)s'))
         self.logger.addHandler(self.log_handler)
 
+        # Cleanup orphaned processes on common dev ports
+        self._cleanup_orphaned_ports()
+
+    def _cleanup_orphaned_ports(self):
+        """Kill orphaned processes on common development ports to prevent 'port occupied' errors."""
+        common_ports = range(3000, 3011)  # Common dev server ports
+        try:
+            from service_inventory import inspect_services
+            inventory = inspect_services()
+
+            if not inventory.get('complete'):
+                self.logger.warning('Could not inspect services for port cleanup')
+                return
+
+            killed_count = 0
+            for service in inventory.get('services', []):
+                for port in service.get('ports', []):
+                    if port in common_ports:
+                        pid = service.get('pid')
+                        if pid:
+                            try:
+                                from platform_support import stop_process_scope_by_pid
+                                stop_process_scope_by_pid(pid)
+                                killed_count += 1
+                                self.logger.info('Killed orphaned process on port %d (PID %d)', port, pid)
+                            except Exception as e:
+                                self.logger.warning('Failed to kill process on port %d: %s', port, e)
+
+            if killed_count > 0:
+                self.logger.info('Cleaned up %d orphaned processes', killed_count)
+
+        except Exception as e:
+            self.logger.warning('Port cleanup failed: %s', e)
+
     def server_close(self):
         super().server_close()
         self.project_links.close()
@@ -254,6 +288,43 @@ class Handler(BaseHTTPRequestHandler):
                         'elapsed': elapsed
                     }
                     self.json(200, result)
+            elif path == '/api/self-healing-stats':
+                if not self.server.config:
+                    self.json(503, {'error': 'Запуск не выбран'})
+                    return
+                with self.server.state_lock:
+                    try:
+                        # Try to get stats from investigation manager
+                        rules_dir = self.server.root / 'rules'
+                        if not rules_dir.exists():
+                            self.json(200, {'enabled': False})
+                            return
+
+                        from controller import read
+                        stats_file = rules_dir / 'stats.json'
+                        index_file = rules_dir / 'index.json'
+
+                        if not index_file.exists():
+                            self.json(200, {'enabled': True, 'rules_total': 0, 'rules_enabled': 0,
+                                          'incidents_prevented': 0})
+                            return
+
+                        index = read(index_file) if index_file.is_file() else {}
+                        stats = read(stats_file) if stats_file.is_file() else {}
+
+                        total_rules = len(index)
+                        enabled_rules = sum(1 for meta in index.values() if meta.get('enabled', True))
+                        total_prevented = sum(s.get('prevented_incidents', 0) for s in stats.values())
+
+                        self.json(200, {
+                            'enabled': True,
+                            'rules_total': total_rules,
+                            'rules_enabled': enabled_rules,
+                            'incidents_prevented': total_prevented
+                        })
+                    except Exception as e:
+                        self.server.logger.warning('Failed to get self-healing stats: %s', e)
+                        self.json(200, {'enabled': False})
             elif path.startswith('/api/artifact/'):
                 artifact = self.server.actions.artifact(path.rsplit('/', 1)[-1])
                 self.send_data(200, artifact.read_bytes(), 'application/octet-stream')
@@ -272,7 +343,12 @@ class Handler(BaseHTTPRequestHandler):
                     content = stream.read(65536).decode('utf-8', errors='replace')
                 self.json(200, {'text': content, 'truncated': size > 65536})
             else:
-                static = {'/': ('index.html', 'text/html; charset=utf-8'),
+                static = {'/': ('dashboard.html', 'text/html; charset=utf-8'),
+                          '/dashboard': ('dashboard.html', 'text/html; charset=utf-8'),
+                          '/dashboard.html': ('dashboard.html', 'text/html; charset=utf-8'),
+                          '/dashboard.js': ('dashboard.js', 'text/javascript; charset=utf-8'),
+                          '/dashboard.css': ('dashboard.css', 'text/css; charset=utf-8'),
+                          '/legacy': ('index.html', 'text/html; charset=utf-8'),
                           '/app.js': ('app.js', 'text/javascript; charset=utf-8'),
                           '/style.css': ('style.css', 'text/css; charset=utf-8')}
                 if path not in static:
