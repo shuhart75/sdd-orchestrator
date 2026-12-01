@@ -248,6 +248,21 @@ class Manager:
                     raise RuntimeError('Managed service lost readiness: ' + spec['id'])
                 return value
 
+            # Apply rules before service start (port cleanup, validations)
+            if hasattr(self.runner, 'rule_integration') and self.runner.rule_integration:
+                try:
+                    rule_result = self.runner.rule_integration.apply_before_service_start(
+                        task=value.get('task', 'unknown'),
+                        workspace=str(frozen),
+                        service_spec=spec)
+                    if rule_result.get('blocked'):
+                        raise RuntimeError(f"Service startup blocked by rule: {rule_result.get('block_reason')}")
+                    if rule_result.get('applied_count', 0) > 0:
+                        self.runner.logger.info('Applied %d rules before service start: service=%s',
+                                              rule_result['applied_count'], spec['id'])
+                except Exception as exc:
+                    self.runner.logger.warning('Rule application failed before service start: %s', exc)
+
             # Kill our own stale process if it exists
             stale_pid = value.get('pid') if value.get('status') != 'stopped' else None
             if stale_pid and process_exists(stale_pid):

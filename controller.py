@@ -267,6 +267,15 @@ class Runner:
         import dynamic_scope
         self.scopes = dynamic_scope.Manager(self)
         self.logger = setup_logger(__name__, self.root / 'logs')
+
+        # Initialize rule integration for self-healing system
+        try:
+            from controller_rule_integration import ControllerRuleIntegration
+            self.rule_integration = ControllerRuleIntegration(self)
+        except Exception as e:
+            self.logger.warning('Rule integration unavailable: %s', e)
+            self.rule_integration = None
+
         self.logger.info('Controller initialized: run=%s status=%s',
                         self.root.name, self.state.get('status'))
 
@@ -536,6 +545,21 @@ class Runner:
     def logdir(self, name):
         return self.root / 'logs' / (name + '-' + uuid.uuid4().hex[:12])
 
+    def _get_learned_instructions(self):
+        """Get learned instructions from rule system for agent context."""
+        if not hasattr(self, 'rule_integration') or not self.rule_integration:
+            return ''
+
+        try:
+            additions = self.rule_integration.get_context_additions(task='*')
+            if additions:
+                self.logger.debug('Adding %d learned instructions to context', len(additions))
+                return '\n\nLEARNED INSTRUCTIONS (from previous incidents):\n' + '\n'.join(additions) + '\n'
+        except Exception as exc:
+            self.logger.warning('Failed to get context additions: %s', exc)
+
+        return ''
+
     def context(self, role, include_history=False):
         decision = self.root / 'decision.md'
         history = self.cfg.get('prior_context') if include_history else None
@@ -590,6 +614,7 @@ class Runner:
               '- Responsive: reduce padding on mobile (16-24px) but NEVER remove completely.\n'
               '- Use proper semantic spacing in CSS: gap, margin, padding with rem/px units, not layout hacks.\n'
               'Example CSS: `.container {max-width:1200px; margin:0 auto; padding:48px 64px;} .card {padding:28px 32px; margin-bottom:24px;}`\n'
+            + self._get_learned_instructions()
             + ('READ_ONLY_RESEARCH\n'
                'Prefer read_file, list_directory, glob and grep_search to inspect existing files. '
                'Shell and other general-purpose tools are discouraged, not forbidden by tool name. '

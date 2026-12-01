@@ -1275,6 +1275,19 @@ def _execute_task_once(runner, task, record):
                                     persist()
                                     continue
                                 if kind == 'service_request':
+                                    # Apply validation rules before service_request
+                                    if hasattr(runner, 'rule_integration') and runner.rule_integration:
+                                        try:
+                                            rule_result = runner.rule_integration.apply_before_service_request(
+                                                task=task['id'], workspace=str(work))
+                                            if rule_result.get('blocked'):
+                                                raise ValueError(f"Validation rule blocked: {rule_result.get('block_reason')}")
+                                            if rule_result.get('applied_count', 0) > 0:
+                                                logger.info('Applied %d validation rules before service_request',
+                                                          rule_result['applied_count'])
+                                        except Exception as exc:
+                                            logger.warning('Rule application failed before service_request: %s', exc)
+
                                     service = runner.services.prepare(request, work, task['id'])
                                     if service['identity'] in value.get('requested_services', []):
                                         raise ValueError('This service request was already answered. Use its result or propose a different permitted solution')

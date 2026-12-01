@@ -18,6 +18,7 @@ import observer_findings
 from prior_context import redact
 from progress_io import write_projection, read_projection
 from transport import run_session
+from investigation_manager import InvestigationManager
 
 ROLES = {
     'progress': 'Оцени продвижение: новые результаты проверок, повтор одинаковых ошибок, ожидания. '
@@ -298,6 +299,15 @@ class Manager:
         self.health = {k: v for k, v in saved_health.items() if k in ROLES and isinstance(v, dict)} if isinstance(saved_health, dict) else {}
         self.health_lock = threading.Lock()
 
+        # Initialize investigation manager for automatic incident learning
+        try:
+            self.investigation_manager = InvestigationManager(runner)
+        except Exception as exc:
+            self.investigation_manager = None
+            # Log but don't fail - observers can work without investigation
+            import logging
+            logging.getLogger(__name__).warning('Investigation manager unavailable: %s', exc)
+
     def health_update(self, role, **changes):
         with self.health_lock:
             self.health.setdefault(role, {}).update(changes)
@@ -515,6 +525,20 @@ class Manager:
             # Storage failure is not a model outage; keep both completed assessments.
             memory_error = str(exc)
             finding_context = observer_findings.context(self.runner.root)
+
+        # Trigger automatic incident investigation and rule learning
+        investigation_summary = None
+        if self.investigation_manager and value.get('recovery'):
+            try:
+                investigation_summary = self.investigation_manager.check_and_investigate(value['recovery'])
+                if investigation_summary and investigation_summary.get('rules_generated', 0) > 0:
+                    self.runner.progress(f"Исследовано инцидентов: {investigation_summary['investigated_count']}, "
+                                       f"правил создано: {investigation_summary['rules_generated']}")
+            except Exception as exc:
+                # Investigation failure should not break observer workflow
+                import logging
+                logging.getLogger(__name__).warning('Investigation failed: %s', exc)
+
         status, summary = combined(results)
         errors = {role: result for role, result in results.items() if result['status'] == 'unavailable'}
         self.retry_pending = bool(errors) or bool(memory_error)
@@ -524,7 +548,8 @@ class Manager:
                       'status': status, 'summary': summary, 'results': results,
                       'partial': len(errors) == 1, 'audit_errors': errors, 'retry_pending': self.retry_pending,
                       'report': str(report), 'snapshot': str(snapshot), 'advisory_only': True,
-                      'findings': finding_context['items'], 'memory_error': memory_error}
+                      'findings': finding_context['items'], 'memory_error': memory_error,
+                      'investigation': investigation_summary}
         if not write_projection(report, projection):
             raise OSError('Cannot persist observation report')
         write_projection(self.root/'latest.json', projection)
