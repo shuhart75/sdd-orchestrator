@@ -1189,8 +1189,14 @@ def _execute_task_once(runner, task, record):
                             'next_step': 'Continue only unfinished obligations. Do not search unrelated run '
                                          'history or treat a review draft as the accepted verdict. '
                                          'Unknown side-effect outcomes require live reconciliation, never blind replay.'})
-                        prompt = _execution_prompt(prompt_value(runner.root, task),
-                            {**value, 'feedback': prompt_value(runner.root, value.get('feedback', ''))})
+                        feedback = value.get('feedback', '')
+                        execution_task = task
+                        if isinstance(feedback, dict) and 'browser_checks' in feedback:
+                            # The review still receives every obligation. The executor
+                            # only receives the browser work selected for this session.
+                            execution_task = {**task, 'browser_checks': feedback['browser_checks']}
+                        prompt = _execution_prompt(prompt_value(runner.root, execution_task),
+                            {**value, 'feedback': prompt_value(runner.root, feedback)})
                         prerequisites = missing_prerequisites(work, task['checks'], runner.env)
                         if prerequisites:
                             prompt += '\nWorkspace preparation required:\n' + json.dumps(prerequisites, ensure_ascii=False) + '\n' + PREPARE

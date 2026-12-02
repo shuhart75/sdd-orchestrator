@@ -93,6 +93,20 @@ class BrowserWorkflowTests(unittest.TestCase):
         self.assertEqual(task['resources'], ['database'])
         self.assertEqual(browser.task_context(self.root, {'id': 'be', 'writes': ['backend'], 'resources': []})['resources'], [])
 
+    def test_renamed_question_reuses_assignment_but_new_build_is_scheduled_separately(self):
+        browser.activate(self.runner)
+        original = self.question()
+        value = {'status': 'waiting-user', 'question_id': original}
+        self.assertTrue(browser.resume_candidate(self.root, {'id': 'ui'}, value))
+        renamed = questions.request(self.root, 'ui', 'revised-title', 'Review again?', manual_check=CHECK)
+        changed = questions.request(self.root, 'ui', 'rebuilt', 'Check new build?',
+                                    manual_check={**CHECK, 'artifact': 'build-b'})
+        value['question_id'] = renamed
+        self.assertFalse(browser.resume_candidate(self.root, {'id': 'ui'}, value))
+        value['acceptance_wait'] = {'question_ids': [original, renamed, changed]}
+        self.assertTrue(browser.resume_candidate(self.root, {'id': 'ui'}, value))
+        self.assertEqual([item['id'] for item in value['feedback']['browser_checks']], [changed])
+
     def test_capture_requires_audited_stream_successful_calls_and_candidate_png(self):
         work = self.root/'work'
         work.mkdir()
@@ -167,6 +181,29 @@ class BrowserWorkflowTests(unittest.TestCase):
         self.assertEqual(progress['captures'], [])
         self.assertEqual(progress['rejected'][0]['reason'], 'journal digest changed')
         self.assertIn('independent review', progress['rule'])
+
+    def test_root_locator_admits_declared_page_evidence_without_marking_scenario_passed(self):
+        browser.activate(self.runner)
+        base = 'http://127.0.0.1:3002'
+        check = {**CHECK, 'url': base + '/', 'steps': [
+            {'action': 'Open registry (/simulations)', 'expected': 'Registry visible'},
+            {'action': 'Open /simulations/example', 'expected': 'Record visible'},
+            {'action': 'Save record', 'expected': 'Update retained'},
+        ]}
+        key = questions.request(self.root, 'ui', 'scenario', 'Review evidence?', manual_check=check)
+        unrelated = questions.request(self.root, 'ui', 'other', 'Review other evidence?',
+            manual_check={**CHECK, 'url': base + '/', 'steps': [
+                {'action': 'Open /another', 'expected': 'Other page visible'}]})
+        progress = {'captures': [{'url': base + '/simulations'}], 'actions': [], 'rejected': []}
+        with patch.object(browser, 'capture_progress', return_value=progress):
+            self.assertEqual([item['id'] for item in browser.missing_evidence(
+                self.root, {'id': 'ui'}, self.root, {})], [unrelated])
+            value = {'status': 'waiting-user', 'question_id': key, 'workspace': self.root}
+            self.assertTrue(browser.resume_candidate(self.root, {'id': 'ui'}, value))
+        route_evidence = value['feedback']['route_evidence'][0]
+        self.assertEqual(route_evidence['steps_with_saved_capture'], [{'step': 1, 'url': base + '/simulations'}])
+        self.assertEqual(route_evidence['steps_without_saved_capture'], [{'step': 2, 'url': base + '/simulations/example'}])
+        self.assertIsNone(questions.response(self.root, key))
 
     def test_pending_browser_action_is_unknown_not_instruction_to_replay(self):
         log = self.root/'stdout.jsonl'

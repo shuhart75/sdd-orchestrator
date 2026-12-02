@@ -3,7 +3,9 @@ from contextlib import contextmanager
 import hashlib
 import json
 from pathlib import Path
+import re
 import time
+from urllib.parse import urljoin, urlsplit
 
 PROTOCOL = 1
 INSTRUCTIONS = '''
@@ -162,15 +164,43 @@ def resume_candidate(root, task, value):
     wait_keys = set(value.get('acceptance_wait', {}).get('question_ids', []))
     if not keys or not (value.get('question_id') in keys or wait_keys & keys):
         return False
-    marker = hashlib.sha256(json.dumps(checks, sort_keys=True).encode()).hexdigest()
-    if value.get('browser_assignment') == marker:
+    previous = value.get('feedback')
+    previous = previous.get('browser_checks', []) if isinstance(previous, dict) else []
+    assigned_checks = set(value.get('browser_assignments', []))
+    if previous and _fingerprint(previous) == value.get('browser_assignment'):
+        assigned_checks.update(_assignment_key(item) for item in previous)
+    pending = []
+    requested = wait_keys | {value.get('question_id')}
+    for item in checks:
+        if item['id'] not in requested:
+            continue
+        key = _assignment_key(item)
+        if key not in assigned_checks:
+            pending.append(item)
+            assigned_checks.add(key)
+    if not pending:
         return False
-    value['browser_assignment'] = marker
-    value.update(status='pending', stage='execute', feedback={'browser_checks': checks,
-        'instruction': 'Perform these delegated checks yourself. Preserve accepted work. '+INSTRUCTIONS})
+    report = _evidence_report(pending, capture_progress(value['workspace'], value) if value.get('workspace')
+                              else {'captures': [], 'rejected': [], 'actions': []})
+    value['browser_assignments'] = sorted(assigned_checks)
+    value.update(status='pending', stage='execute', feedback=report)
     # Keep analyst decisions visible while a separate delegated check is executed.
     value.pop('recovered_review', None)
     return True
+
+
+def _fingerprint(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def _assignment_key(item):
+    check = item['check']
+    # Exact scope, build and expectations are part of the identity. A question
+    # ID or a different wording of its title does not change the work.
+    url = urlsplit(check['url'])
+    identity = {**check, 'requirements': sorted(check['requirements']),
+                'url': url._replace(path=url.path or '/').geturl()}
+    return _fingerprint([item['task'], identity, item.get('clarification', {}).get('followup')])
 
 
 def task_context(root, task):
@@ -293,7 +323,6 @@ def captures(work, value):
 
 def same_application(left, right, *, route=True):
     """Normalize URL origins and the empty root, preserving explicit routes."""
-    from urllib.parse import urlsplit
     try:
         a, b = urlsplit(left), urlsplit(right)
         def origin(url):
@@ -307,28 +336,68 @@ def same_application(left, right, *, route=True):
         return False
 
 
+_STEP_ROUTE = re.compile(r"""https?://[^\s<>"'`(),;]+|(?<![\w:/])/[\w][^\s<>"'`(),;]*""")
+
+
+def _step_routes(check):
+    for index, step in enumerate(check.get('steps', []), 1):
+        for match in _STEP_ROUTE.finditer(step['action']):
+            url = urljoin(check['url'], match.group().rstrip('.'))
+            if same_application(check['url'], url, route=False):
+                yield {'step': index, 'url': url}
+
+
+def _has_route(item, captured):
+    check = item['check']
+    # A follow-up may change route or preconditions. Its historical checklist is
+    # context; independent review must check the current scenario and build.
+    if any(same_application(check['url'], url, route=not item.get('clarification')) for url in captured):
+        return True
+    # Older checklists use a bare stand URL as a locator. A capture of an explicit
+    # scenario page admits the evidence to independent review, just as a capture
+    # of the bare URL did. It never establishes completion of actions or acceptance.
+    if urlsplit(check['url']).path not in ('', '/'):
+        return False
+    return any(same_application(route['url'], url)
+               for route in _step_routes(check) for url in captured)
+
+
 def missing_evidence(root, task, work, value):
     checks = obligations(root, task['id'])
     if not checks:
         return []
     captured = {item['url'] for item in captures(work, value)}
-    # A follow-up may change route or preconditions. Its historical checklist is
-    # context; independent review must check the current scenario and build.
-    return [item for item in checks if not any(
-        same_application(item['check']['url'], url, route=not item.get('clarification')) for url in captured)]
+    return [item for item in checks if not _has_route(item, captured)]
 
 
 def missing_report(root, task, work, value):
     progress = capture_progress(work, value)
-    missing = missing_evidence(root, task, work, value)
-    return {'browser_checks': missing,
-            'missing_reasons': [{'id': item['id'], 'reason': 'no valid capture for requested URL',
-                                 'expected_url': item['check']['url'],
-                                 'captured_urls': sorted({c['url'] for c in progress['captures']})}
-                                for item in missing],
+    captured = {item['url'] for item in progress['captures']}
+    missing = [item for item in obligations(root, task['id']) if not _has_route(item, captured)]
+    report = _evidence_report(missing, progress)
+    report['missing_reasons'] = [{'id': item['id'], 'reason': 'no valid capture for requested URL',
+                                  'expected_url': item['check']['url'], 'captured_urls': sorted(captured)}
+                                 for item in missing]
+    return report
+
+
+def _evidence_report(checks, progress):
+    captured = sorted({item['url'] for item in progress['captures']})
+    route_evidence = []
+    for item in checks:
+        routes = list(_step_routes(item['check'])) if not item.get('clarification') else []
+        route_evidence.append({'id': item['id'], 'expected_url': item['check']['url'],
+            'steps_with_saved_capture': [route for route in routes
+                                         if any(same_application(route['url'], url) for url in captured)],
+            'steps_without_saved_capture': [route for route in routes
+                                            if not any(same_application(route['url'], url) for url in captured)]})
+    return {'browser_checks': checks, 'route_evidence': route_evidence, 'captured_urls': captured,
             'browser_progress': progress,
-            'instruction': 'Repair only the missing or rejected evidence. Completed calls below are '
-                           'not instructions to replay. Reconcile current build and live record state first. '
+            'instruction': 'Repair only missing or rejected evidence for these checks. Verify the current '
+                           'build before using saved captures. Use matching navigation receipts instead of '
+                           'recapturing pages. Use the saved scenario report for already evidenced actions. '
+                           'A capture alone proves no action outcome. Reconcile live record state before '
+                           'deciding whether any action still needs execution. '
                            'Read the current accepted review; preserve independent external blockers. '+INSTRUCTIONS}
 
 
