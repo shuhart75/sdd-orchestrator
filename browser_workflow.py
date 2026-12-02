@@ -122,13 +122,53 @@ def obligations(root, task=None):
     import operator_questions as questions
     if not enabled(root):
         return []
-    return [{'id': q['id'], 'task': q['task'],
-             'check': q.get('manual_check') or q['automation']['verification']['check'],
-             **({'clarification': q['automation']['verification']}
-                if q.get('automation', {}).get('verification', {}).get('followup') else {})}
-            for q in questions.questions(root) if q.get('automation', {}).get('status') == 'assigned'
+    return [_obligation(q) for q in questions.questions(root) if q.get('automation', {}).get('status') == 'assigned'
             and not q.get('answer') and not q.get('resolved')
             and (task in (None, 'integration') or q['task'] == task)]
+
+
+def _obligation(question):
+    verification = question['automation']['verification']
+    return {'id': question['id'], 'task': question['task'],
+            'check': question.get('manual_check') or verification['check'],
+            **({'clarification': verification} if verification.get('followup') else {})}
+
+
+def historical_task_contexts(root, task):
+    """Reconstruct old task bindings from the durable browser assignment timeline."""
+    import operator_questions as questions
+    if not enabled(root):
+        return
+    timeline = []
+    for question in questions.questions(root):
+        if task['id'] != 'integration' and question['task'] != task['id']:
+            continue
+        automation = question.get('automation', {})
+        started = automation.get('assigned_at')
+        if not isinstance(started, (int, float)) or not automation.get('verification'):
+            continue
+        if automation.get('status') not in ('assigned', 'needs-human'):
+            continue
+        endpoints = [(question.get('answer') or {}).get('answered_at'),
+                     (question.get('resolved') or {}).get('resolved_at')]
+        if automation['status'] == 'needs-human':
+            endpoints.append(automation.get('updated_at'))
+        ended = min((time for time in endpoints if isinstance(time, (int, float))), default=float('inf'))
+        timeline.append((started, ended, _obligation(question)))
+    if not timeline:
+        return
+    base = {key: value for key, value in task.items() if key != 'browser_checks'}
+    if 'sdd-browser' in base.get('resources', []):
+        base['resources'] = [name for name in base['resources'] if name != 'sdd-browser']
+    # Mailbox order is by ID. Check even the period before the first assignment.
+    timestamps = {time for start, end, _ in timeline for time in (start, end) if time != float('inf')}
+    timestamps.add(float('-inf'))
+    for time in sorted(timestamps, reverse=True):
+        checks = [item for start, end, item in timeline if start <= time < end]
+        context = task_context(root, base, checks=checks)
+        yield context
+        if context.get('resources') == []:
+            yield {key: value for key, value in context.items() if key != 'resources'}
 
 
 def failed_browser_call(result):
@@ -167,7 +207,14 @@ def resume_candidate(root, task, value):
     previous = value.get('feedback')
     previous = previous.get('browser_checks', []) if isinstance(previous, dict) else []
     assigned_checks = set(value.get('browser_assignments', []))
-    if previous and _fingerprint(previous) == value.get('browser_assignment'):
+    legacy_marker = value.get('browser_assignment')
+    if legacy_marker:
+        if _fingerprint(checks) == legacy_marker:
+            previous = checks
+        elif not previous or _fingerprint(previous) != legacy_marker:
+            previous = next((context['browser_checks'] for context in historical_task_contexts(root, task)
+                             if 'browser_checks' in context and
+                             _fingerprint(context['browser_checks']) == legacy_marker), [])
         assigned_checks.update(_assignment_key(item) for item in previous)
     pending = []
     requested = wait_keys | {value.get('question_id')}
@@ -203,8 +250,9 @@ def _assignment_key(item):
     return _fingerprint([item['task'], identity, item.get('clarification', {}).get('followup')])
 
 
-def task_context(root, task):
-    checks = obligations(root, task['id'])
+def task_context(root, task, *, checks=None):
+    if checks is None:
+        checks = obligations(root, task['id'])
     task = {**task, 'browser_checks': checks} if checks else dict(task)
     # Add a runtime reservation, never rewrite the pinned plan. This also serializes
     # competing candidates through the existing ResourceLane.
