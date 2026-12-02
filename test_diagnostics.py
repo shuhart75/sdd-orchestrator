@@ -28,6 +28,25 @@ def read_sections(path):
 
 
 class BundleTests(unittest.TestCase):
+    def test_final_check_output_survives_large_state_and_unrelated_sessions(self):
+        import os
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixtures.save(root/'config.json', {})
+            fixtures.save(root/'state.json', {'history': 'x' * 100000})
+            log = root/'logs/integration-integration-012345abcdef/output.log'
+            log.parent.mkdir(parents=True)
+            log.write_text('previous output\n' * 1000 + 'dependency entry is missing\n')
+            os.utime(log, (1, 1))
+            for index in range(compact_diagnostics.MAX_SESSIONS + 1):
+                fixtures.save(root/'logs'/f'unrelated-{index}'/'stdout.jsonl', {'type': 'result'})
+            with patch.object(compact_diagnostics, 'MAX_SOURCE_BYTES', 65536):
+                sections = read_sections(diagnostics.collect(root/'config.json'))
+            self.assertNotIn('run/state.json', sections)
+            tail = json.loads(sections['compact/logs/' + log.parent.name + '/output.log.tail.json'])
+            self.assertTrue(tail['truncated'])
+            self.assertEqual(tail['tail'].splitlines()[-1], 'dependency entry is missing')
+
     def test_completed_candidate_session_progress_and_health_survive_newer_sessions(self):
         import os
         with tempfile.TemporaryDirectory() as directory:

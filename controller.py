@@ -1244,10 +1244,22 @@ executed test names/counts, not just a successful command or test compilation.
         # Run the checks on the integrated main workspace
         checks = task.get('checks', [])
         if checks:
-            integration_checks = checks
-
             try:
-                integration_results = self.checks(self.main, integration_checks, 'integration-' + task['id'], stop_event=self.stop)
+                if task['id'] == 'integration':
+                    from execution_inputs import missing_prerequisites, npm_prerequisite_checks
+                    missing = missing_prerequisites(self.main, checks, self.env)
+                    setup = npm_prerequisite_checks(self.main, missing, self.env)
+                    if setup:
+                        self.progress('Готовлю зависимости для итоговой проверки в интеграционной рабочей копии')
+                        results = self.checks(self.main, setup, 'integration-integration-prepare', stop_event=self.stop)
+                        record['integration_preparation'] = results
+                        self.persist()
+                        if failed := next((result for result in results if not result['ok']), None):
+                            raise Blocked('Не удалось подготовить зависимости для итоговой проверки. Журнал: '
+                                          + failed['log'])
+                        if snapshot(self.main)['status']:
+                            raise Blocked('Подготовка зависимостей изменила файлы интеграционной рабочей копии')
+                integration_results = self.checks(self.main, checks, 'integration-' + task['id'], stop_event=self.stop)
                 record['integration_checks'] = integration_results
                 self.persist()  # Persist check results immediately
 
@@ -1262,6 +1274,7 @@ executed test names/counts, not just a successful command or test compilation.
                     self.persist()
                     raise Blocked('Integration checks failed: ' + json.dumps(failed_checks, ensure_ascii=False))
 
+                record.pop('integration_check_failure', None)
                 self.logger.info('Integration checks passed: task_id=%s checks=%d',
                                task['id'], len(integration_results))
             except Exception as exc:

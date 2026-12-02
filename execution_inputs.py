@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import shutil
+import subprocess
 
 
 def accepted_tasks(records):
@@ -46,6 +47,33 @@ def missing_prerequisites(root, checks, env):
         if reason:
             missing.append({'check': check, **reason})
     return missing
+
+
+def npm_prerequisite_checks(root, missing, env):
+    """Prepare lockfile-backed npm dependencies in the checkout being checked."""
+    if not missing or not shutil.which('npm', path=env.get('PATH', os.defpath)):
+        return []
+    root = Path(root).resolve()
+    folders = set()
+    for item in missing:
+        cwd = item['check'].get('cwd', '.')
+        folder = (root / cwd).resolve()
+        modules = folder / 'node_modules'
+        if (item['kind'] != 'missing-dependency-entry' or not folder.is_relative_to(root)
+                or modules.is_symlink()
+                or not Path(item['path']).is_relative_to(modules)
+                or not (folder / 'package.json').is_file()
+                or not any((folder / name).is_file()
+                           for name in ('npm-shrinkwrap.json', 'package-lock.json'))):
+            return []
+        folders.add(cwd)
+    for cwd in sorted(folders):
+        ignored = subprocess.run(['git', '-C', str(root), 'check-ignore', '-q', '--',
+                                  (Path(cwd) / 'node_modules').as_posix() + '/'])
+        if ignored.returncode != 0:
+            return []
+    return [{'cwd': cwd, 'argv': ['npm', 'ci', '--include=dev', '--ignore-scripts', '--no-audit', '--no-fund'],
+             'timeout': 900} for cwd in sorted(folders)]
 
 
 PREPARE = ('Prepare the current isolated workspace using its package manifests and lockfiles, '
