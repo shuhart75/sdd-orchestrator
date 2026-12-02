@@ -15,7 +15,7 @@ import unittest
 from unittest.mock import patch
 
 from controller import Runner, Blocked, initialize, digest, save, validate_plan, overlaps
-from workspace import git, snapshot
+from workspace import commit_changes, export_patch, git, snapshot
 
 FAKE = r'''#!/usr/bin/env python3
 import json, os, pathlib, re, subprocess, sys, time, uuid
@@ -442,6 +442,49 @@ for name in sys.argv[1:]:
         trace_after = [json.loads(line) for line in self.trace.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(sum(e['kind']=='start' and e['task']=='be' for e in trace_after), be_runs_before)
         self.assertEqual(snapshot(self.source), self.before)
+
+    def test_saved_final_commit_prepares_its_dependencies_before_rerunning_checks(self):
+        runner = self.runner
+        save(runner.root / 'plan.json', self.plan)
+        main = runner.main
+        frontend = main / 'frontend'
+        (frontend / '.gitignore').write_text('/node_modules/\n', encoding='utf-8')
+        for name in ('package.json', 'package-lock.json'):
+            (frontend / name).write_text('{}\n', encoding='utf-8')
+        base = commit_changes(main, 'fixture lockfile')
+        (frontend / 'value.txt').write_text('2', encoding='utf-8')
+        writes = ['frontend/value.txt']
+        patch_info = export_patch(main, base, writes, runner.root / 'final.patch')
+        head = commit_changes(main, 'saved final integration')
+        checks = [{'cwd': 'frontend', 'argv': ['node', 'node_modules/vitest/vitest.mjs', 'run']},
+                  {'cwd': 'frontend', 'argv': ['node', 'node_modules/typescript/bin/tsc', '--noEmit']}]
+        task = {'id': 'integration', 'writes': writes, 'checks': checks}
+        record = {'status': 'blocked', 'integration_base': base, 'integration_head': head,
+                  'patch': patch_info, 'integration_check_failure': checks}
+        calls = []
+
+        def run_checks(workspace, batch, name, stop_event):
+            self.assertEqual(workspace, main)
+            self.assertEqual(git(workspace, 'rev-parse', 'HEAD'), head)
+            calls.append(batch)
+            for check in checks:
+                entry = frontend / check['argv'][1]
+                if name.endswith('-prepare'):
+                    entry.parent.mkdir(parents=True, exist_ok=True)
+                    entry.touch()
+                self.assertTrue(entry.is_file())
+            return [{'ok': True} for _ in batch]
+
+        with patch('execution_inputs.shutil.which', return_value='/fake/executable'), \
+                patch.object(runner, 'checks', side_effect=run_checks):
+            runner.integrate(task, record)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][0]['argv'][:2], ['npm', 'ci'])
+        self.assertEqual(calls[0][0]['cwd'], 'frontend')
+        self.assertEqual(calls[1], checks)
+        self.assertEqual(record['status'], 'done')
+        self.assertEqual(record['integrated_head'], head)
+        self.assertNotIn('integration_check_failure', record)
 
     def test_init_preserves_source_and_rejects_changed_packet(self):
         self.assertEqual(snapshot(self.source), self.before)
