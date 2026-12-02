@@ -1,9 +1,13 @@
 import copy
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 
-from acceptance_wait import validate
-from controller import RetryableSessionError
+from acceptance_wait import park, validate
+import browser_workflow
+from controller import RetryableSessionError, save
+import operator_questions as questions
 from review_format import response_object
 
 
@@ -42,7 +46,6 @@ class AcceptanceWaitTests(unittest.TestCase):
             self.assertEqual(response_object(text), report)
 
     def test_manual_decision_still_requires_actual_check_result(self):
-        from acceptance_wait import park
         from test_manual_verification import CHECK
         report = copy.deepcopy(self.report)
         item = report['acceptance_blockers'][0]
@@ -56,6 +59,35 @@ class AcceptanceWaitTests(unittest.TestCase):
             self.assertEqual(value['acceptance_wait']['question_ids'], ['manual-question'])
             self.assertEqual(request.call_args.kwargs['manual_check']['url'], CHECK['url'])
             self.assertEqual(value['status'], 'external-blocker')
+
+    def test_reviewer_can_keep_existing_browser_assignment_without_registering_another(self):
+        from test_manual_verification import CHECK
+        with tempfile.TemporaryDirectory() as tmp, patch('desktop_notifications.notify_question'):
+            root = Path(tmp)
+            save(root / 'config.json', {'requirements_sha256': 'fixed'})
+            save(root / 'plan.json', {'tasks': []})
+            save(root / 'browser-automation.json', {'enabled': True})
+            check_id = questions.request(root, 'ui', 'browser', 'Проверить страницу?',
+                manual_check={**CHECK, 'requirements': ['REQ-1']})
+            blocker = {'kind': 'manual-check', 'requirements': ['REQ-1'], 'answer_refs': [],
+                       'existing_check_id': check_id, 'next_step': 'Подтвердить последний шаг'}
+            report = {'verdict': 'blocked', 'findings': [], 'acceptance_blockers': [blocker]}
+            for candidate in ('first', 'second'):
+                value = {'model': candidate}
+                park(root, self.task, value, report, validate(root, self.task, report))
+                self.assertEqual(value['acceptance_wait']['question_ids'], [check_id])
+            self.assertEqual([item['id'] for item in browser_workflow.obligations(root)], [check_id])
+            self.assertEqual([q['id'] for q in questions.questions(root)], [check_id])
+            self.assertIsNone(questions.response(root, check_id))
+            for invalid in ({'existing_check_id': 'unknown'}, {'question': 'Другой сценарий?'},
+                            {'requirements': ['REQ-2']}):
+                report['acceptance_blockers'] = [{**blocker, **invalid}]
+                with self.assertRaises(RetryableSessionError):
+                    validate(root, {'id': 'integration', 'requirements': ['REQ-1', 'REQ-2']}, report)
+            report['acceptance_blockers'] = [blocker]
+            questions.answer(root, check_id, 'Не совпало')
+            with self.assertRaises(RetryableSessionError):
+                validate(root, self.task, report)
 
     def test_legacy_mixed_wait_restored_only_with_unchanged_answers_and_blocked_verdict(self):
         from acceptance_wait import refresh
