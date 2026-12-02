@@ -34,6 +34,7 @@ import run_status
 import task_acceptance
 import managed_services
 import dependency_audit
+import acceptance_revision
 from progress import SESSION_IDENTITY, CANDIDATE_MODEL
 from console_progress import ConsoleProgress
 from session_outcome import classify as session_outcome
@@ -263,6 +264,7 @@ class Runner:
         self.main = self.root / 'work/main'
         self.state_path = self.root / 'state.json'
         self.state = read(self.state_path)
+        self.acceptance = None
         self.stop = threading.Event()
         self._operator_bound = False
         self.env = nexus_environment(self.cfg['nexus'])
@@ -354,6 +356,7 @@ class Runner:
             raise Blocked('Configuration changed during run; restart with reviewed configuration')
         if file_manifest(self.root / 'input') != self.cfg['packet_files']:
             raise Blocked('Pinned packet changed; create a new run for revised requirements')
+        self.acceptance = acceptance_revision.load(self)
         if self.cfg.get('prior_context'):
             verify_prior_context(self.cfg['prior_context'])
         if self._operator_bound:
@@ -643,8 +646,15 @@ class Runner:
         self.check_existing_workspace_processes(services_before, root, name)
         context = (make_policy_prompt(self.cfg['nexus']['nexus_hosts'], role)
                    if name == 'preflight' else self.context(role, name in ('plan', 'plan-review')))
+        packet_path = self.root / 'input'
+        if self.acceptance and name in ('integration-execute', 'integration-review', 'integration-adjudicate'):
+            packet_path = acceptance_revision.packet(self)
+            context = context.replace(str(self.root / 'input'), str(packet_path)).replace(
+                'Requirements SHA256: ' + self.cfg['requirements_sha256'],
+                'Requirements SHA256: ' + self.acceptance['requirements_sha256'])
+            context += acceptance_revision.prompt(self)
         if role == 'review' and (Path(root) / '.review-input/packet').is_dir():
-            context = context.replace(str(self.root / 'input'), str(Path(root) / '.review-input/packet'))
+            context = context.replace(str(packet_path), str(Path(root) / '.review-input/packet'))
             context += '\nRead evidence only inside this review copy. The pinned packet is .review-input/packet.\n'
         if name == 'plan-review':
             context = self.context(role, False).replace(str(self.root / 'input'),
@@ -1271,6 +1281,9 @@ executed test names/counts, not just a successful command or test compilation.
         operator_input.reconcile(self)
         self._display.notice('Подробный журнал: ' + str(self.root / 'logs' / 'controller.log'))
         self.progress('Запуск сохранённой работы. Каталог: ' + str(self.root))
+        if self.acceptance:
+            self.progress('Итоговая приёмка по новой редакции. Требований: '
+                          + str(len(self.acceptance['requirements'])))
         expected = {'config_sha256': digest(self.config_path), 'passed': True}
         if self.state.get('preflight') != expected:
             self.preflight()
@@ -1456,6 +1469,8 @@ executed test names/counts, not just a successful command or test compilation.
             elif rec.get('status') == 'accepted':
                 rec['status'] = 'running'
         if rec and rec.get('status') == 'done':
+            if rec.get('acceptance_revision') != acceptance_revision.identity(self):
+                raise Blocked('Integrated result belongs to a previous acceptance revision')
             if git(self.main, 'rev-parse', 'HEAD') != rec['integrated_head'] or snapshot(self.main)['status']:
                 raise Blocked('Completed integration changed after review')
             browser_workflow.complete(self.root, rec)
@@ -1478,7 +1493,9 @@ executed test names/counts, not just a successful command or test compilation.
         run_status.publish(self)
         try:
             if 'integration_base' not in rec:
-                rec = self.checkpoint(rec)
+                saved = self.checkpoint(rec)
+                if saved.get('acceptance_revision') == acceptance_revision.identity(self):
+                    rec = saved
             while True:
                 try:
                     accepted = rec if rec.get('status') == 'accepted' or 'integration_base' in rec else self.worker(final, rec.copy())
@@ -1497,6 +1514,8 @@ executed test names/counts, not just a successful command or test compilation.
                     self.state['integration'].pop('error', None)
                     self.persist()
                     run_status.publish(self)
+            if accepted.get('acceptance_revision') != acceptance_revision.identity(self):
+                raise Blocked('Final review belongs to a previous acceptance revision')
             accepted['operator_revision'] = self.state['operator_revision']['id']
             self.state['integration'] = accepted
             self.persist()
@@ -1506,14 +1525,18 @@ executed test names/counts, not just a successful command or test compilation.
             self.state['status'] = 'complete'
             self.publish_readiness(accepted)
         except Interrupted:
-            self.state['integration'] = self.checkpoint(self.state['integration'])
+            saved = self.checkpoint(self.state['integration'])
+            if saved.get('acceptance_revision') == acceptance_revision.identity(self):
+                self.state['integration'] = saved
             self.state['integration']['status'] = 'running'
             self.state['status'] = 'interrupted'
             raise
         except Exception as exc:
             failed = self.state['integration']
             if 'integration_base' not in failed:
-                failed = self.checkpoint(failed)
+                saved = self.checkpoint(failed)
+                if saved.get('acceptance_revision') == acceptance_revision.identity(self):
+                    failed = saved
             failed.update(status='blocked', error=str(exc))
             self.state['integration'] = failed
             self.state['status'] = 'blocked'
@@ -1528,6 +1551,7 @@ executed test names/counts, not just a successful command or test compilation.
             operator_input.report(self, 'running')
             return
         evidence = {'revision': self.state['operator_revision']['id'],
+                    'acceptance_revision': acceptance_revision.identity(self),
                     'head': git(self.main, 'rev-parse', 'HEAD'),
                     'review': record['review'], 'checks': record['checks']}
         operator_input.mark_reviewed(self, evidence)
@@ -1544,6 +1568,7 @@ executed test names/counts, not just a successful command or test compilation.
         self.guard()
         if (self.state.get('needs_instruction_review')
                 or self.state.get('instruction_verification', {}).get('revision') != self.state.get('operator_revision', {}).get('id')
+                or self.state.get('integration', {}).get('acceptance_revision') != acceptance_revision.identity(self)
                 or not self.state.get('operator_revision')):
             raise Blocked('New or unbound operator instructions require integrated revalidation before export')
         if git(self.main, 'rev-parse', 'HEAD') != self.state['integration']['integrated_head'] or snapshot(self.main)['status']:
@@ -1556,7 +1581,8 @@ executed test names/counts, not just a successful command or test compilation.
         output.write_bytes(result.stdout)
         output.chmod(0o600)
         save(str(output) + '.json', {'baseline': self.cfg['baseline'], 'head': git(self.main, 'rev-parse', 'HEAD'),
-                                   'sha256': digest(output), 'requirements_sha256': self.cfg['requirements_sha256'],
+                                   'sha256': digest(output), 'requirements_sha256': (
+                                       self.acceptance or self.cfg)['requirements_sha256'],
                                    'source_snapshot': 'Preserved separately; patch applies to captured WIP baseline',
                                    'state_dir': str(self.root)})
         return str(output)
@@ -1641,6 +1667,11 @@ def main(argv=None):
     init.add_argument('--history-project-mapping-confirmed', action='store_true',
                       help='The analyst explicitly linked a journal launched from another directory')
     init.add_argument('--history-expected-sha256', help='Bind the journal to the exact file shown during selection')
+    revise = sub.add_parser('revise-acceptance', help='Apply an approved reduction to a saved run')
+    for flag in ('config', 'packet', 'requirements-sha256'):
+        revise.add_argument('--' + flag, required=True)
+    revise.add_argument('--exclude', required=True, action='append')
+    revise.add_argument('--operator-result', default='')
     for name in ('start', 'preflight', 'plan', 'run', 'status', 'export'):
         p = sub.add_parser(name)
         p.add_argument('--config', required=True)
@@ -1654,6 +1685,12 @@ def main(argv=None):
             print(initialize(args))
             return 0
         runner = Runner(args.config)
+        if args.command == 'revise-acceptance':
+            revision = acceptance_revision.adopt(runner, args.packet, args.requirements_sha256,
+                                                args.exclude, args.operator_result)
+            print(json.dumps({'status': runner.state['status'], 'requirements': len(revision['requirements']),
+                              'removed': revision['removed'], 'state_dir': str(runner.root)}, ensure_ascii=False))
+            return 0
         if args.command == 'status':
             print(json.dumps(runner.state, ensure_ascii=False, indent=2))
             return 0

@@ -152,13 +152,15 @@ def mark_reviewed(runner, evidence):
     """Bind actual integrated checks/review to the current instruction revision."""
     from controller import Blocked
     from workspace import git, snapshot
+    from acceptance_revision import identity, requirements
     bound = check_current(runner)
     if not bound:
         raise Blocked('Bind operator instructions before accepting their verification')
     head = git(runner.main, 'rev-parse', 'HEAD')
     if (not isinstance(evidence, dict) or evidence.get('revision') != bound['id']
             or evidence.get('head') != head or snapshot(runner.main)['status']
-            or not _accepted_review(evidence.get('review'), runner.cfg['requirements'])
+            or evidence.get('acceptance_revision') != identity(runner)
+            or not _accepted_review(evidence.get('review'), requirements(runner))
             or not _passed_checks(evidence.get('checks'))):
         raise Blocked('Instruction verification requires current integrated HEAD, passing checks and full review')
     runner.state['instruction_verification'] = {
@@ -189,25 +191,31 @@ def report(runner, status, required_complete=False, optional_findings=None, evid
     """Write status; required_complete requests proof validation, never bypasses it."""
     from controller import Blocked, digest, file_manifest, save
     from workspace import git, snapshot
+    from acceptance_revision import identity, packet, requirements
     bound = check_current(runner)
     optional = _optional(optional_findings or [])
     tasks = runner.state.get('tasks', {})
     done = sum(isinstance(r, dict) and r.get('status') == 'done' for r in tasks.values())
     head = git(runner.main, 'rev-parse', 'HEAD')
     plan = runner.root / 'plan.json'
+    acceptance = getattr(runner, 'acceptance', None) or runner.cfg
     proof = {'head': head, 'operator_revision': bound['id'] if bound else None,
-             'requirements_sha256': runner.cfg['requirements_sha256'],
-             'packet_files': file_manifest(runner.root / 'input'),
+             'requirements_sha256': acceptance['requirements_sha256'],
+             'packet_files': file_manifest(packet(runner)),
              'plan_sha256': digest(plan) if plan.is_file() else None}
+    if identity(runner):
+        proof['acceptance_revision'] = identity(runner)
     if required_complete:
         integration = runner.state.get('integration', {})
         verification = runner.state.get('instruction_verification', {})
         if (not tasks or done != len(tasks) or not bound or runner.state.get('needs_instruction_review')
                 or integration.get('status') != 'done' or integration.get('integrated_head') != head
                 or runner.state.get('main_head') != head or snapshot(runner.main)['status']
-                or proof['packet_files'] != runner.cfg['packet_files']
+                or proof['packet_files'] != acceptance['packet_files']
                 or proof['plan_sha256'] != runner.state.get('plan_sha256') or proof['plan_sha256'] is None
-                or not _accepted_review(integration.get('review'), runner.cfg['requirements'])
+                or integration.get('acceptance_revision') != identity(runner)
+                or verification.get('evidence', {}).get('acceptance_revision') != identity(runner)
+                or not _accepted_review(integration.get('review'), requirements(runner))
                 or not _passed_checks(integration.get('checks'))
                 or verification.get('revision') != bound['id'] or verification.get('head') != head
                 or verification.get('evidence_sha256') != _fingerprint(verification.get('evidence'))

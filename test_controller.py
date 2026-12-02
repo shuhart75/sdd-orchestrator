@@ -193,7 +193,8 @@ for name in sys.argv[1:]:
         self.before = snapshot(self.source)
         self.packet = self.root / 'packet'
         self.packet.mkdir()
-        (self.packet / 'requirements.md').write_text('REQ-BE: value 2\nREQ-FE: value 1\n', encoding="utf-8")
+        requirements_text = getattr(self, 'requirements_text', 'REQ-BE: value 2\nREQ-FE: value 1\n')
+        (self.packet / 'requirements.md').write_text(requirements_text, encoding="utf-8")
         self.fake = self.root / 'fake-gigacode'
         self.fake.write_text(FAKE, encoding="utf-8")
         self.fake.chmod(0o700)

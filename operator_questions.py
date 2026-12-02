@@ -57,6 +57,19 @@ def binding(root):
             'plan': digest(root / 'plan.json') if (root / 'plan.json').is_file() else None}
 
 
+def _acceptance_binding(root, bound):
+    from controller import read
+    state = Path(root) / 'state.json'
+    revision = read(state).get('acceptance_revision') if state.is_file() else None
+    return {**bound, 'acceptance_revision': revision['id']} if revision else bound
+
+
+def _scoped_binding(question, bound, acceptance):
+    if not question.get('action') and (question['task'] == 'integration' or question.get('manual_check')):
+        return acceptance
+    return bound
+
+
 def command(root):
     # Use the installed launcher, not a guessed Downloads path.
     argv = [sys.executable, str(Path(__file__).resolve().with_name('bootstrap.py')),
@@ -115,6 +128,8 @@ def request(root, task, topic, question, *, options=None, details=None, generati
         raise ValueError('Invalid question options')
     manual_check = validate_manual_check(manual_check)
     bound = binding(root)
+    bound = _scoped_binding({'task': task, 'action': action, 'manual_check': manual_check},
+                            bound, _acceptance_binding(root, bound))
     key = fingerprint({'binding': bound, 'task': task, 'topic': topic.strip().casefold(),
                        'generation': generation, **({'manual_check': manual_check} if manual_check else {})})[:24]
     with locked(root) as folder:
@@ -145,17 +160,21 @@ def request(root, task, topic, question, *, options=None, details=None, generati
     return key
 
 
-def questions(root, pending_only=False):
+def questions(root, pending_only=False, *, historical=False):
     if not (Path(root) / 'operator-questions').exists():
         return []
     bound = binding(root)
+    acceptance = _acceptance_binding(root, bound)
     with locked(root) as folder:
         result = []
         for path in sorted(folder.glob('*.json')):
             if path.name.endswith(('-answer.json', '-resolved.json', '-automation.json')):
                 continue
             value = _load(path)
-            if value.get('binding') != bound:
+            recorded = value.get('binding', {})
+            matching = ({k: v for k, v in recorded.items() if k != 'acceptance_revision'} == bound if historical
+                        else recorded == _scoped_binding(value, bound, acceptance))
+            if not matching:
                 continue
             answer_path = folder / (value['id'] + '-answer.json')
             resolution = folder / (value['id'] + '-resolved.json')
@@ -187,7 +206,8 @@ def answer(root, question_id, text, explanation='', *, idempotent=False, expecte
         raise ValueError('Question is stale or belongs to different inputs')
     with locked(root) as folder:
         question = _load(folder / (question_id + '.json'))
-        if question.get('binding') != binding(root):
+        bound = binding(root)
+        if question.get('binding') != _scoped_binding(question, bound, _acceptance_binding(root, bound)):
             raise ValueError('Question is stale or belongs to different inputs')
         if expected_revision is not None and question_revision(question) != expected_revision:
             raise ValueError('Question changed; refresh before answering')

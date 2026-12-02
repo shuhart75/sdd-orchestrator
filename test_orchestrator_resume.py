@@ -4,15 +4,19 @@ from pathlib import Path
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 from controller import Runner, Blocked, Interrupted, digest, save
 from workspace import git, snapshot
 import test_controller as fixtures
+import acceptance_revision
+import operator_questions
 
 
 class OrchestratorResumeTests(unittest.TestCase):
     def setUp(self):
         self.fx = fixtures.ControllerE2E('test_init_preserves_source_and_rejects_changed_packet')
+        self.fx.requirements_text = '### REQ-BE. Backend\n\nValue 2.\n\n### REQ-FE. Frontend\n\nValue 1.\n'
         self.fx.setUp()
         self.addCleanup(self.fx.doCleanups)
         self.fx.fake.write_text(fixtures.FAKE.replace('time.sleep(.2)',
@@ -141,6 +145,59 @@ class OrchestratorResumeTests(unittest.TestCase):
         cycles=[json.loads(p.read_text()) for p in (again.root/'execution-cycles').glob('*/*/candidate.json')]
         self.assertTrue(any(c['workspace']==work for c in cycles))
         self.assertEqual(snapshot(self.fx.source),self.fx.before)
+
+    def test_scope_reduction_reopens_final_review_in_same_workspace(self):
+        script = self.fx.fake.read_text(encoding='utf-8')
+        self.fx.fake.write_text(script.replace("    if 'ISSUE_ADJUDICATION", """    if task['id']=='integration' and 'REQ-FE' in ids:
+        report.update(verdict='blocked', acceptance_blockers=[{'kind':'analyst-decision',
+            'requirements':['REQ-FE'], 'next_step':'Choose source', 'answer_refs':[],
+            'question':'Which source?'}])
+    if task['id']=='integration' and 'REQ-FE' not in ids:
+        assert 'APPROVED_ACCEPTANCE_REVISION' in prompt and 'Observed on test stand' in prompt
+        assert 'REQ-FE' not in (root/'.review-input/packet/requirements.md').read_text()
+    if 'ISSUE_ADJUDICATION"""), encoding='utf-8')
+        wait = self.runner.stop.wait
+        def stop_at_question(timeout):
+            if (threading.current_thread() is threading.main_thread()
+                    and self.runner.state.get('integration', {}).get('status') == 'waiting-user'):
+                self.runner.stop.set()
+            return wait(timeout)
+        with self.runner.locked(), patch.object(self.runner.stop, 'wait', side_effect=stop_at_question):
+            with self.assertRaises(Interrupted):
+                self.runner.run()
+        root = self.runner.root
+        self.assertEqual(self.runner.state['status'], 'interrupted')
+        rec = self.runner.state['integration']
+        task_receipts = self.runner.state['tasks'].copy()
+        old_questions = operator_questions.questions(root)
+        self.assertTrue(any(q['task']=='integration' and q['question']=='Which source?' for q in old_questions))
+        new_packet = self.fx.root / 'revision'
+        new_packet.mkdir()
+        requirement = new_packet / 'requirements.md'
+        requirement.write_text('### REQ-BE. Backend\n\nValue 3.\n', encoding='utf-8')
+        original = digest(root / 'input/requirements.md')
+        with self.assertRaises(Blocked):
+            acceptance_revision.adopt(self.runner, new_packet, digest(requirement), ['REQ-FE'], '')
+        requirement.write_text('### REQ-BE. Backend\n\nValue 2.\n', encoding='utf-8')
+        revised_sha = digest(requirement)
+        result = 'Observed on test stand'
+        applied = acceptance_revision.adopt(self.runner, new_packet, revised_sha, ['REQ-FE'], result)
+        self.assertEqual(acceptance_revision.adopt(self.runner, new_packet, revised_sha, ['REQ-FE'], result), applied)
+        self.assertEqual(operator_questions.questions(root), [])
+        self.assertEqual(digest(root / 'input/requirements.md'), original)
+        prior = len(self.trace())
+        again = Runner(self.fx.config)
+        with again.locked():
+            again.run()
+        self.assertEqual(again.state['status'], 'complete')
+        self.assertEqual(again.state['tasks'], task_receipts)
+        self.assertEqual(again.state['integration']['origin_workspace'], rec['workspace'])
+        self.assertEqual({event['kind'] for event in self.trace()[prior:]}, {'review'})
+        value = json.loads((root / 'readiness.json').read_text())
+        self.assertTrue(value['required_complete'])
+        self.assertEqual(value['binding']['requirements_sha256'], revised_sha)
+        self.assertEqual(set(again.state['integration']['review']['coverage']), {'REQ-BE'})
+
 
 
 if __name__ == '__main__': unittest.main()

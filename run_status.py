@@ -71,6 +71,7 @@ def candidate(runner, task, value):
         'task': task['id'], 'model': value['model'], 'stage': value['stage'],
         'status': value['status'], 'resource_wait': value.get('resource_wait'), 'history': history,
         'acceptance_wait': value.get('acceptance_wait'),
+        'acceptance_revision': value.get('acceptance_revision'),
         'check_progress': {k: value.get('check_progress', {}).get(k) for k in
                            ('name', 'steps', 'updated_at')},
         'workspace': value.get('workspace'), 'attempt': value.get('attempts'),
@@ -95,7 +96,9 @@ def snapshot(root, state=None):
     plan = read(root / 'plan.json') if (root / 'plan.json').is_file() else {'tasks': []}
     problems = []
     progress = [read_projection(p, problems) for p in sorted((root / 'progress').glob('*.json'))] if (root / 'progress').exists() else []
-    progress = [p for p in progress if all(k in p for k in ('task', 'model', 'stage', 'status'))]
+    revision = state.get('acceptance_revision', {}).get('id')
+    progress = [p for p in progress if all(k in p for k in ('task', 'model', 'stage', 'status'))
+                and (p['task'] != 'integration' or p.get('acceptance_revision') == revision)]
     rows = []
     for task in plan['tasks']:
         rec = state.get('tasks', {}).get(task['id'], {})
