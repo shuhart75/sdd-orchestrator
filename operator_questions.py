@@ -64,10 +64,29 @@ def _acceptance_binding(root, bound):
     return {**bound, 'acceptance_revision': revision['id']} if revision else bound
 
 
+SERVICE_START_OPTIONS = ('Разрешить этот запуск', 'Не запускать')
+
+
+def _service_approval(question):
+    return (question.get('topic', '').startswith('service:')
+            and question.get('options') == list(SERVICE_START_OPTIONS)
+            and not question.get('manual_check'))
+
+
 def _scoped_binding(question, bound, acceptance):
-    if not question.get('action') and (question['task'] == 'integration' or question.get('manual_check')):
+    if (not question.get('action') and not _service_approval(question)
+            and (question['task'] == 'integration' or question.get('manual_check'))):
         return acceptance
     return bound
+
+
+def _binding_matches(question, bound, acceptance, *, historical=False):
+    recorded = question.get('binding', {})
+    if historical or _service_approval(question):
+        # Service identity and its frozen artifacts are verified on launch.
+        # Older controllers could put these same approvals in a review revision.
+        return {k: v for k, v in recorded.items() if k != 'acceptance_revision'} == bound
+    return recorded == _scoped_binding(question, bound, acceptance)
 
 
 def command(root):
@@ -128,7 +147,8 @@ def request(root, task, topic, question, *, options=None, details=None, generati
         raise ValueError('Invalid question options')
     manual_check = validate_manual_check(manual_check)
     bound = binding(root)
-    bound = _scoped_binding({'task': task, 'action': action, 'manual_check': manual_check},
+    bound = _scoped_binding({'task': task, 'topic': topic, 'options': options,
+                             'action': action, 'manual_check': manual_check},
                             bound, _acceptance_binding(root, bound))
     key = fingerprint({'binding': bound, 'task': task, 'topic': topic.strip().casefold(),
                        'generation': generation, **({'manual_check': manual_check} if manual_check else {})})[:24]
@@ -171,10 +191,7 @@ def questions(root, pending_only=False, *, historical=False):
             if path.name.endswith(('-answer.json', '-resolved.json', '-automation.json')):
                 continue
             value = _load(path)
-            recorded = value.get('binding', {})
-            matching = ({k: v for k, v in recorded.items() if k != 'acceptance_revision'} == bound if historical
-                        else recorded == _scoped_binding(value, bound, acceptance))
-            if not matching:
+            if not _binding_matches(value, bound, acceptance, historical=historical):
                 continue
             answer_path = folder / (value['id'] + '-answer.json')
             resolution = folder / (value['id'] + '-resolved.json')
@@ -207,7 +224,7 @@ def answer(root, question_id, text, explanation='', *, idempotent=False, expecte
     with locked(root) as folder:
         question = _load(folder / (question_id + '.json'))
         bound = binding(root)
-        if question.get('binding') != _scoped_binding(question, bound, _acceptance_binding(root, bound)):
+        if not _binding_matches(question, bound, _acceptance_binding(root, bound)):
             raise ValueError('Question is stale or belongs to different inputs')
         if expected_revision is not None and question_revision(question) != expected_revision:
             raise ValueError('Question changed; refresh before answering')
