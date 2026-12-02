@@ -139,8 +139,8 @@ def historical_task_contexts(root, task):
     import operator_questions as questions
     if not enabled(root):
         return
-    timeline = []
-    for question in questions.questions(root):
+    timelines = {}
+    for question in questions.questions(root, historical=True):
         if task['id'] != 'integration' and question['task'] != task['id']:
             continue
         automation = question.get('automation', {})
@@ -154,21 +154,21 @@ def historical_task_contexts(root, task):
         if automation['status'] == 'needs-human':
             endpoints.append(automation.get('updated_at'))
         ended = min((time for time in endpoints if isinstance(time, (int, float))), default=float('inf'))
-        timeline.append((started, ended, _obligation(question)))
-    if not timeline:
-        return
+        timelines.setdefault(question['binding'].get('acceptance_revision'), []).append(
+            (started, ended, _obligation(question)))
     base = {key: value for key, value in task.items() if key != 'browser_checks'}
     if 'sdd-browser' in base.get('resources', []):
         base['resources'] = [name for name in base['resources'] if name != 'sdd-browser']
     # Mailbox order is by ID. Check even the period before the first assignment.
-    timestamps = {time for start, end, _ in timeline for time in (start, end) if time != float('inf')}
-    timestamps.add(float('-inf'))
-    for time in sorted(timestamps, reverse=True):
-        checks = [item for start, end, item in timeline if start <= time < end]
-        context = task_context(root, base, checks=checks)
-        yield context
-        if context.get('resources') == []:
-            yield {key: value for key, value in context.items() if key != 'resources'}
+    for timeline in timelines.values():
+        timestamps = {time for start, end, _ in timeline for time in (start, end) if time != float('inf')}
+        timestamps.add(float('-inf'))
+        for time in sorted(timestamps, reverse=True):
+            checks = [item for start, end, item in timeline if start <= time < end]
+            context = task_context(root, base, checks=checks)
+            yield context
+            if context.get('resources') == []:
+                yield {key: value for key, value in context.items() if key != 'resources'}
 
 
 def failed_browser_call(result):

@@ -10,6 +10,7 @@ from session_outcome import classify as session_outcome
 def load(runner, task, value, events_path, model, *, validate=True):
     from controller import Blocked, digest, file_manifest, read, git_controls, save
     from execution_cycle import _receipt_valid, fingerprint
+    from acceptance_revision import packet
     stage = value.get('stage')
     name = task['id'] + ('-review' if stage == 'review' else '-adjudicate')
     events = Path(events_path)
@@ -38,7 +39,7 @@ def load(runner, task, value, events_path, model, *, validate=True):
     captured = receipt['workspace_snapshot']
     binding = review_copy_binding(value['workspace'], root, current, captured)
     binding['task_matches'] = read(root/'.review-input/task.json') == task
-    binding['packet_matches'] = file_manifest(root/'.review-input/packet') == file_manifest(runner.root/'input')
+    binding['packet_matches'] = file_manifest(root/'.review-input/packet') == file_manifest(packet(runner, task['id']))
     binding_path = events.parent/'recovery-binding.json'
     save(binding_path, binding)
     if (not binding['head_matches'] or binding['file_difference_count']

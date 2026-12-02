@@ -337,6 +337,7 @@ def _adjudicated_report(root, task, original, report):
 
 def _review_copy(runner, work, task):
     from controller import save
+    from acceptance_revision import packet
     root = runner.root / 'reviews' / uuid.uuid4().hex
     copied = clone_snapshot(work, root, include_dirty=True, attempts=3)
     if copied['retry_reports']:
@@ -347,7 +348,7 @@ def _review_copy(runner, work, task):
         raise error
     target = root / '.review-input'
     target.mkdir(mode=0o700)
-    shutil.copytree(runner.root / 'input', target / 'packet')
+    shutil.copytree(packet(runner, task['id']), target / 'packet')
     review_task = dict(task)
     if task.get('prior_evidence'):
         source = Path(task['prior_evidence'])
@@ -765,6 +766,7 @@ def _execute_task_once(runner, task, record):
     import acceptance_wait
     import run_status
     import scope_repair
+    import acceptance_revision
     models = models_for(runner)
     origin = Path(record['workspace'])
     origin_checkpoint = origin.parent / (origin.name + '-checkpoint.json')
@@ -774,6 +776,8 @@ def _execute_task_once(runner, task, record):
                                  'workspace': str(origin), 'models': models,
                                  'config': digest(runner.config_path),
                                  'decision': digest(decision) if decision.is_file() else None}, fingerprint)
+    if task['id'] == 'integration' and acceptance_revision.identity(runner):
+        task = {**task, 'requirements': acceptance_revision.requirements(runner)}
     folder = runner.root / 'execution-cycles' / scope
     fatal_path = folder/'fatal.json'
     gate_incident = None
@@ -859,6 +863,7 @@ def _execute_task_once(runner, task, record):
             _receipt_valid(value)
         if runner.scopes.refresh(task, value, slot):
             save(path, value)
+        acceptance_revision.prepare_candidate(runner, scope_repair.effective_task(runner, task, value), value, slot)
         if acceptance_wait.refresh(runner.root, task, value):
             save(path, value)
         if browser_workflow.resume_candidate(runner.root, task, value):
