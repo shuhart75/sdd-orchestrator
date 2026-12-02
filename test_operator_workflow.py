@@ -21,6 +21,44 @@ import test_execution_cycle as portfolio
 import test_controller as fixtures
 
 
+NUMERIC_HTTP_SERVER = '''
+import http.server
+import socketserver
+import sys
+
+class NumericHTTPServer(http.server.ThreadingHTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+if __name__ == '__main__':
+    with NumericHTTPServer(('127.0.0.1', int(sys.argv[1])),
+                           http.server.SimpleHTTPRequestHandler) as server:
+        server.serve_forever()
+'''
+
+
+class NumericHTTPFixtureTests(unittest.TestCase):
+    def test_real_http_health_without_reverse_dns(self):
+        import threading
+        namespace = {'__name__': 'test_fixture'}
+        exec(NUMERIC_HTTP_SERVER, namespace)
+        with patch('socket.getfqdn', side_effect=AssertionError('Unexpected DNS dependency')):
+            server = namespace['NumericHTTPServer'](('127.0.0.1', 0),
+                                                    namespace['http'].server.SimpleHTTPRequestHandler)
+            self.addCleanup(server.server_close)
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                port = server.server_port
+                self.assertEqual(server.server_name, '127.0.0.1')
+                self.assertTrue(ms.healthy({'health': {'url': 'http://127.0.0.1:' + str(port), 'status': 200}}))
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+
+
 class MailboxTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix='question space ')
@@ -289,14 +327,9 @@ class ManagedServicesTests(unittest.TestCase):
         self.addCleanup(scope.close)
         self.addCleanup(self.runner.services.close)
         spec = self.spec()
-        # Preserve http.server behavior, but reveal a blocked stdlib startup or
-        # request handler on CI before the readiness deadline and cleanup.
-        spec['argv'] = [sys.executable, '-u', '-c',
-            'import faulthandler,runpy,sys; '
-            'faulthandler.dump_traceback_later(8, repeat=True); '
-            'sys.argv=["http.server",*sys.argv[1:]]; '
-            'runpy.run_module("http.server",run_name="__main__")',
-            str(spec['ports'][0]), '--bind', '127.0.0.1']
+        # CI stacks confirmed http.server.server_bind blocked in getfqdn on
+        # macOS. This numeric-loopback fixture needs neither DNS nor a hostname.
+        spec['argv'] = [sys.executable, '-u', '-c', NUMERIC_HTTP_SERVER, str(spec['ports'][0])]
         value = self.prepared(spec)
         self.runner.env[ENV] = str(scope.folder)
         self.runner.cfg['service_startup_timeout'] = 15
