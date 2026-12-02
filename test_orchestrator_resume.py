@@ -4,6 +4,7 @@ from pathlib import Path
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 from controller import Runner, Blocked, Interrupted, digest, save
 from workspace import git, snapshot
@@ -155,12 +156,15 @@ class OrchestratorResumeTests(unittest.TestCase):
         assert 'APPROVED_ACCEPTANCE_REVISION' in prompt and 'Observed on test stand' in prompt
         assert 'REQ-FE' not in (root/'.review-input/packet/requirements.md').read_text()
     if 'ISSUE_ADJUDICATION"""), encoding='utf-8')
-        stop = threading.Thread(target=self._stop_at_question, daemon=True)
-        stop.start()
-        with self.runner.locked():
+        wait = self.runner.stop.wait
+        def stop_at_question(timeout):
+            if (threading.current_thread() is threading.main_thread()
+                    and self.runner.state.get('integration', {}).get('status') == 'waiting-user'):
+                self.runner.stop.set()
+            return wait(timeout)
+        with self.runner.locked(), patch.object(self.runner.stop, 'wait', side_effect=stop_at_question):
             with self.assertRaises(Interrupted):
                 self.runner.run()
-        stop.join(timeout=1)
         root = self.runner.root
         self.assertEqual(self.runner.state['status'], 'interrupted')
         rec = self.runner.state['integration']
@@ -194,18 +198,6 @@ class OrchestratorResumeTests(unittest.TestCase):
         self.assertEqual(value['binding']['requirements_sha256'], revised_sha)
         self.assertEqual(set(again.state['integration']['review']['coverage']), {'REQ-BE'})
 
-    def _stop_at_question(self):
-        until = time.monotonic() + 40
-        while time.monotonic() < until:
-            candidates = [json.loads(p.read_text(encoding='utf-8'))
-                          for p in (self.runner.root/'execution-cycles').glob('*/*/candidate.json')]
-            blocked = [c for c in candidates if c.get('task') == 'integration'
-                       and c['status'] == 'external-blocker']
-            if len(blocked) == 2:
-                self.runner.stop.set()
-                return
-            time.sleep(.03)
-        self.runner.stop.set()
 
 
 if __name__ == '__main__': unittest.main()
