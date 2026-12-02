@@ -16,10 +16,17 @@ For blocked return findings:[] and list every external condition in acceptance_b
 "answer_refs":[{"id":"existing operator answer id","quote":"exact answer excerpt"}]}.
 Use answer_refs only when a recorded answer already explains why this obligation remains open.
 Do not ask that same decision again. A previous decision to do a manual check is not its
-result: supply manual_check and question to request the actual result when that check is due,
-even with answer_refs. Respect explicit deferrals; do not re-request a deferred decision.
+result. Respect explicit deferrals; do not re-request a deferred decision.
+For an outstanding browser scenario already listed in Task.browser_checks, cite its
+existing_check_id instead of returning a new question or manual_check. First inspect the saved
+scenario report and captured evidence for the same build. If they establish the outcome, use them
+in coverage. If only technical evidence is missing, identify the exact missing step for the
+executor. Ask for a human result only when a current access limitation or an explicit decision
+for operator control still requires it. An earlier fallback caused by missing browser tools
+does not itself require the operator to repeat an automated pass.
 When no answer applies use answer_refs:[] and include
-question (a concrete Russian question). For manual-check also include manual_check with
+question (a concrete Russian question), unless reusing an existing_check_id.
+For a new manual-check also include manual_check with
 url, artifact, preconditions, requirements and steps:[{action,expected}]; use actual known
 stand URL/build and observable steps, never invent them. If those are unknown ask for the
 missing external information as external-dependency. Missing machine tests are not manual
@@ -76,6 +83,19 @@ def validate(root, task, report):
                 if (not isinstance(quote, str) or not quote.strip() or not any(
                         quote in answer.get(k, '') for k in ('text', 'explanation'))):
                     raise ValueError('Acceptance blocker quote does not match the recorded answer')
+            if 'existing_check_id' in item:
+                key = item['existing_check_id']
+                if (item['kind'] != 'manual-check' or not isinstance(key, str)
+                        or 'question' in item or 'manual_check' in item):
+                    raise ValueError('Use existing_check_id alone to identify an existing manual-check')
+                existing = next((q for q in questions.questions(root)
+                    if q['id'] == key and not (q['answer'] or q['resolved'])
+                    and task['id'] in ('integration', q['task'])), {})
+                verification = existing.get('automation', {}).get('verification', {})
+                check = existing.get('manual_check') or verification.get('check')
+                if not check or set(check['requirements']) != set(reqs):
+                    raise ValueError('existing_check_id must name an open check for these requirements')
+                continue
             if not refs or (item['kind'] == 'manual-check' and item.get('manual_check')):
                 if (not isinstance(item.get('question'), str) or not item['question'].strip()
                         or len(item['question']) > 16000):
@@ -92,6 +112,9 @@ def validate(root, task, report):
 def park(root, task, value, report, items):
     keys = []
     for item in items:
+        if 'existing_check_id' in item:
+            keys.append(item['existing_check_id'])
+            continue
         if item['answer_refs'] and not (item['kind'] == 'manual-check' and item.get('manual_check')):
             continue
         # Same question is shared; distinct inputs for one requirement stay distinct.
