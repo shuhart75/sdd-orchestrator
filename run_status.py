@@ -71,6 +71,8 @@ def candidate(runner, task, value):
         'task': task['id'], 'model': value['model'], 'stage': value['stage'],
         'status': value['status'], 'resource_wait': value.get('resource_wait'), 'history': history,
         'acceptance_wait': value.get('acceptance_wait'),
+        'check_progress': {k: value.get('check_progress', {}).get(k) for k in
+                           ('name', 'steps', 'updated_at')},
         'workspace': value.get('workspace'), 'attempt': value.get('attempts'),
         'scope': value.get('scope'),
         'metrics_events': value.get('metrics_events', []),
@@ -154,7 +156,7 @@ def snapshot(root, state=None):
             'plan_pinned': bool(state.get('plan_sha256')),
             'integration_error': state.get('integration', {}).get('error'),
             'integration_waits': [p['acceptance_wait'] for p in progress if p['task'] == 'integration'
-                                  and p['status'] == 'external-blocker' and p.get('acceptance_wait')],
+                                   and p.get('acceptance_wait')],
             'integration_candidates': [p for p in progress if p['task'] == 'integration'],
             'integration_attempts': state.get('integration', {}).get('attempts'),
             'integration_checks': [{'returncode': c.get('returncode'), 'timed_out': c.get('timed_out', False)}

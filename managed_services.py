@@ -287,7 +287,9 @@ class Manager:
             if not isinstance(timeout, (int, float)) or not 0 < timeout <= 120:
                 raise ValueError('service_startup_timeout must be in (0, 120] seconds')
             deadline = time.monotonic() + timeout
+            probe = {'reason': 'health-not-ready', 'probes': 0}
             while not stop.is_set() and proc.poll() is None and time.monotonic() < deadline:
+                probe.update(probes=probe['probes']+1, observed_at=time.time())
                 if healthy(spec):
                     inventory = inspect_services()
                     members = set(process_scope_pids(proc.pid) or [proc.pid])
@@ -298,12 +300,24 @@ class Manager:
                                        if p.get('pgid') == proc.pid)
                     listeners = [p for p in inventory.get('services', []) if p['pid'] in members]
                     owned_ports = {port for p in listeners for port in p.get('ports', [])}
+                    probe.update(health_ok=True, inventory_complete=inventory.get('complete'),
+                                 limitations=inventory.get('limitations', []), members=sorted(members),
+                                 listeners=[{k: p.get(k) for k in ('pid', 'pgid', 'ports', 'started')}
+                                            for p in inventory.get('services', [])],
+                                 missing_owned_ports=sorted(set(spec['ports'])-owned_ports),
+                                 inventory_elapsed_seconds=inventory.get('collection_elapsed_seconds'),
+                                 query_diagnostics=inventory.get('query_diagnostics', []))
                     if not inventory.get('complete') or not set(spec['ports']) <= owned_ports:
+                        probe['reason'] = ('inventory-incomplete' if not inventory.get('complete')
+                                           else 'listener-ownership-unconfirmed')
+                        value['readiness_probe'] = probe
+                        save(path, value)
                         stop.wait(.25)
                         continue
                     value['listener_identities'] = [{'pid': p['pid'], 'started': p.get('started'),
                                                     'ports': p['ports']} for p in listeners]
-                    value.update(status='ready', ready_at=time.time())
+                    probe['reason'] = 'ready'
+                    value.update(status='ready', ready_at=time.time(), readiness_probe=probe)
                     save(path, value)
                     selected = self._selection()
                     selected[spec['id']] = identity
@@ -311,14 +325,19 @@ class Manager:
                     self.runner.progress('Стенд: ' + spec['id'] + ' готов; ' +
                         str(spec['health'].get('url', spec['ports'])) + '; журнал: ' + str(log))
                     return value
+                probe.update(health_ok=False, reason='health-not-ready')
                 stop.wait(.25)
-            value.update(status='failed', error='Service exited, cancelled or health timeout')
+            reason = ('cancelled' if stop.is_set() else 'process-exited' if proc.poll() is not None
+                      else probe['reason'])
+            probe.update(returncode=proc.poll(), observed_at=time.time(), reason=reason)
+            value.update(status='failed', error=reason, readiness_probe=probe)
             save(path, value)
             if proc.poll() is None:
                 stop_process_scope(proc)
             proc.wait(timeout=10)
             self.active.pop(identity, None)
-            raise RuntimeError('Service did not become ready; inspect ' + str(log))
+            raise RuntimeError('Service did not become ready (' + reason + '); inspect ' + str(log)
+                               + '; readiness: ' + json.dumps(probe, ensure_ascii=False))
 
     def context(self):
         from controller import read

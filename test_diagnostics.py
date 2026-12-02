@@ -28,6 +28,29 @@ def read_sections(path):
 
 
 class BundleTests(unittest.TestCase):
+    def test_completed_candidate_session_progress_and_health_survive_newer_sessions(self):
+        import os
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            save = fixtures.save
+            save(root/'config.json', {})
+            save(root/'state.json', {'tasks': {'ui': {'status': 'running', 'workspace': str(root/'work')}}})
+            save(root/'metrics.json', {'health': {'score': 45}, 'updated_at': 123})
+            events = root/'logs/ui-execute-old/stdout.jsonl'
+            save(events, {'type': 'result', 'result': 'previous complete execution'})
+            os.utime(events.parent, (1, 1))
+            progress = {'steps': [{'status': 'completed', 'report': {'ok': True}}]}
+            save(root/'execution-cycles/scope/model/candidate.json', {
+                'origin_workspace': str(root/'work'), 'model': 'GLM', 'stage': 'execute', 'status': 'running',
+                'session_result': {'events_path': str(events)}, 'check_progress': progress})
+            for i in range(5):
+                save(root/('logs/unrelated-'+str(i))/'stdout.jsonl', {'type': 'result', 'result': 'new'})
+            sections = read_sections(diagnostics.collect(root/'config.json'))
+            current = json.loads(sections['compact/current-execution/scope/model.json'])
+            self.assertEqual(current['check_progress']['steps'], progress['steps'])
+            self.assertIn('compact/logs/ui-execute-old/failure-summary.json', sections)
+            self.assertTrue(any(name.endswith('metrics.json') for name in sections))
+
     def test_startup_receipts_handoff_and_bounded_journal_tails(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)

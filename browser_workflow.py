@@ -23,8 +23,11 @@ proof of a scenario. Exercise existing required scenarios with permitted browser
 application behavior, API contracts, business wording, and the agreed feature scope.
 For UI changes, capture before/after at the normal desktop size and a narrower viewport. Inspect
 readability, clipped identifiers/text, table column sizing and horizontal scrolling, primary action
-visibility, hierarchy/spacing/contrast, loading/empty/error states and keyboard focus. Fix observed
-layout defects within the task scope, then repeat checks. Do not redesign solely on preference or
+visibility, hierarchy/spacing/contrast, loading/empty/error states and keyboard focus.
+Compare page insets, vertical gaps, content alignment and density against the recorded project
+layout basis at each viewport; record source rule/token, observed mismatch and disposition.
+If no authoritative guide exists, distinguish consistency with reference screens from assumptions.
+Fix observed layout defects within the task scope, then repeat checks. Do not redesign solely on preference or
 invent product requirements. Include concrete visual findings and their disposition in the report.
 Delegated browser checks are mandatory work, not human answers or waivers. Prior manual fallback
 caused by missing tooling does not by itself require another human test now that tools are available.
@@ -165,8 +168,7 @@ def resume_candidate(root, task, value):
     value['browser_assignment'] = marker
     value.update(status='pending', stage='execute', feedback={'browser_checks': checks,
         'instruction': 'Perform these delegated checks yourself. Preserve accepted work. '+INSTRUCTIONS})
-    if value.get('acceptance_wait'):
-        value.setdefault('acceptance_wait_history', []).append(value.pop('acceptance_wait'))
+    # Keep analyst decisions visible while a separate delegated check is executed.
     value.pop('recovered_review', None)
     return True
 
@@ -184,18 +186,25 @@ def task_context(root, task):
     return task
 
 
-def captures(work, value):
+def capture_progress(work, value):
     """Bind successful navigation/snapshot/screenshot calls to extant candidate PNGs."""
     work = Path(work).resolve()
-    found = []
+    found, rejected, actions = [], [], []
+    def reject(path, reason, call=None):
+        rejected.append({'events_path': str(path), 'reason': reason, 'tool_use_id': call})
     for name, expected in value.get('evidence_files', {}).items():
         path = Path(name)
-        if path.name != 'stdout.jsonl' or not path.is_file() or path.is_symlink():
+        if path.name != 'stdout.jsonl':
+            continue
+        if not path.is_file() or path.is_symlink():
+            reject(path, 'journal missing or symlink')
             continue
         if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+            reject(path, 'journal digest changed')
             continue
-        calls, cwd, url, snapshot = {}, None, None, False
-        with path.open() as stream:
+        calls, resolved, cwd, url, snapshot = {}, set(), None, None, False
+        action_count = len(actions)
+        with path.open(encoding='utf-8') as stream:
             for line in stream:
                 try:
                     event = json.loads(line)
@@ -206,6 +215,7 @@ def captures(work, value):
                 if event.get('type') == 'system' and event.get('subtype') == 'init':
                     directory = event.get('cwd')
                     cwd = Path(directory).resolve() if isinstance(directory, str) and directory else None
+                    url, snapshot = None, False
                 message = event.get('message')
                 content = message.get('content') if isinstance(message, dict) else None
                 for item in content if isinstance(content, list) else []:
@@ -216,29 +226,85 @@ def captures(work, value):
                         if tool == 'tool_call' and isinstance(args, dict):
                             tool, args = args.get('name'), args.get('arguments', {})
                         calls[item.get('id')] = (tool, args)
-                    if item.get('type') != 'tool_result' or item.get('is_error') is not False:
+                    if item.get('type') != 'tool_result':
                         continue
                     tool, args = calls.get(item.get('tool_use_id'), (None, {}))
+                    if not isinstance(tool, str) or not tool.startswith('mcp__playwright__browser_'):
+                        continue
+                    call = item.get('tool_use_id')
+                    resolved.add(call)
+                    actions.append({'events_path': str(path), 'tool_use_id': call, 'tool': tool,
+                                    'status': 'failed' if item.get('is_error') is True else
+                                              'completed' if item.get('is_error') is False else 'unknown',
+                                    'url': args.get('url') if isinstance(args, dict)
+                                           and tool == 'mcp__playwright__browser_navigate' else url,
+                                    'arguments': args,
+                                    'candidate_context_valid': bool(isinstance(args, dict) and cwd is not None
+                                                                    and cwd.is_relative_to(work))})
+                    if item.get('is_error') is not False:
+                        reject(path, 'browser call failed or outcome unknown', call)
+                        if tool in ('mcp__playwright__browser_navigate', 'mcp__playwright__browser_close'):
+                            url, snapshot = None, False
+                        continue
                     if not isinstance(args, dict) or cwd is None or not cwd.is_relative_to(work):
+                        reject(path, 'call cwd is outside candidate or arguments invalid', call)
                         continue
                     if tool == 'mcp__playwright__browser_navigate':
                         url, snapshot = args.get('url'), False
                     if tool == 'mcp__playwright__browser_snapshot':
                         snapshot = True
-                    if tool != 'mcp__playwright__browser_take_screenshot' or not url or not snapshot:
+                    if tool == 'mcp__playwright__browser_close':
+                        url, snapshot = None, False
+                    if tool != 'mcp__playwright__browser_take_screenshot':
+                        continue
+                    if not url or not snapshot:
+                        reject(path, 'screenshot needs successful navigation and snapshot', call)
                         continue
                     filename = args.get('filename')
                     if not isinstance(filename, str) or not filename:
+                        reject(path, 'screenshot filename missing', call)
                         continue
                     image = cwd/filename
                     if image.is_symlink() or not image.resolve().is_relative_to(work) or not image.is_file():
+                        reject(path, 'screenshot missing, symlink or outside candidate', call)
                         continue
                     with image.open('rb') as source:
                         if source.read(8) != b'\x89PNG\r\n\x1a\n':
+                            reject(path, 'screenshot is not PNG', call)
                             continue
                     found.append({'url': url, 'screenshot': image.resolve().relative_to(work).as_posix(),
-                                  'sha256': hashlib.sha256(image.read_bytes()).hexdigest(), 'session_sha256': expected})
-    return found
+                                   'sha256': hashlib.sha256(image.read_bytes()).hexdigest(), 'session_sha256': expected})
+        if len(actions) == action_count:
+            reject(path, 'no recognized top-level browser call outcomes')
+        for call, (tool, args) in calls.items():
+            if (call not in resolved and isinstance(tool, str)
+                    and tool.startswith('mcp__playwright__browser_')):
+                actions.append({'events_path': str(path), 'tool_use_id': call, 'tool': tool,
+                                'arguments': args, 'status': 'unknown',
+                                'rule': 'No recorded outcome; reconcile live state before retry.'})
+    return {'captures': found, 'rejected': rejected, 'actions': actions,
+            'rule': 'Tool receipts preserve completed actions, not scenario acceptance. '
+                    'Reconcile live state before repeating a mutating action; independent review is required.'}
+
+
+def captures(work, value):
+    return capture_progress(work, value)['captures']
+
+
+def same_application(left, right, *, route=True):
+    """Normalize URL origins and the empty root, preserving explicit routes."""
+    from urllib.parse import urlsplit
+    try:
+        a, b = urlsplit(left), urlsplit(right)
+        def origin(url):
+            if url.scheme not in ('http', 'https') or not url.hostname or url.username or url.password:
+                return None
+            return url.scheme, url.hostname, url.port or (443 if url.scheme == 'https' else 80)
+        return (origin(a) is not None and origin(a) == origin(b)
+                and (not route or (a.path or '/', a.query, a.fragment) ==
+                     (b.path or '/', b.query, b.fragment)))
+    except (ValueError, TypeError):
+        return False
 
 
 def missing_evidence(root, task, work, value):
@@ -248,8 +314,22 @@ def missing_evidence(root, task, work, value):
     captured = {item['url'] for item in captures(work, value)}
     # A follow-up may change route or preconditions. Its historical checklist is
     # context; independent review must check the current scenario and build.
-    return [item for item in checks if not captured
-            or (not item.get('clarification') and item['check']['url'] not in captured)]
+    return [item for item in checks if not any(
+        same_application(item['check']['url'], url, route=not item.get('clarification')) for url in captured)]
+
+
+def missing_report(root, task, work, value):
+    progress = capture_progress(work, value)
+    missing = missing_evidence(root, task, work, value)
+    return {'browser_checks': missing,
+            'missing_reasons': [{'id': item['id'], 'reason': 'no valid capture for requested URL',
+                                 'expected_url': item['check']['url'],
+                                 'captured_urls': sorted({c['url'] for c in progress['captures']})}
+                                for item in missing],
+            'browser_progress': progress,
+            'instruction': 'Repair only the missing or rejected evidence. Completed calls below are '
+                           'not instructions to replay. Reconcile current build and live record state first. '
+                           'Read the current accepted review; preserve independent external blockers. '+INSTRUCTIONS}
 
 
 def complete(root, record):

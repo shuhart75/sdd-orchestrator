@@ -158,6 +158,15 @@ function renderRoute(value) {
       const wait=c.resource_wait;
       const text=wait?.state==='waiting'?'ждёт ресурс':label(c.status);
       body.append(node('div','route-caption',`${c.model} · ${phases[c.stage]||c.stage||''} · ${text}`));
+      const steps=c.check_progress?.steps||[];
+      if(steps.length){
+        const passed=steps.filter(s=>s.status==='completed'&&s.report?.ok===true).length;
+        const reused=steps.filter(s=>s.reused).length;
+        body.append(node('div','route-caption',`Сохранено успешных проверок: ${passed}; переиспользовано: ${reused}. Это не итоговая приёмка.`));
+      }
+      if(c.acceptance_wait?.items?.length){
+        body.append(node('div','route-caption','Открытые внешние условия: '+c.acceptance_wait.items.map(i=>`${(i.requirements||[]).join(', ')}: ${i.next_step}`).join('; ')));
+      }
     }
     item.append(body);list.append(item);
   }

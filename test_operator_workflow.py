@@ -21,6 +21,44 @@ import test_execution_cycle as portfolio
 import test_controller as fixtures
 
 
+NUMERIC_HTTP_SERVER = '''
+import http.server
+import socketserver
+import sys
+
+class NumericHTTPServer(http.server.ThreadingHTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+if __name__ == '__main__':
+    with NumericHTTPServer(('127.0.0.1', int(sys.argv[1])),
+                           http.server.SimpleHTTPRequestHandler) as server:
+        server.serve_forever()
+'''
+
+
+class NumericHTTPFixtureTests(unittest.TestCase):
+    def test_real_http_health_without_reverse_dns(self):
+        import threading
+        namespace = {'__name__': 'test_fixture'}
+        exec(NUMERIC_HTTP_SERVER, namespace)
+        with patch('socket.getfqdn', side_effect=AssertionError('Unexpected DNS dependency')):
+            server = namespace['NumericHTTPServer'](('127.0.0.1', 0),
+                                                    namespace['http'].server.SimpleHTTPRequestHandler)
+            self.addCleanup(server.server_close)
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                port = server.server_port
+                self.assertEqual(server.server_name, '127.0.0.1')
+                self.assertTrue(ms.healthy({'health': {'url': 'http://127.0.0.1:' + str(port), 'status': 200}}))
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+
+
 class MailboxTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix='question space ')
@@ -289,10 +327,24 @@ class ManagedServicesTests(unittest.TestCase):
         self.addCleanup(scope.close)
         self.addCleanup(self.runner.services.close)
         spec = self.spec()
+        # CI stacks confirmed http.server.server_bind blocked in getfqdn on
+        # macOS. This numeric-loopback fixture needs neither DNS nor a hostname.
+        spec['argv'] = [sys.executable, '-u', '-c', NUMERIC_HTTP_SERVER, str(spec['ports'][0])]
         value = self.prepared(spec)
         self.runner.env[ENV] = str(scope.folder)
         self.runner.cfg['service_startup_timeout'] = 15
-        started = self.runner.services.ensure(value['identity'], self.runner.stop)
+        try:
+            started = self.runner.services.ensure(value['identity'], self.runner.stop)
+        except RuntimeError as exc:
+            # Only synthetic test-server output, never arbitrary user service logs.
+            # TemporaryDirectory cleanup would otherwise destroy the root cause.
+            failed = read(self.runner.services.folder/value['identity']/'service.json')
+            log = Path(failed['log'])
+            tail = log.read_bytes()[-8192:].decode('utf-8', errors='replace') if log.is_file() else '(missing)'
+            scope_errors = {name: read(scope.folder/name) for name in ('error.json', 'guardian.json')
+                            if (scope.folder/name).is_file()}
+            self.fail(str(exc) + '\nSynthetic server launch output:\n' + tail
+                      + '\nScope diagnostics: ' + json.dumps(scope_errors))
         self.assertEqual(started['status'], 'ready')
         self.assertTrue(started['listener_identities'])
 
@@ -367,6 +419,9 @@ class ManagedServicesTests(unittest.TestCase):
         with patch('managed_services.inspect_services', return_value={'complete': True, 'services': []}):
             with self.assertRaisesRegex(RuntimeError, 'ready'):
                 self.runner.services.ensure(value['identity'], self.runner.stop)
+        failed = read(self.runner.services.folder/value['identity']/'service.json')
+        self.assertIn(failed['error'], ('health-not-ready', 'listener-ownership-unconfirmed'))
+        self.assertIn('readiness_probe', failed)
         self.assertFalse(ms.port_open(spec['ports'][0]))
 
     def test_changed_launch_command_cannot_reuse_approval(self):

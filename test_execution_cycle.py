@@ -14,6 +14,25 @@ from workspace import clone_snapshot, git, snapshot
 
 
 class ExecutionPortfolioTests(unittest.TestCase):
+    def test_partial_crash_journal_is_bound_to_exact_pending_invocation(self):
+        from execution_cycle import _partial_execution
+        prompt = 'immutable attempt prompt'
+        pending = {'prompt': prompt, 'prompt_sha256': hashlib.sha256(prompt.encode()).hexdigest()}
+        folder = self.runner.logdir(self.task['id']+'-execute')
+        folder.mkdir(parents=True)
+        events = folder/'stdout.jsonl'
+        events.write_text('unfinished stream')
+        (folder/'prompt.txt').write_text('policy\n'+prompt)
+        save(folder/'continuation.json', {'workspace': str(self.work), 'events_path': str(events),
+             'prompt_sha256': digest(folder/'prompt.txt'), 'status': 'partial-unverified'})
+        value = {'workspace': str(self.work), 'pending_session': pending}
+        self.assertEqual(_partial_execution(self.runner, self.task, value)[0]['status'], 'partial-unverified')
+        value['pending_session'] = {**pending, 'prompt': 'other'}
+        self.assertEqual(_partial_execution(self.runner, self.task, value), [])
+        value['pending_session'] = pending
+        (folder/'prompt.txt').write_text('changed')
+        self.assertEqual(_partial_execution(self.runner, self.task, value), [])
+
     def test_observer_advice_reaches_executor_without_changing_acceptance(self):
         import observer_findings as findings
         import time

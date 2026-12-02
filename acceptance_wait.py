@@ -111,11 +111,23 @@ def summary(value):
 
 
 def refresh(root, task, value):
+    # Older controllers moved the whole mixed wait to history when delegating
+    # a browser check. Restore the independent external part without inventing
+    # an answer or reviving a wait superseded by a later accepted review.
+    if not value.get('acceptance_wait') and value.get('stage') == 'execute':
+        for previous in reversed(value.get('acceptance_wait_history', [])):
+            if (previous.get('answers_sha256') == questions.fingerprint(answers(root, task))
+                    and any(item.get('kind') != 'manual-check' for item in previous.get('items', []))
+                    and value.get('review', {}).get('verdict') == 'blocked'):
+                value['acceptance_wait'] = copy.deepcopy(previous)
+                return True
     wait = value.get('acceptance_wait')
     if not wait:
         return False
     changed = wait['answers_sha256'] != questions.fingerprint(answers(root, task))
-    if changed or value.get('stage') not in ('review', 'accepted'):
+    # Technical work may proceed alongside an independent external obligation.
+    # A stage change is not an answer and must not erase that obligation.
+    if changed:
         value.setdefault('acceptance_wait_history', []).append(value.pop('acceptance_wait'))
         if value.get('status') == 'external-blocker':
             value['status'] = 'pending'

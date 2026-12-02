@@ -30,7 +30,8 @@ def project(value, *, observed_at=None):
                 'pending_guidance': status == 'blocked' and task['id'] not in question_tasks,
                 'interrupted': status == 'interrupted',
             }),
-            'candidates': [{key: c.get(key) for key in ('model', 'stage', 'status', 'updated_at', 'resource_wait')}
+            'candidates': [{key: c.get(key) for key in ('model', 'stage', 'status', 'updated_at', 'resource_wait',
+                                                       'check_progress', 'acceptance_wait')}
                            for c in task.get('candidates', [])],
         })
     from run_status import health_summary, recovery_rows
