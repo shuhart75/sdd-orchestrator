@@ -906,6 +906,56 @@ class ExecutionPortfolioTests(unittest.TestCase):
         self.assertNotEqual(first['portfolio_scope'], second['portfolio_scope'])
         self.assertEqual(len(self.calls), 2)
 
+    def test_resume_legacy_review_after_new_browser_assignment_and_duplicate_cycle(self):
+        import browser_workflow as browser
+        import operator_questions as questions
+        from test_browser_workflow import CHECK
+
+        self.primary_only = True
+        original = self.task
+        root = self.runner.root
+        browser.activate(self.runner)
+        first = questions.request(root, original['id'], 'first', 'Check registry?', manual_check=CHECK)
+        self.task = browser.task_context(root, original)
+        def previous_scope(runner, inputs, digest_inputs):
+            scope = digest_inputs(inputs)
+            (root / 'execution-cycles' / scope).mkdir(parents=True, exist_ok=True)
+            return scope
+        def stop_before_review(*args, **kwargs):
+            self.runner.stop.set()
+            raise Interrupted('Fixture stopped at review')
+        with patch('execution_portfolio.select_scope', side_effect=previous_scope), \
+                patch('browser_workflow.missing_evidence', return_value=[]), \
+                patch('bootstrap.app_root', return_value=root/'app'):
+            with self.assertRaises(Interrupted):
+                self.run_task(review=stop_before_review)
+        self.runner.stop.clear()
+        old = next(value for value in self.records() if value['model'] == MODELS[0])
+        self.assertEqual(old['stage'], 'review')
+        self.assertEqual(len(old['checks']), 1)
+        second = questions.request(root, original['id'], 'second', 'Check another page?',
+                                   manual_check={**CHECK, 'url': CHECK['url'] + '/new'})
+        self.task = browser.task_context(root, original)
+        new_scope = fingerprint({'protocol': 1, 'task': self.task, 'base': self.record['base'],
+                                 'workspace': str(self.work), 'models': list(MODELS),
+                                 'config': digest(self.runner.config_path), 'decision': None})
+        self.assertNotEqual(new_scope, old['scope'])
+        duplicate = root/'execution-cycles'/new_scope/fingerprint(MODELS[0])[:16]/'candidate.json'
+        save(duplicate, {'model': MODELS[0], 'scope': new_scope, 'task': original['id'],
+                         'origin_workspace': str(self.work), 'stage': 'execute', 'attempts': 0})
+        duplicate_bytes = duplicate.read_bytes()
+        def unexpected(*args, **kwargs):
+            self.fail('Completed execution and checks must be preserved')
+        def review(copy, *args, **kwargs):
+            browser_checks = read(Path(copy)/'.review-input/task.json')['browser_checks']
+            self.assertEqual({item['id'] for item in browser_checks}, {first, second})
+            return self.review(copy, *args, **kwargs)
+        with patch('browser_workflow.missing_evidence', return_value=[]):
+            accepted = self.run_task(session=unexpected, checks=unexpected, review=review)
+        self.assertEqual(accepted['scope'], old['scope'])
+        self.assertEqual(accepted['checks'], old['checks'])
+        self.assertEqual(duplicate.read_bytes(), duplicate_bytes)
+        self.assertEqual((len(self.calls), self.check_count, self.review_count), (1, 1, 1))
 
     def test_mandatory_gap_cannot_be_downgraded_to_optional(self):
         root = _review_copy(self.runner, self.work, self.task)

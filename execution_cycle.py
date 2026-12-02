@@ -366,7 +366,7 @@ def _review_copy(runner, work, task):
     return root
 
 
-def _review_repair(root, value, stage):
+def _review_repair(root, value, stage, *, allow_output_repair=True):
     """Carry bounded untrusted draft data only within the same preserved stage."""
     from controller import save
     history = [h for h in value.get('history', []) if h.get('decision', {}).get('instruction_change', True)]
@@ -393,7 +393,8 @@ def _review_repair(root, value, stage):
     draft = value.get('review_draft')
     if draft and draft['stage'] == stage and not (last and last['kind'] == 'review-context'):
         save(root / '.review-input/previous-review-draft.json', draft)
-        if (stage == 'review' and value.get('workspace_snapshot') and draft.get('completed') and not draft.get('truncated')
+        if (allow_output_repair and stage == 'review' and value.get('workspace_snapshot')
+                and draft.get('completed') and not draft.get('truncated')
                 and draft.get('input_binding') == fingerprint({
                     'snapshot': value.get('workspace_snapshot'), 'checks': value.get('checks')})
                 and last and last['kind'] == 'review-protocol'):
@@ -768,12 +769,12 @@ def _execute_task_once(runner, task, record):
     origin = Path(record['workspace'])
     origin_checkpoint = origin.parent / (origin.name + '-checkpoint.json')
     decision = runner.root / 'decision.md'
-    scope = fingerprint({'protocol': 1, 'task': task, 'base': record['base'],
-                         'workspace': str(origin), 'models': models,
-                         'config': digest(runner.config_path),
-                         'decision': digest(decision) if decision.is_file() else None})
+    from execution_portfolio import select_scope
+    scope = select_scope(runner, {'protocol': 1, 'task': task, 'base': record['base'],
+                                 'workspace': str(origin), 'models': models,
+                                 'config': digest(runner.config_path),
+                                 'decision': digest(decision) if decision.is_file() else None}, fingerprint)
     folder = runner.root / 'execution-cycles' / scope
-    folder.mkdir(parents=True, exist_ok=True)
     fatal_path = folder/'fatal.json'
     gate_incident = None
     if fatal_path.is_file() and not fatal_path.is_symlink():
@@ -1458,7 +1459,9 @@ def _execute_task_once(runner, task, record):
                         if value['stage'] == 'checks':
                             continue
                 if value['stage'] == 'review':
-                    recovered = value.get('recovered_review')
+                    manual_state = questions.manual_state(runner.root, task['id'])
+                    same_manual_state = value.get('manual_review_state') == manual_state
+                    recovered = value.get('recovered_review') if same_manual_state else None
                     if recovered:
                         import review_receipt
                         review_copy, review = review_receipt.load(runner, task, value, recovered['events_path'], reviewer_model)
@@ -1486,9 +1489,10 @@ def _execute_task_once(runner, task, record):
                         detail += ('\nRead .review-input/execution-limitations.json. Assess whether any failed or denied '
                                    'operation leaves required behavior or evidence unverified. Never treat such a call as successful; '
                                    'do not retry it via another tool. A failed optional probe alone is not a product defect.')
-                    detail += _review_repair(review_copy, value, value['stage'])
+                    detail += _review_repair(review_copy, value, value['stage'],
+                                             allow_output_repair=same_manual_state)
                     detail += task_acceptance.instructions(runner, task)
-                    value['manual_review_state'] = questions.manual_state(runner.root, task['id'])
+                    value['manual_review_state'] = manual_state
                     value['operator_answers'] = questions.replies(
                         runner.root, None if task['id'] == 'integration' else task['id'])
                     detail += '\nOperator answers:\n' + json.dumps(value['operator_answers'], ensure_ascii=False)
