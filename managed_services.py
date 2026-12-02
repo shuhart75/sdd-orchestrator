@@ -222,7 +222,7 @@ class Manager:
                 raise ValueError('Artifacts changed while freezing service inputs')
             key = oq.request(self.runner.root, task, 'service:' + spec['id'],
                 'Разрешить запуск локального сервиса ' + spec['id'] + ' для этого прогона?',
-                options=['Разрешить этот запуск', 'Не запускать'],
+                options=list(oq.SERVICE_START_OPTIONS),
                 details={'command': spec['argv'], 'cwd': str(frozen / spec['cwd']),
                          'ports': spec['ports'], 'health': spec['health'],
                          'purpose': spec['reason'], 'artifacts_sha256': files}, generation=identity)

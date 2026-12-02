@@ -396,6 +396,40 @@ class ManagedServicesTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'artifacts changed'):
             self.runner.services.ensure(value['identity'], self.runner.stop)
 
+    def test_integration_service_approval_survives_acceptance_revision(self):
+        spec = self.spec()
+        root = self.runner.root
+        with patch.object(self.runner, 'audit'):
+            value = self.runner.services.prepare(spec, self.runner.main, 'integration')
+        key = value['question_id']
+        answer = oq.answer(root, key, oq.SERVICE_START_OPTIONS[0])
+        old_question = oq.request(root, 'integration', 'acceptance', 'Unchanged acceptance?')
+        self.addCleanup(self.runner.services.close)
+        with patch('managed_services.inspect_services', side_effect=self.owned_inventory):
+            self.runner.services.ensure(value['identity'], self.runner.stop)
+            self.runner.services.close()
+            self.runner.state['acceptance_revision'] = {'id': 'a' * 64}
+            self.runner.persist()
+            self.assertIsNone(oq.response(root, old_question))
+            self.assertEqual(oq.response(root, key), answer)
+            self.runner.services.restore(self.runner.stop)
+            self.assertTrue(ms.healthy(spec))
+
+    def test_service_question_created_by_old_revision_uses_same_approval(self):
+        root = self.runner.root
+        self.runner.state['acceptance_revision'] = {'id': 'a' * 64}
+        self.runner.persist()
+        # Simulate the controller that bound all untyped integration questions
+        # to the current acceptance revision.
+        with patch('operator_questions._service_approval', return_value=False), patch.object(self.runner, 'audit'):
+            value = self.runner.services.prepare(self.spec(), self.runner.main, 'integration')
+        key = value['question_id']
+        answer = oq.answer(root, key, oq.SERVICE_START_OPTIONS[0])
+        self.assertEqual(answer['binding']['acceptance_revision'], 'a' * 64)
+        self.runner.state['acceptance_revision'] = {'id': 'b' * 64}
+        self.runner.persist()
+        self.assertEqual(oq.response(root, key), answer)
+
     def test_no_launch_without_approval_and_no_takeover_of_busy_port(self):
         spec = self.spec()
         with patch.object(self.runner, 'audit'):
