@@ -103,7 +103,7 @@ class ExecutionPortfolioTests(unittest.TestCase):
         oq.answer(self.runner.root, key, 'Решение отложено')
         def review(*args, **kwargs):
             report = self.review(*args, **kwargs)
-            report.update(verdict='blocked', findings=['Источник не выбран'], acceptance_blockers=[{
+            report.update(verdict='blocked', findings=[], acceptance_blockers=[{
                 'finding_index': 0, 'kind': 'analyst-decision', 'requirements': ['REQ-BE'],
                 'next_step': 'Выбрать источник', 'answer_refs': [{'id': key, 'quote': 'Решение отложено'}]}])
             return report

@@ -1001,8 +1001,14 @@ executed test names/counts, not just a successful command or test compilation.
             raise RetryableSessionError('Reviewer omitted requirement evidence: ' + ', '.join(missing), result)
         if report['verdict'] == 'pass' and report['findings']:
             raise RetryableSessionError('Reviewer passed unresolved findings', result)
-        if report['verdict'] != 'pass' and not report['findings']:
+        if report['verdict'] == 'changes' and not report['findings']:
             raise RetryableSessionError('Reviewer rejected without actionable findings', result)
+        if report['verdict'] == 'blocked':
+            from acceptance_wait import validate
+            try:
+                validate(self.root, {'id': name.removesuffix('-review'), 'requirements': requirements}, report)
+            except RetryableSessionError as exc:
+                raise RetryableSessionError(str(exc), result) from exc
         if not result['ok']:
             if report['verdict'] != 'changes' and diagnostic_errors is None:
                 raise RetryableSessionError('Reviewer failed: verdict=' + report['verdict']

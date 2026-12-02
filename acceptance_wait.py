@@ -10,8 +10,8 @@ INSTRUCTIONS = '''
 EXTERNAL_ACCEPTANCE_GAPS: changes means actionable implementation defects; blocked means
 only external dependencies, analyst decisions or manual verification remain. Never send an
 already deferred analyst decision back as a code repair or silently count it as satisfied.
-For blocked return acceptance_blockers, one per finding, with:
-{"finding_index":0,"kind":"analyst-decision|manual-check|external-dependency",
+For blocked return findings:[] and list every external condition in acceptance_blockers:
+{"kind":"analyst-decision|manual-check|external-dependency",
 "requirements":["REQ-id"],"next_step":"specific missing input or verification, in Russian",
 "answer_refs":[{"id":"existing operator answer id","quote":"exact answer excerpt"}]}.
 Use answer_refs only when a recorded answer already explains why this obligation remains open.
@@ -42,17 +42,20 @@ def validate(root, task, report):
         return []
     items = report.get('acceptance_blockers')
     saved = {a['id']: a for a in answers(root, task)}
+    findings = report['findings']
     try:
-        if not isinstance(items, list) or len(items) != len(report['findings']) or not items:
-            raise ValueError('blocked needs acceptance_blockers for every finding; preserve all gaps')
+        if not isinstance(items, list) or not items or (findings and len(items) != len(findings)):
+            raise ValueError('blocked needs explicit acceptance_blockers; preserve all gaps')
         seen = set()
         for item in items:
             if not isinstance(item, dict):
                 raise ValueError('Acceptance blocker must be an object')
-            index = item.get('finding_index')
-            if (type(index) is not int or index not in range(len(report['findings'])) or index in seen):
-                raise ValueError('Acceptance blocker needs a unique finding_index')
-            seen.add(index)
+            if findings or 'finding_index' in item:
+                index = item.get('finding_index')
+                if (type(index) is not int or index not in range(len(findings) or len(items))
+                        or index in seen):
+                    raise ValueError('Acceptance blocker needs a unique finding_index')
+                seen.add(index)
             if item.get('kind') not in ('analyst-decision', 'manual-check', 'external-dependency'):
                 raise ValueError('Unknown acceptance blocker kind')
             reqs = item.get('requirements')
@@ -94,8 +97,11 @@ def park(root, task, value, report, items):
         # Same question is shared; distinct inputs for one requirement stay distinct.
         identity = {'kind': item['kind'], 'requirements': sorted(item['requirements']),
                     'question': ' '.join(item['question'].casefold().split())}
+        details = item['next_step']
+        if report['findings']:
+            details = report['findings'][item['finding_index']] + '\n' + details
         keys.append(questions.request(root, task['id'], 'acceptance-' + questions.fingerprint(identity)[:16],
-            item['question'], details=report['findings'][item['finding_index']] + '\n' + item['next_step'],
+            item['question'], details=details,
             model=value['model'], manual_check=item.get('manual_check')))
     value['acceptance_wait'] = {'items': items, 'question_ids': keys,
         'answers_sha256': questions.fingerprint(answers(root, task)),

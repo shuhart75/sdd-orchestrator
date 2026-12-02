@@ -205,6 +205,19 @@ class ReviewDenialTests(unittest.TestCase):
             if verdict != 'changes':
                 self.assertEqual(caught.exception.cause, 'tool-errors')
 
+    def test_structured_external_blocker_without_implementation_findings(self):
+        import operator_questions as questions
+        key = questions.request(self.runner.root, 'be', 'source', 'Which source?')
+        questions.answer(self.runner.root, key, 'Deferred')
+        self.report_override = {'verdict': 'blocked', 'findings': [], 'acceptance_blockers': [{
+            'finding_index': 0, 'kind': 'analyst-decision', 'requirements': self.task['requirements'],
+            'next_step': 'Choose source', 'answer_refs': [{'id': key, 'quote': 'Deferred'}]}]}
+        result = self.review_session(self.work, '.', 'task', 'review', 'be-review', model=MODELS[1])
+        report = self.runner.validate_review_result(self.work, result, self.task['requirements'], 'be-review', MODELS[1])
+        self.assertEqual(report['verdict'], 'blocked')
+        self.assertEqual(report['findings'], [])
+        self.assertEqual(report['acceptance_blockers'], self.report_override['acceptance_blockers'])
+
     def test_object_findings_keep_text_without_protocol_retry(self):
         self.report_override = {'verdict': 'changes', 'findings': [{'id': 'issue-1', 'text': 'Fix **значние**'}]}
         result = self.review_session(self.work, '.', 'task', 'review', 'be-review', model=MODELS[1])
