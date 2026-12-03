@@ -11,6 +11,7 @@ let model, generation = 0, polling = false, busy = false, rendered = '', folder 
 const labels = {waiting:'Нужен ответ', queued:'В очереди', running:'В работе', initialized:'Подготовка',
   planning:'Планирование', blocked:'Заблокировано', failed:'Ошибка', interrupted:'Остановлено',
   stopped:'Остановлено', complete:'Завершено', pending:'Ожидает', done:'Принято', succeeded:'Операция завершена'};
+let diagnosticHistoryTask = null;
 const actionNames = {new:'Создать поручение', message:'Передать уточнение', stop:'Остановить', resume:'Продолжить',
   diagnostics:'Снять диагностику', export:'Экспортировать результат'};
 const uuid = () => crypto.randomUUID().replaceAll('-','');
@@ -205,14 +206,40 @@ function drawDetail(container,d) {
     const op=d.operations[0];
     if (op) container.append(node('p',op.messages?.at(-1) || labels[op.status] || op.status));
   }
-  for (const op of d.operations.filter(o=>o.artifact && o.status==='succeeded'))
-    container.append(button('Скачать ' + (op.action==='diagnostics'?'диагностику':'результат'),async()=>{
-      const response=await fetch('/api/artifact/'+op.id,{headers:{Authorization:'Bearer '+sessionStorage.getItem('operator-token')}});
-      if (!response.ok) throw Error('Не удалось скачать файл.');
-      const a=node('a'); a.href=URL.createObjectURL(await response.blob());
-      a.download=op.action==='diagnostics'?'sdd-diagnostics-'+op.id+'.txt':'sdd-result-'+op.id+'.patch';
-      a.click(); setTimeout(()=>URL.revokeObjectURL(a.href),1000);
-    }));
+  const artifacts = d.operations.filter(op=>op.artifact && op.status==='succeeded');
+  const reports = artifacts.filter(op=>op.action==='diagnostics');
+  if (reports.length) {
+    const latest = reports[0]; // Operations arrive newest first.
+    const downloads = toolsBox();
+    downloads.append(artifactButton(latest,'Скачать последнюю диагностику'),
+      node('small',reportDate(latest),'muted'));
+    container.append(downloads);
+    if (reports.length > 1) {
+      const history = node('details');
+      const owner = task;
+      history.open = diagnosticHistoryTask === owner;
+      history.ontoggle = () => {
+        if (history.isConnected && task === owner) diagnosticHistoryTask = history.open ? owner : null;
+      };
+      history.append(node('summary','Предыдущие снимки ('+(reports.length-1)+')'));
+      const list = toolsBox();
+      for (const report of reports.slice(1)) list.append(artifactButton(report, reportDate(report)));
+      history.append(list); container.append(history);
+    }
+  }
+  for (const op of artifacts.filter(op=>op.action!=='diagnostics')) container.append(artifactButton(op,'Скачать результат'));
+}
+function reportDate(op) {
+  return new Date(op.created_at*1000).toLocaleString('ru-RU');
+}
+function artifactButton(op,label) {
+  return button(label,async()=>{
+    const response=await fetch('/api/artifact/'+op.id,{headers:{Authorization:'Bearer '+sessionStorage.getItem('operator-token')}});
+    if (!response.ok) throw Error('Не удалось скачать файл.');
+    const a=node('a'); a.href=URL.createObjectURL(await response.blob());
+    a.download=op.action==='diagnostics'?'sdd-diagnostics-'+op.id+'.txt':'sdd-result-'+op.id+'.patch';
+    a.click(); setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+  });
 }
 function message(who,text) {
   const line=node('div','','message' + (who==='Вы'?' mine':''));
