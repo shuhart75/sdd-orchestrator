@@ -45,6 +45,7 @@ def healthy(spec):
 
 def manifest(root, paths):
     from controller import under, digest
+    root = Path(root).resolve()
     result = {}
     for name in paths:
         if any(Path(root, *Path(name).parts[:i]).is_symlink() for i in range(1, len(Path(name).parts)+1)):
@@ -217,7 +218,7 @@ class Manager:
                       'reason': redact(str(error or value.get('error', 'unknown')))[0],
                       'readiness': value.get('readiness_probe')}
             log = Path(value.get('log', ''))
-            if log.parent == slot and not log.is_symlink():
+            if log.parent.resolve() == slot.resolve() and not log.is_symlink():
                 try:
                     with log.open('rb') as stream:
                         stream.seek(max(0, log.stat().st_size - 32768))
