@@ -14,6 +14,10 @@ def report_summary(path):
         raise ValueError('Отчёт превышает размер компактной диагностики.')
     data = raw.decode('utf-8')
     offset = data.index('=== FILE ')
+    # CHARS counts the producer's text before platform newline translation.
+    if data[offset:data.index('\n',offset)].endswith('\r'):
+        data = data.replace('\r\n','\n')
+        offset = data.index('=== FILE ')
     sections = {}
     trailer = '\n=== END FILE ===\n\n'
     while offset < len(data):

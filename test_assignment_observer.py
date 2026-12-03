@@ -91,7 +91,8 @@ class AssignmentObserverTests(unittest.TestCase):
         path.parent.mkdir()
         def report(run, error):
             summary = dict(run=run,error=error,created_at='2026-12-03T08:00:00+00:00')
-            path.write_text(HEADER + section('summary.json',json.dumps(summary)),encoding='utf-8')
+            content = HEADER + section('summary.json',json.dumps(summary))
+            path.write_bytes(content.replace('\n','\r\n').encode('utf-8'))
         key = self.t['id']
         self.assertEqual(self.monitor.health(key)['status'],'pending')
         report('another-run','foreign')
