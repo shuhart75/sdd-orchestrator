@@ -102,7 +102,7 @@ def perform(folder):
                 if binding and binding['source_mode'] != 'git':
                     from operator_workspace import prepare_source
                     ui.notify('Готовлю отдельную копию проекта.')
-                    brief = {**brief, 'project': str(prepare_source(folder, brief['project'], binding['source_mode']))}
+                    brief = {**brief, 'project': str(prepare_source(folder, brief['project'], binding['source_mode'], binding.get('commit')))}
                 selected = packet(folder, brief)
                 code = bootstrap.launch(ui=ui, new=True, repo_arg=brief['project'],
                     task_packet=selected, plan_approval=approve_plan, on_config=ui.on_config)

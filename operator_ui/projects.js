@@ -7,7 +7,7 @@ if (fragment.has('token')) {
 }
 const params = new URLSearchParams(location.search);
 let project = params.get('project'), task = params.get('task');
-let model, generation = 0, busy = false, rendered = '', folder = '', pickerPath = '';
+let model, generation = 0, polling = false, busy = false, rendered = '', folder = '', pickerPath = '';
 const labels = {waiting:'Нужен ответ', queued:'В очереди', running:'В работе', initialized:'Подготовка',
   planning:'Планирование', blocked:'Заблокировано', failed:'Ошибка', interrupted:'Остановлено',
   stopped:'Остановлено', complete:'Завершено', pending:'Ожидает', done:'Принято', succeeded:'Операция завершена'};
@@ -210,6 +210,13 @@ function render() {
   const list=model.tasks.filter(row=>row.project===project);
   if (t && d) drawDetail(view,d);
   else if (p) {
+    const waiting=list.filter(row=>row.status==='waiting');
+    if (waiting.length) {
+      const attention=node('section','','panel focus wait');
+      attention.append(node('h2','Нужно ваше решение'));
+      for (const row of waiting) attention.append(button(row.name,()=>navigate(project,row.id)));
+      view.append(attention);
+    }
     view.append(node('h2','Поручения · '+list.length));
     for (const row of list) view.append(taskCard(row));
     if (!list.length) view.append(node('p','Опишите первое поручение в диалоге проекта.'));
@@ -286,7 +293,16 @@ async function browse(path) {
     $('chooseFolder').disabled=false;
   } catch(error) { if (current===listing) $('pickerError').textContent=error.message; }
 }
-$('pickFolder').onclick=()=>{ $('picker').showModal(); browse(folder); };
+$('pickFolder').onclick=async()=>{
+  $('pickFolder').disabled=true;
+  try {
+    const choice=await api('/api/folder-picker',{});
+    if (!$('creator').open) return;
+    if (choice.path) { folder=choice.path; $('folderName').textContent=folder; }
+    else if (choice.browse) { $('picker').showModal(); await browse(folder); }
+  } catch(error) { $('folderError').textContent=error.message; }
+  finally { $('pickFolder').disabled=false; }
+};
 $('dismissPicker').onclick=()=>$('picker').close();
 $('chooseFolder').onclick=()=>{folder=pickerPath; $('folderName').textContent=folder; $('picker').close();};
 $('cancel').onclick=()=>$('creator').close();
@@ -302,4 +318,8 @@ $('projectForm').onsubmit=async event=>{
 };
 $('entry').value=sessionStorage.getItem(draftKey()) || '';
 updateSource(); refresh();
-setInterval(()=>{if(!document.hidden && !busy && !document.activeElement?.matches('#view textarea')) refresh();},4000);
+setInterval(async()=>{
+  if (document.hidden || busy || polling || document.activeElement?.matches('#view textarea')) return;
+  polling=true;
+  try { await refresh(); } finally { polling=false; }
+},4000);

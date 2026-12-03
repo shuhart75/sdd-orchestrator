@@ -8,6 +8,8 @@ import os
 from pathlib import Path
 import re
 import secrets
+import subprocess
+import sys
 import threading
 import hashlib
 from urllib.parse import parse_qs, urlsplit
@@ -348,7 +350,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.authorized(api=True, mutation=True):
             return
-        if self.path not in ('/api/workspace', '/api/answers', '/api/actions', '/api/wizard/reply', '/api/wizard/cancel', '/api/select', '/api/messages'):
+        if self.path not in ('/api/folder-picker', '/api/workspace', '/api/answers', '/api/actions', '/api/wizard/reply', '/api/wizard/cancel', '/api/select', '/api/messages'):
             self.json(404, {'error': 'Команда не поддерживается.'})
             return
         try:
@@ -360,6 +362,20 @@ class Handler(BaseHTTPRequestHandler):
                 self.json(415, {'error': 'Ожидается JSON.'})
                 return
             payload = json.loads(self.rfile.read(size))
+            if self.path == '/api/folder-picker':
+                if sys.platform != 'darwin':
+                    self.json(200, {'browse': True})
+                    return
+                try:
+                    dialog = subprocess.run(['osascript','-e','POSIX path of (choose folder with prompt "Папка проекта")'],
+                                            capture_output=True, text=True, timeout=180)
+                    if dialog.returncode == 0:
+                        self.json(200, {'path': dialog.stdout.strip()})
+                    else:
+                        self.json(200, {'browse': '-128' not in dialog.stderr})
+                except (OSError, subprocess.TimeoutExpired):
+                    self.json(200, {'browse': True})
+                return
             with self.server.state_lock:
                 if self.path != '/api/answers':
                     try:

@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 
 from controller import read, save
 from operator_actions import revision
+from operator_display import render_question
 from platform_support import FileLock
 import operator_control
 import operator_dialogue
@@ -41,9 +42,12 @@ def remote_url(value):
     return value
 
 
-def prepare_source(folder, source, mode):
+def prepare_source(folder, source, mode, commit=None):
     dest = folder/'source'
-    if mode == 'remote':
+    if mode == 'accepted':
+        git(folder,'clone','--no-local','--no-checkout','--',source,str(dest))
+        git(dest,'checkout','--detach',commit)
+    elif mode == 'remote':
         git(folder, '-c', 'protocol.allow=never', '-c', 'protocol.https.allow=always',
             '-c', 'protocol.ssh.allow=always', 'clone', '--', remote_url(source), str(dest))
     else:
@@ -171,18 +175,30 @@ class Workspace:
                                        config=op.get('config'), status=op['status'], parent=(binding or {}).get('parent'))
                 if op.get('config'):
                     mapped[op['config']] = op['id']
-        for run in self.server.runs():
+        runs = self.server.runs()
+        owners = {str(Path(r['config']).parent/'work'/'main'): r for r in runs}
+        for run in runs:
             if run['config'] in mapped:
                 tasks[mapped[run['config']]]['status'] = run['status']
                 continue
             source = run['source']
+            parent = owners.get(source)
+            ancestor = parent
+            seen = {run['config']}
+            while ancestor and ancestor['config'] not in seen:
+                seen.add(ancestor['config'])
+                source = ancestor['source']
+                ancestor = owners.get(source)
             key = project_key(source)
+            if parent and parent['config'] in mapped:
+                key = tasks[mapped[parent['config']]]['project']
             projects.setdefault(key, dict(id=key, name=Path(source).name or 'Сохранённые запуски',
                                          kind='Разработка', source_mode='git', source=source))
             brief_file = Path(run['config']).parent/'input'/'task-brief.json'
             brief = read(brief_file) if brief_file.is_file() else {}
             tasks[run['key']] = dict(id=run['key'], project=key, name=brief.get('title') or run['name'],
-                                     brief=brief.get('description',''), config=run['config'], status=run['status'])
+                                     brief=brief.get('description',''), config=run['config'], status=run['status'],
+                                     parent=mapped.get(parent['config'],parent['key']) if parent else None)
         for t in tasks.values():
             t['operations'] = [o for o in operations if o['action'] != 'chat' and
                                ((o.get('workspace') or {}).get('task') == t['id']
@@ -207,8 +223,13 @@ class Workspace:
                 data = snapshot(root, state=state)
                 detail.update(operator_view.project(data), revision=revision(config), runtime=operator_control.status(root),
                               dialogue=operator_dialogue.view(root, state), workdir=str(root/'work'/'main'))
+                approval = state.get('web_plan_approval')
+                if approval:
+                    detail['stages'].insert(2, dict(id='approval',title='Утверждение плана',
+                        status='done' if approval.get('status') == 'approved' else 'pending',
+                        description='Подтверждение плана оператором до начала выполнения.'))
                 delegated = {b['id'] for b in data.get('browser_checks', [])}
-                detail['questions'] = [dict(id=q['id'], title=q['question'], options=q.get('options', []),
+                detail['questions'] = [dict(id=q['id'], title=render_question(root,q), options=q.get('options', []),
                                             revision=operator_questions.question_revision(q))
                                        for q in operator_questions.questions(root,pending_only=True) if q['id'] not in delegated]
                 if any(item['status'] == 'queued' for item in detail['dialogue']):
@@ -226,6 +247,8 @@ class Workspace:
             accepted = sum(unit.get('status') == 'done' for unit in units.values())
             needs_answer = pending or (root and operator_questions.questions(root, pending_only=True))
             status = 'waiting' if needs_answer else t['status']
+            if root and not needs_answer and status == 'running' and not operator_control.active(root):
+                status = 'interrupted'
             rows.append(dict(id=t['id'], project=t['project'], name=t['name'], status=status,
                              accepted=accepted, total=len(units), parent=t.get('parent'),
                              ready=self.ready(root,state) if root else False))
@@ -277,6 +300,7 @@ class Workspace:
             key = value['id']
             source, mode = p['source'], p['source_mode']
             parent = value.get('base')
+            commit = None
             if parent:
                 base = tasks[parent]
                 if base['project'] != p['id'] or not base['config']:
@@ -284,11 +308,14 @@ class Workspace:
                 root = Path(base['config']).parent
                 if not self.ready(root,read(root/'state.json')):
                     raise ValueError('Готовность результата не подтверждена.')
-                source, mode = str(root/'work'/'main'), 'git'
+                commit = read(root/'state.json').get('main_head')
+                if not isinstance(commit,str) or not re.fullmatch('[a-fA-F0-9]{40,64}',commit):
+                    raise ValueError('Не найден сохранённый коммит принятого результата.')
+                source, mode = str(root/'work'/'main'), 'accepted'
             brief = dict(project=source, title=description.splitlines()[0][:100], description=description,
                          constraints='', criteria='', references='', attachments=[])
             self.server.actions.submit(None, dict(id=key, revision=revision(None), action='new', brief=brief),
-                                       workspace=dict(project=p['id'], task=key, source_mode=mode,parent=parent))
+                                       workspace=dict(project=p['id'], task=key, source_mode=mode,parent=parent,commit=commit))
             return {'task': key}
         t = tasks[value['task']]
         if t['project'] != p['id']:
