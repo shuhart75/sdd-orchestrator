@@ -109,7 +109,10 @@ def snapshot(root, state=None):
             'deferred_evidence': rec.get('review', {}).get('deferred_evidence', []),
             'candidates': [next((p for p in progress if p['task'] == task['id'] and p['model'] == model),
                  {'model': model, 'status': 'not-observed', 'stage': 'unknown'}) for model in models]})
-    questions = oq.questions(root, pending_only=True)
+    pending = oq.questions(root, pending_only=True)
+    service_retries = [q for q in pending if oq.service_retry_scheduled(q, state)]
+    retry_ids = {q['id'] for q in service_retries}
+    questions = [q for q in pending if q['id'] not in retry_ids]
     from browser_workflow import obligations
     browser_checks = obligations(root)
     services = []
@@ -154,7 +157,7 @@ def snapshot(root, state=None):
             'telemetry_incomplete': bool(problems),
             'status': state.get('status'), 'tasks': rows,
             'done': sum(r['status'] == 'done' for r in rows), 'total': len(rows),
-            'questions': questions, 'browser_checks': browser_checks, 'answer_command': oq.command(root), 'services': services,
+            'service_retries': service_retries, 'questions': questions, 'browser_checks': browser_checks, 'answer_command': oq.command(root), 'services': services,
             'preflight_passed': (state.get('preflight') or {}).get('passed') is True,
             'plan_pinned': bool(state.get('plan_sha256')),
             'integration_error': state.get('integration', {}).get('error'),

@@ -230,15 +230,15 @@ class Workspace:
                     detail['stages'].insert(2, dict(id='approval',title='Утверждение плана',
                         status='done' if approval.get('status') == 'approved' else 'pending',
                         description='Подтверждение плана оператором до начала выполнения.'))
-                delegated = {b['id'] for b in data.get('browser_checks', [])}
+                detail['service_retries'] = [q['task'] for q in data['service_retries']]
                 detail['questions'] = [dict(id=q['id'], title=render_question(root,q), options=q.get('options', []),
                                             revision=operator_questions.question_revision(q))
-                                       for q in operator_questions.questions(root,pending_only=True) if q['id'] not in delegated]
+                                       for q in data['questions']]
                 if any(item['status'] == 'queued' for item in detail['dialogue']):
                     detail['run']['ready'] = False
                     detail['summary'] = 'Вводные ждут применения'
                 detail['run_key'] = project_key(str(config.resolve()))
-                detail['answers'] = [dict(title=q['question'], text=q['answer']['text']) for q in
+                detail['answers'] = [dict(id=q['id'], title=q['question'], text=q['answer']['text']) for q in
                                      operator_questions.questions(root) if q.get('answer')]
         rows = []
         for t in tasks.values():
@@ -247,7 +247,9 @@ class Workspace:
             state = read(root/'state.json') if root else {}
             units = state.get('tasks', {})
             accepted = sum(unit.get('status') == 'done' for unit in units.values())
-            needs_answer = pending or (root and operator_questions.questions(root, pending_only=True))
+            mailbox = operator_questions.questions(root, pending_only=True) if root else []
+            questions = [q for q in mailbox if not operator_questions.service_retry_scheduled(q, state)]
+            needs_answer = pending or questions
             status = 'waiting' if needs_answer else t['status']
             if root and not needs_answer and status == 'running' and not operator_control.active(root):
                 status = 'interrupted'
@@ -255,7 +257,11 @@ class Workspace:
             if selected == t['id']:
                 detail['signals'] = signals
                 detail['monitor'] = self.monitor.health(t['id'])
-            attention = [item['title'] for item in signals if item['status'] == 'attention']
+            current_decisions = {operator_questions.question_revision(q) for q in questions}
+            current_decisions.update(op['question']['id'] for op in t['operations']
+                                     if op['status'] == 'waiting' and op.get('question'))
+            attention = [item['title'] for item in signals if item['status'] == 'attention'
+                         and (item['kind'] != 'decision' or item['proof'] in current_decisions)]
             rows.append(dict(attention=attention,id=t['id'], project=t['project'], name=t['name'], status=status,
                              accepted=accepted, total=len(units), parent=t.get('parent'),
                              ready=self.ready(root,state) if root else False))
