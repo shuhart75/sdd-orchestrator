@@ -12,7 +12,9 @@ button, input, select, textarea { font:inherit; color:inherit; }
 button { cursor:pointer; background:white; border:1px solid #ccd6cf; border-radius:8px; padding:8px 14px; text-align:left; }
 button:hover { background:#edf4ee; }
 :focus-visible { outline:3px solid #397f91; outline-offset:3px; }
-.shell { min-height:100vh; display:grid; grid-template-columns:minmax(220px, 19vw) 1fr; }
+.shell { height:100vh; height:100dvh; display:grid; grid-template-columns:clamp(180px,17vw,250px) minmax(0,1fr) clamp(310px,31vw,500px); grid-template-rows:minmax(0,1fr); }
+aside, main, #messages { overflow:auto; overscroll-behavior:contain; }
+#chatToggle { display:none; }
 aside { background:#183b37; color:#eef7ee; padding:28px 16px; }
 .brand { display:flex; align-items:center; gap:10px; font-size:18px; letter-spacing:-.4px; margin:0 8px 34px; }
 .mark { display:grid; grid-template-columns:8px 8px; gap:3px; transform:rotate(-8deg); }
@@ -22,7 +24,7 @@ aside h2 { color:#b5ccc1; margin-left:8px; }
 aside button { display:block; width:100%; color:inherit; border:1px solid transparent; background:transparent; margin-bottom:4px; }
 aside button:hover, aside button[aria-current=true] { background:#2b514a; }
 #add { color:#c5ded0; }
-main { width:100%; max-width:1080px; padding:30px clamp(18px,5vw,76px) 60px; margin:auto; margin-top:0; min-width:0; overflow-wrap:anywhere; }
+main { width:100%; max-width:1080px; padding:30px clamp(18px,3vw,48px) 60px; margin:0 auto; min-width:0; overflow-wrap:anywhere; }
 header, .row { display:flex; align-items:center; justify-content:space-between; gap:14px; flex-wrap:wrap; }
 header { border-bottom:1px solid #d6ded6; padding-bottom:16px; margin-bottom:32px; }
 h1 { font-size:clamp(29px, 3.6vw, 48px); line-height:1.12; letter-spacing:-.045em; margin:10px 0 12px; }
@@ -41,7 +43,17 @@ section { margin-top:26px; }
 .focus { background:#edf3eb; border-left:4px solid #598466; }
 .focus.wait { background:#fff5df; border-left-color:#c58c33; }
 .focus p { margin-top:0; }
-.chat { border-top:1px solid #d6ded6; padding-top:18px; }
+.chat { margin:0; min-height:0; min-width:0; display:grid; grid-template-rows:auto minmax(0,1fr) auto; border-left:1px solid #d6ded6; background:white; overflow-wrap:anywhere; }
+.chat-head, #composer { padding:16px 20px; }
+.chat-head { border-bottom:1px solid #d6ded6; }
+.chat-head h2 { margin:0; }
+#messages { padding:0 20px; }
+#composer { border-top:1px solid #d6ded6; }
+#composer label { margin:0; }
+#entry { max-height:20vh; }
+#folderName { display:block; margin-top:5px; overflow-wrap:anywhere; }
+#folderError { color:#962e21; }
+#folderError:empty, #notice:empty { display:none; }
 .message { margin:10px 0; max-width:90%; white-space:pre-wrap; }
 .mine { background:#e8eee9; margin-left:auto; width:fit-content; padding:8px 14px; border-radius:12px; }
 .message small { display:block; font-weight:650; }
@@ -53,26 +65,35 @@ dialog::backdrop { background:#112c2990; }
 ol { padding-left:22px; }
 li + li { margin-top:6px; }
 [hidden] { display:none !important; }
-@media(max-width:720px) {
-.shell { display:block; } aside { padding:10px 16px; } .brand { margin:4px 0 8px; }
+@media(max-width:880px) {
+.shell { grid-template-columns:minmax(0,1fr); grid-template-rows:auto minmax(0,1fr); }
+#chatToggle { display:block; float:right; width:auto; margin:0; padding:4px 12px; border-color:#78978a; }
+.chat { display:none; }
+.shell.chat-open .chat { display:grid; }
+.shell.chat-open main { display:none; } aside { padding:10px 16px; } .brand { margin:4px 0 8px; }
 aside h2 { display:none; } nav { display:flex; overflow:auto; gap:6px; }
 aside button { white-space:nowrap; width:auto; padding:7px 9px; } main { padding-top:18px; }
 header { margin-bottom:18px; } .panel,.task { padding:16px; }
 }
 </style>
 <div class="shell">
-<aside><strong class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>SDD Orchestrator</strong><h2>Проекты</h2><nav aria-label="Проекты" id="projects"></nav></aside>
+<aside><button type="button" id="chatToggle" aria-expanded="false" aria-controls="chat">Диалог</button><strong class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>SDD Orchestrator</strong><h2>Проекты</h2><nav aria-label="Проекты" id="projects"></nav></aside>
 <main>
 <header><div id="breadcrumb"></div><small>Прототип · демоданные</small></header>
 <div id="view"></div>
-<section class="chat"><h2 id="chatTitle"></h2><div id="messages" role="log"></div>
+<p role="status" id="notice"></p></main>
+<section class="chat" id="chat" aria-labelledby="chatTitle">
+<div class="chat-head"><h2 id="chatTitle"></h2><small id="chatScope"></small></div><div id="messages" role="log" aria-labelledby="chatTitle"></div>
 <form id="composer"><label for="entry" id="entryLabel"></label><textarea id="entry" required></textarea><button class="primary">Отправить</button></form></section>
-<p role="status" id="notice"></p>
-</main></div>
+</div>
 <dialog id="creator"><form id="projectForm"><h2>Новый проект</h2>
 <label for="name">Название</label><input id="name" required maxlength="100">
 <label for="kind">Тип проекта</label><select id="kind"><option>Разработка</option><option>Общий</option></select>
-<label for="source" id="sourceLabel">Репозиторий или локальная Git-папка</label><input id="source" required>
+<div id="sourceChoice"><label for="sourceMode">Источник</label><select id="sourceMode"><option value="folder">Локальная Git-папка</option><option value="remote">Удалённый репозиторий</option></select></div>
+<div id="localSource"><p id="folderLabel">Папка проекта</p><button type="button" id="pickFolder" aria-describedby="folderLabel folderName">Выбрать папку…</button>
+<input type="file" id="folderFiles" webkitdirectory hidden>
+<output id="folderName">Папка не выбрана</output><p id="folderError" role="alert"></p></div>
+<div id="remoteSource" hidden><label for="remote">Адрес Git-репозитория</label><input id="remote" disabled></div>
 <p class="muted" id="kindHint"></p>
 <div class="row"><button type="button" id="cancel">Отмена</button><button class="primary">Создать проект</button></div>
 </form></dialog>
@@ -122,7 +143,8 @@ function button(text, action, cls) {
 function select(projectId, taskId = null) {
   state.projectId = projectId;
   state.taskId = taskId;
-  save(); render(); window.scrollTo(0,0);
+  setChatOpen(false);
+  save(); render(); document.querySelector('main').scrollTop = 0;
   $('heading').focus({preventScroll:true});
 }
 function status(t) { return element('span',labels[t.stage],'pill' + (t.stage === 'plan' ? ' wait' : '')); }
@@ -194,7 +216,8 @@ function render() {
   if (t) taskView(t,block); else overview(p,block);
   view.append(block);
   $('chatTitle').textContent = t ? 'Диалог поручения' : 'Диалог проекта';
-  $('entryLabel').textContent = t ? 'Сообщение по поручению «' + t.name + '»' : 'Сообщение проекту «' + p.name + '»';
+  $('chatScope').textContent = t ? p.name + ' / ' + t.name : p.name;
+  $('entryLabel').textContent = 'Сообщение';
   $('entry').placeholder = t ? 'Например, «Что сейчас происходит?»' : 'Опишите новое поручение или спросите, где нужен ответ';
   $('entry').value = scope().draft;
   $('messages').replaceChildren();
@@ -202,6 +225,7 @@ function render() {
     const line = element('div','','message' + (msg.who === 'Вы' ? ' mine' : ''));
     line.append(element('small',msg.who),element('span',msg.text)); $('messages').append(line);
   }
+  $('messages').scrollTop = $('messages').scrollHeight;
 }
 function newTask(p, text) {
   const t = task(crypto.randomUUID(),text.slice(0,85),'plan',
@@ -239,20 +263,67 @@ $('composer').onsubmit = event => {
   if (!text) return;
   scope().draft = ''; transcript('Вы',text); reply(text); save(); render();
 };
-$('kind').onchange = () => {
-  const dev = $('kind').value === 'Разработка';
-  $('sourceLabel').textContent = dev ? 'Репозиторий или локальная Git-папка' : 'Папка проекта';
-  $('kindHint').textContent = dev ? 'У каждого поручения будет своя рабочая копия.' : 'Агенты учитывают правила выбранной папки и её подкаталогов.';
+function setChatOpen(open) {
+  document.querySelector('.shell').classList.toggle('chat-open',open);
+  $('chatToggle').setAttribute('aria-expanded',String(open));
+  $('chatToggle').textContent = open ? 'К работе' : 'Диалог';
+  if (open) $('messages').scrollTop = $('messages').scrollHeight;
+}
+$('chatToggle').onclick = () => setChatOpen($('chatToggle').getAttribute('aria-expanded') === 'false');
+
+let folderName = '';
+function showFolder(name) {
+  folderName = name;
+  $('folderName').textContent = name || 'Папка не выбрана';
+  $('folderError').textContent = '';
+}
+$('pickFolder').onclick = async () => {
+  if (!window.showDirectoryPicker) {
+    $('folderFiles').click();
+    return;
+  }
+  try {
+    const folder = await window.showDirectoryPicker({mode:'read'});
+    showFolder(folder.name);
+  } catch (error) {
+    if (error.name !== 'AbortError') $('folderFiles').click();
+  }
 };
-$('kind').onchange();
+$('folderFiles').onchange = () => {
+  const file = $('folderFiles').files[0];
+  const root = file?.webkitRelativePath.split('/')[0] || $('folderFiles').webkitEntries?.[0]?.name;
+  if (root) showFolder(root);
+  else $('folderError').textContent = 'Браузер не передал имя папки. Выберите папку с файлами.';
+  $('folderFiles').value = '';
+};
+function updateSource() {
+  const dev = $('kind').value === 'Разработка';
+  const remote = dev && $('sourceMode').value === 'remote';
+  $('sourceChoice').hidden = !dev;
+  $('localSource').hidden = remote;
+  $('remoteSource').hidden = !remote;
+  $('remote').disabled = !remote;
+  $('remote').required = remote;
+  $('kindHint').textContent = dev ? 'У каждого поручения будет своя рабочая копия.' : 'Агенты учитывают правила выбранной папки и её подкаталогов.';
+}
+$('kind').onchange = updateSource;
+$('sourceMode').onchange = updateSource;
+updateSource();
+$('creator').onclose = () => { $('projectForm').reset(); showFolder(''); updateSource(); };
 $('cancel').onclick = () => $('creator').close();
 $('projectForm').onsubmit = event => {
   event.preventDefault();
-  const name = $('name').value.trim(), source = $('source').value.trim();
+  const name = $('name').value.trim();
+  const source = $('remote').disabled ? folderName : $('remote').value.trim();
+  if (!source && $('remote').disabled) {
+    $('folderError').textContent = 'Выберите папку проекта.';
+    $('pickFolder').focus();
+    return;
+  }
   if (!name || !source) return;
   const id = crypto.randomUUID();
   state.projects.push({id,name,source,kind:$('kind').value,tasks:[],messages:[],draft:''});
-  $('creator').close(); $('projectForm').reset(); $('kind').onchange(); select(id);
+  $('creator').close(); select(id);
 };
 render();
 </script>
