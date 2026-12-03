@@ -489,8 +489,9 @@ The controller resumes execution after handling the request. A shell launch, inc
 process started by a helper script, does not register a service and cannot replace this handoff.
 An operator-confirmed existing service is externally owned: verify readiness and artifact identity,
 but do not stop/restart it or overwrite the artifacts it serves. Request operator help if it needs changes.
-Use foreground processes only, never daemonize. Paths to artifacts must be relative to the declared cwd;
-the controller freezes them in a separate service copy. Include scripts/config needed for launch in artifacts.
+Use foreground processes only, never daemonize. List artifacts from the repository root using canonical paths without "..".
+The command runs in cwd. For cwd="frontend", argv may reference "../backend/tools/server.py",
+but list that artifact as "backend/tools/server.py". The controller freezes these files before launch. Include scripts/config needed for launch in artifacts.
 To restart a previously approved service with the SAME frozen artifacts, return
 {"service_action":{"id":"service-name","action":"restart","reason":"required experiment step"}}.
 Use action="stop" to release an owned service before requesting an approved replacement; its files remain.

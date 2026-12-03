@@ -582,6 +582,43 @@ def _recover_cancelled_receipt_fatal(runner, task, candidates, folder, scope, fa
                     'для этой попытки требуется новое исполнение с проверками и ревью')
 
 
+def _legacy_service_artifact_failure(fatal, scope):
+    # This traceback ends inside lexical validation, before audit, copy or launch.
+    suffix = [('managed_services.py', 'prepare'), ('managed_services.py', 'validate'),
+              ('controller.py', 'relative')]
+    for item in [fatal, *fatal.get('related_failures', [])]:
+        if (item.get('scope') != scope or item.get('type') != 'Blocked'
+                or item.get('error') not in ('Expected safe repository-relative path',
+                                             'Repository-relative paths must use canonical slash spelling')
+                or [(f.get('file'), f.get('function')) for f in item.get('frames', [])[-3:]] != suffix):
+            return False
+    return True
+
+
+def _recover_service_artifact_request(candidates, path, fatal):
+    from controller import Blocked, digest, save
+    from managed_services import InvalidArtifactPath, validate_artifact_path
+    matched = False
+    for candidate_path, value in candidates:
+        control = value.get('pending_control')
+        if value.get('stage') != 'execute' or not control or control[0] != 'service_request':
+            continue
+        for name in control[1]['artifacts']:
+            try:
+                validate_artifact_path(name)
+            except InvalidArtifactPath as exc:
+                if str(exc.__cause__) != fatal['error']:
+                    continue
+                _receipt_valid(value)
+                value['feedback'] = str(exc)
+                save(candidate_path, value)
+                matched = True
+                break
+    if not matched:
+        raise Blocked('No matching saved service artifact request; inspect ' + str(path))
+    path.replace(path.with_name('recovered-service-request-' + digest(path) + '.json'))
+
+
 def _recover_permission_fatal_action(runner, task, candidates, folder, scope):
     """Archive only the old denial gate after exact audited invocation revalidation."""
     from controller import Blocked, read, digest, save
@@ -589,6 +626,8 @@ def _recover_permission_fatal_action(runner, task, candidates, folder, scope):
     if not path.exists():
         return
     fatal = read(path)
+    if not path.is_symlink() and _legacy_service_artifact_failure(fatal, scope):
+        return _recover_service_artifact_request(candidates, path, fatal)
     if _cancelled_receipt_failure(fatal):
         return _recover_cancelled_receipt_fatal(runner, task, candidates, folder, scope, fatal)
     import operational_recovery
@@ -808,7 +847,8 @@ def _execute_task_once(runner, task, record):
             raise Blocked('Preserved safety failure in execution portfolio; inspect ' + str(fatal_path))
         fatal = read(fatal_path)
         if (fatal.get('scope') != scope
-                or not (operational_recovery.eligible(fatal) or _drift_failure(fatal) or _cancelled_receipt_failure(fatal) or
+                or not (_legacy_service_artifact_failure(fatal, scope) or operational_recovery.eligible(fatal)
+                        or _drift_failure(fatal) or _cancelled_receipt_failure(fatal) or
                         (fatal.get('type') == 'Blocked' and str(fatal.get('error', '')).startswith(
                             'Permission preflight/runtime denial; inspect ')))
                 or any(not (folder/fingerprint(model)[:16]/'candidate.json').is_file() for model in models)):

@@ -77,8 +77,23 @@ def manifest(root, paths):
     return result
 
 
+class InvalidArtifactPath(ValueError):
+    """The service request was rejected before preparing any artifacts."""
+
+
+def validate_artifact_path(name):
+    from controller import Blocked, relative
+    try:
+        relative(name)
+    except Blocked as exc:
+        raise InvalidArtifactPath(f'Invalid service artifact {name!r}. List canonical paths relative to the '
+                                  'repository root, even when cwd is a subdirectory. Resubmit the corrected request.') from exc
+    if name == '.' or any(p in ('.git', '.gigacode', '.codex') for p in Path(name).parts):
+        raise ValueError('Invalid service artifact path')
+
+
 def validate(spec, work):
-    from controller import under, relative
+    from controller import under
     if not isinstance(spec, dict) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,64}', str(spec.get('id', ''))):
         raise ValueError('Invalid service id')
     argv = spec.get('argv')
@@ -105,9 +120,7 @@ def validate(spec, work):
     if not isinstance(artifacts, list) or not artifacts:
         raise ValueError('Declare frozen service artifacts')
     for name in artifacts:
-        relative(name)
-        if name == '.' or any(p in ('.git', '.gigacode', '.codex') for p in Path(name).parts):
-            raise ValueError('Invalid service artifact path')
+        validate_artifact_path(name)
     if not isinstance(spec.get('reason'), str) or not spec['reason'].strip():
         raise ValueError('Service needs its purpose and data scope')
     fields = ('id', 'cwd', 'argv', 'ports', 'health', 'artifacts', 'reason')

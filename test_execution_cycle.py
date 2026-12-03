@@ -684,6 +684,49 @@ class ExecutionPortfolioTests(unittest.TestCase):
         self.assertEqual(first['failures'], 6)
         self.assertEqual(first['status'], 'stalled')
 
+    def test_malformed_artifact_request_reaches_executor(self):
+        self.primary_only = True
+        request = {'id': 'preview', 'cwd': 'backend', 'argv': ['python3', 'server.py'], 'ports': [8099],
+                   'health': {'tcp': True}, 'artifacts': ['../backend/server.py'], 'reason': 'preview'}
+
+        def session(root, *args, **kwargs):
+            result = self.session(root, *args, **kwargs)
+            if len(self.calls) == 1:
+                result['text'] = json.dumps({'service_request': request})
+            return result
+
+        self.assertEqual(self.run_task(session=session)['status'], 'accepted')
+        self.assertIn('repository root', self.calls[-1][2])
+        self.assertFalse(self.runner.services.folder.exists())
+
+    def test_resume_rejected_service_artifact_from_saved_trace(self):
+        self.primary_only = True
+        request = {'id': 'preview', 'cwd': 'backend', 'artifacts': ['../backend/script.py']}
+
+        def session(root, *args, **kwargs):
+            result = self.session(root, *args, **kwargs)
+            result['text'] = json.dumps({'service_request': request})
+            return result
+
+        error = 'Expected safe repository-relative path'
+        with patch.object(self.runner.services, 'prepare', side_effect=Blocked(error)):
+            with self.assertRaisesRegex(Blocked, error):
+                self.run_task(session=session)
+        folder = next((self.runner.root/'execution-cycles').iterdir())
+        path = folder/'fatal.json'
+        trace = [{'file': file, 'function': fn} for file, fn in (
+            ('managed_services.py', 'prepare'), ('managed_services.py', 'validate'), ('controller.py', 'relative'))]
+        failure = {**read(path), 'frames': trace}
+        failure['related_failures'] = [{**item, 'frames': trace} for item in failure['related_failures']]
+        save(path, {**failure, 'related_failures': [*failure['related_failures'], {'type': 'other'}]})
+        with self.assertRaisesRegex(Blocked, 'Preserved safety failure'):
+            self.run_task()
+        save(path, failure)
+        self.assertEqual(self.run_task()['status'], 'accepted')
+        self.assertIn('../backend/script.py', self.calls[-1][2])
+        self.assertEqual(read(next(folder.glob('recovered-service-request-*.json'))), failure)
+        self.assertEqual(self.review_count, 1)
+
     def test_legacy_drift_failure_resumes_checks_without_repeating_execution(self):
         self.primary_only = True
         accepted = self.run_task()
