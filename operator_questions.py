@@ -283,6 +283,17 @@ def resolve_task(root, task):
                      {'reason': 'Task accepted through a verified candidate', 'resolved_at': time.time()})
 
 
+def resolve_service_recovery(root, key):
+    from controller import save
+    pending = next((q for q in questions(root, pending_only=True)
+                    if q['id'] == key and q['topic'] == 'service-recovery'), None)
+    if pending:
+        with locked(root) as folder:
+            target = folder / (key + '-resolved.json')
+            if not target.exists() and not (folder / (key + '-answer.json')).exists():
+                save(target, {'reason': 'Startup diagnosis returned to the executor', 'resolved_at': time.time()})
+
+
 def interact(config, ui):
     root = Path(config).resolve().parent
     pending = questions(root, pending_only=True)
@@ -469,6 +480,11 @@ For a necessary persistent local service, do NOT start it from an agent shell. R
 "artifacts":["path/to/built-artifact"],"reason":"purpose and data scope"}}.
 The controller shows the exact launch to the operator once, owns the process and reuses healthy services.
 Return this request as soon as a service is the next prerequisite; you do not have to finish the task first.
+For a Spring Java application using a controller-managed PostgreSQL instance, add "postgresql":
+"approved-postgres-service-id" and pass one absolute Spring properties file in
+--spring.config.additional-location=file:... . Declare the application listener port in ports.
+When the controller returns a startup failure, use its evidence to correct the request.
+If it returns an already ready service, verify its artifact and continue without starting a duplicate.
 The controller resumes execution after handling the request. A shell launch, including a background
 process started by a helper script, does not register a service and cannot replace this handoff.
 An operator-confirmed existing service is externally owned: verify readiness and artifact identity,

@@ -1,4 +1,5 @@
 """Service preservation and repeat-run safety, independent of host applications."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -6,12 +7,59 @@ import signal
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 import controller
+import managed_services
 import test_controller as fixtures
 from transport import run_session
+
+
+class ManagedServiceRecoveryTests(unittest.TestCase):
+    def test_spring_binds_both_service_ports_without_rewriting_properties(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            properties = Path(tmp).resolve() / 'pg-stand.properties'
+            original = ('spring.datasource.url=jdbc:postgresql://127.0.0.1:5433/rscon_control?sslmode=disable\n'
+                        'spring.datasource.password=private-value\n')
+            properties.write_text(original, encoding='utf-8')
+            spec = {'argv': ['java', '-jar', 'server.jar',
+                             '--spring.config.additional-location=file:' + str(properties)], 'ports': [8082]}
+            env = managed_services.spring_environment(spec, {}, 5434)
+            self.assertEqual(env, {'SERVER_PORT': '8082', 'SPRING_DATASOURCE_URL':
+                             'jdbc:postgresql://127.0.0.1:5434/rscon_control?sslmode=disable'})
+            self.assertEqual(properties.read_text(encoding='utf-8'), original)
+
+    def test_recovery_reuses_only_the_approved_owned_listener(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = managed_services.Manager(SimpleNamespace(root=Path(tmp)))
+            spec = {'id': 'app', 'ports': [8082], 'health': {'tcp': True}, 'artifacts': ['service.jar']}
+            files = {'service.jar': hashlib.sha256(b'jar').hexdigest()}
+            identity = managed_services.oq.fingerprint({'spec': spec, 'files': files})
+            folder = manager.folder / identity
+            folder.mkdir(parents=True)
+            frozen = folder / 'work'
+            frozen.mkdir()
+            (frozen / 'service.jar').write_bytes(b'jar')
+            log = folder / 'launch.log'
+            log.write_text('ERROR password=private-value DB connection refused\n', encoding='utf-8')
+            record = dict(identity=identity, spec=spec, files=files, status='ready', task='baseline',
+                          question_id='approval', listener_identities=[{'pid': 123, 'started': 'today', 'ports': [8082]}],
+                          log=str(log), workspace=str(frozen))
+            controller.save(folder/'service.json', record)
+            controller.save(manager.folder/'selected.json', {'app': identity})
+            answer = {'text': managed_services.oq.SERVICE_START_OPTIONS[0]}
+            with patch('managed_services.oq.response', return_value=answer), \
+                    patch('managed_services.healthy', return_value=True), \
+                    patch('managed_services.inspect_services') as inspect:
+                inspect.return_value = {'complete': True, 'services': record['listener_identities']}
+                self.assertEqual(manager.recovery(identity, 'baseline')['status'], 'ready')
+                inspect.return_value = {'complete': True, 'services': [{'pid': 123, 'started': 'later', 'ports': [8082]}]}
+                failed = manager.recovery(identity, 'baseline')
+                self.assertEqual(failed['status'], 'failed')
+                self.assertIn('DB connection refused', failed['launch_evidence'])
+                self.assertNotIn('private-value', failed['launch_evidence'])
 
 
 @unittest.skipUnless(os.name == 'posix', 'POSIX process groups')

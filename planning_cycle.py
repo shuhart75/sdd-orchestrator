@@ -175,7 +175,6 @@ def generate(runner, model, prompt, previous, feedback, folder):
 
 
 def evaluate(runner, path):
-    from controller import digest
     limitations = {}
     checkpoint = path.parent / 'generation.json'
     if checkpoint.is_file():
@@ -184,7 +183,8 @@ def evaluate(runner, path):
     return review_cycle.review_pair(runner, path,
         'Review this exact candidate against ALL pinned requirements. Validate feasibility, ownership, '
         'prerequisites and executable acceptance. Missing implementation assigned to a task is not a plan defect. '
-        'Resolve contested findings using concrete evidence. Expected candidate_sha256: ' + digest(path)
+        'Resolve contested findings using concrete evidence. The controller checks candidate integrity; '
+        'use read tools for the contents and do not compute hashes.'
         + '\nPlanner read/search limitations, verify affected evidence independently: ' + json.dumps(limitations), runner.cfg['requirements'])
 
 
@@ -280,17 +280,22 @@ def run_plan(runner, prompt):
                         + '; стратегия ' + str(cycle['strategy'] + 1))
         if feedback:
             runner.progress('Причина доработки: ' + str(feedback)[:1800])
+        prior_findings = list(dict.fromkeys(
+            finding for round_data in cycle['rounds'] for item in round_data['results']
+            for finding in item['report']['findings']))
+        if isinstance(feedback, str):
+            try:
+                feedback = json.loads(feedback) if feedback else ''
+            except ValueError:
+                feedback = ''
+        prior_findings = list(dict.fromkeys(prior_findings + (feedback or {}).get('findings', [])))
+        if prior_findings:
+            feedback = {**(feedback or {}), 'findings': prior_findings}
         stops = {m: threading.Event() for m in models}
         def one(model):
             proxy = CandidateRunner(runner, stops[model])
-            prior_feedback = feedback
-            if isinstance(prior_feedback, str):
-                try:
-                    prior_feedback = json.loads(prior_feedback)
-                except ValueError:
-                    prior_feedback = {}
             proxy.review_prior = [{'id': review_cycle.fingerprint(f)[:16], 'text': f}
-                                  for f in (prior_feedback or {}).get('findings', [])]
+                                  for f in prior_findings]
             path = generate(proxy, model, prompt + '\nREPAIR STRATEGY: ' + strategies[cycle['strategy']], previous, feedback, folder)
             report = evaluate(proxy, path)
             return path, report
@@ -304,19 +309,25 @@ def run_plan(runner, prompt):
                     results.append({'model': model, 'candidate': str(path), 'report': report})
                     if report['verdict'] == 'pass' and winner is None:
                         winner = (path, report)
-                        for other in models:
-                            if other != model:
-                                stops[other].set()
-                        runner.progress('Есть проверенный план от ' + model + '; сохраняю остальные варианты')
                 except Exception as exc:
                     errors.append({'model': model, 'error': str(exc), 'interrupted': isinstance(exc, Interrupted)})
         if runner.stop.is_set():
             raise Interrupted()
         if winner:
-            cycle['winner'] = {'path': str(winner[0]), 'report': winner[1]}
-            cycle['rounds'].append({'results': results, 'errors': errors, 'winner': str(winner[0])})
-            save(ledger_path, ledger)
-            return accept(runner, *winner)
+            combined = list(dict.fromkeys(prior_findings + [
+                finding for item in results for finding in item['report']['findings']]))
+            if combined != prior_findings:
+                proxy = CandidateRunner(runner, threading.Event())
+                proxy.review_prior = [{'id': review_cycle.fingerprint(f)[:16], 'text': f} for f in combined]
+                report = evaluate(proxy, winner[0])
+                results.append({'candidate': str(winner[0]), 'report': report})
+                winner = (winner[0], report)
+            if winner[1]['verdict'] == 'pass':
+                cycle['winner'] = {'path': str(winner[0]), 'report': winner[1]}
+                cycle['rounds'].append({'results': results, 'errors': errors, 'winner': str(winner[0])})
+                save(ledger_path, ledger)
+                return accept(runner, *winner)
+            results = [item for item in results if item['report']['verdict'] != 'pass']
         if not results:
             # Retrying the same call can resume preserved successful peers; do not
             # erase the round or silently advance exhausted protocol budgets.

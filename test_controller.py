@@ -139,9 +139,7 @@ elif 'INDEPENDENT_REVIEW\n' in prompt:
             'requirements':['REQ-BE'], 'reason':'Pinned requirement explicitly requires value 2',
             'evidence':evidence} for key in issues}
         report['findings']=list(issues.values()) if findings else []
-    if 'Expected candidate_sha256:' in prompt:
-        import hashlib
-        report['candidate_sha256']=hashlib.sha256((root/'.review-input/plan.json').read_bytes()).hexdigest()
+    if 'Read .review-input/plan.json' in prompt or 'Expected candidate_sha256:' in prompt:
         emit({'type':'assistant','message':{'content':[{'type':'tool_use','id':'candidate-read',
             'name':'read_file','input':{'file_path':'.review-input/plan.json'}}]}})
         emit({'type':'user','message':{'content':[{'type':'tool_result','tool_use_id':'candidate-read',
@@ -444,6 +442,12 @@ for name in sys.argv[1:]:
         self.assertEqual(snapshot(self.source), self.before)
 
     def test_saved_final_commit_prepares_its_dependencies_before_rerunning_checks(self):
+        self._check_dependency_preparation('integration', ['node', 'node_modules/typescript/bin/tsc', '--noEmit'])
+
+    def test_saved_task_commit_prepares_dependencies_for_mixed_check_forms(self):
+        self._check_dependency_preparation('fe', ['./node_modules/.bin/tsc', '--noEmit'])
+
+    def _check_dependency_preparation(self, task_id, tsc_argv):
         runner = self.runner
         save(runner.root / 'plan.json', self.plan)
         main = runner.main
@@ -457,8 +461,8 @@ for name in sys.argv[1:]:
         patch_info = export_patch(main, base, writes, runner.root / 'final.patch')
         head = commit_changes(main, 'saved final integration')
         checks = [{'cwd': 'frontend', 'argv': ['node', 'node_modules/vitest/vitest.mjs', 'run']},
-                  {'cwd': 'frontend', 'argv': ['node', 'node_modules/typescript/bin/tsc', '--noEmit']}]
-        task = {'id': 'integration', 'writes': writes, 'checks': checks}
+                  {'cwd': 'frontend', 'argv': tsc_argv}]
+        task = {'id': task_id, 'writes': writes, 'checks': checks}
         record = {'status': 'blocked', 'integration_base': base, 'integration_head': head,
                   'patch': patch_info, 'integration_check_failure': checks}
         calls = []
@@ -468,7 +472,8 @@ for name in sys.argv[1:]:
             self.assertEqual(git(workspace, 'rev-parse', 'HEAD'), head)
             calls.append(batch)
             for check in checks:
-                entry = frontend / check['argv'][1]
+                argv = check['argv']
+                entry = frontend / (argv[1] if argv[0] == 'node' else argv[0])
                 if name.endswith('-prepare'):
                     entry.parent.mkdir(parents=True, exist_ok=True)
                     entry.touch()

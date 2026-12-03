@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from execution_inputs import accepted_tasks, missing_prerequisites, prompt_value
+from execution_inputs import accepted_tasks, missing_prerequisites, npm_prerequisite_checks, prompt_value
 from controller import Runner
 
 
@@ -54,6 +54,16 @@ class ExecutionInputTests(unittest.TestCase):
     def test_missing_executable_is_not_a_product_defect(self):
         with tempfile.TemporaryDirectory() as tmp, patch('execution_inputs.shutil.which', return_value=None):
             self.assertEqual(missing_prerequisites(tmp, [{'argv': ['not-installed']}], {})[0]['kind'], 'missing-executable')
+
+    def test_missing_npm_shim_uses_the_local_lockfile(self):
+        with tempfile.TemporaryDirectory() as tmp, patch('execution_inputs.shutil.which', return_value='/bin/npm'), \
+                patch('execution_inputs.subprocess.run', return_value=SimpleNamespace(returncode=0)):
+            root = Path(tmp).resolve()
+            (root/'package.json').write_text('{}')
+            (root/'package-lock.json').write_text('{}')
+            checks = [{'argv': ['./node_modules/.bin/tsc', '--noEmit']}]
+            missing = missing_prerequisites(root, checks, {})
+            self.assertEqual(npm_prerequisite_checks(root, missing, {})[0]['argv'][:2], ['npm', 'ci'])
 
     def test_check_batch_is_not_launched_before_environment_is_ready(self):
         with tempfile.TemporaryDirectory() as tmp, patch('execution_inputs.shutil.which', return_value='/bin/node'), \

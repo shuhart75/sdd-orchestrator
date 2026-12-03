@@ -33,7 +33,7 @@ def fingerprint(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
-def validate_result(root, result, expected, requirements, model=None, prior=None):
+def validate_result(root, result, expected, requirements, model=None, prior=None, *, adjudication=False):
     from controller import parse_json
     audit = plan_review.audit(root, result['events_path'], expected)
     records = [json.loads(line) for line in Path(result['events_path']).read_text().splitlines() if line.strip()]
@@ -70,14 +70,16 @@ def validate_result(root, result, expected, requirements, model=None, prior=None
     if not isinstance(report, dict):
         raise plan_review.ProtocolError('Malformed reviewer JSON object')
     coverage = report.get('coverage')
-    if (report.get('verdict') not in ('pass', 'changes', 'blocked')
-            or not isinstance(report.get('findings'), list)
-            or not all(isinstance(f, str) and f.strip() for f in report['findings'])
-            or not isinstance(coverage, dict)
+    if (not isinstance(coverage, dict)
             or any(not isinstance(coverage.get(r), str) or not coverage[r].strip() for r in requirements)):
         raise plan_review.ProtocolError('Malformed reviewer verdict or missing requirement evidence')
-    if (report['verdict'] == 'pass') != (not report['findings']):
-        raise plan_review.ProtocolError('Reviewer verdict contradicts findings')
+    if not adjudication:
+        if (report.get('verdict') not in ('pass', 'changes', 'blocked')
+                or not isinstance(report.get('findings'), list)
+                or not all(isinstance(f, str) and f.strip() for f in report['findings'])):
+            raise plan_review.ProtocolError('Malformed reviewer verdict or missing requirement evidence')
+        if (report['verdict'] == 'pass') != (not report['findings']):
+            raise plan_review.ProtocolError('Reviewer verdict contradicts findings')
     dispositions = report.get('prior_findings', {})
     for issue in prior or []:
         value = dispositions.get(issue['id']) if isinstance(dispositions, dict) else None
@@ -427,7 +429,7 @@ def _citations(root, citations):
 
 
 def validate_adjudication(root, result, expected, requirements, model, issues):
-    report, evidence = validate_result(root, result, expected, requirements, model)
+    report, evidence = validate_result(root, result, expected, requirements, model, adjudication=True)
     decisions = report.get('decisions')
     if not isinstance(decisions, dict) or set(decisions) != {item['id'] for item in issues}:
         raise plan_review.ProtocolError('Adjudication must account for every issue exactly once')
@@ -495,10 +497,8 @@ def validate_adjudication(root, result, expected, requirements, model, issues):
     report['new_findings'] = canonical
     if not gaps <= affected:
         raise plan_review.ProtocolError('Adjudication leaves requirement coverage gaps without required defects')
-    expected_findings = confirmed + external
-    verdict = 'blocked' if external else 'changes' if confirmed else 'pass'
-    if report['verdict'] != verdict or set(report['findings']) != set(expected_findings):
-        raise plan_review.ProtocolError('Adjudication verdict contradicts issue decisions')
+    report['findings'] = confirmed + external
+    report['verdict'] = 'blocked' if external else 'changes' if confirmed else 'pass'
     report['optional_findings'] = optional
     return report, evidence
 
@@ -608,7 +608,9 @@ def _review_pair(runner, candidate, detail, requirements):
     # Assign it to the other model when only one reviewer raised it; no voting.
     issues = {}
     for model in models:
-        for text in reports[model]['findings']:
+        open_prior = [item['text'] for item in prior
+                      if reports[model]['prior_findings'][item['id']]['status'] == 'open']
+        for text in dict.fromkeys(reports[model]['findings'] + open_prior):
             item = issues.setdefault(fingerprint(text)[:16], {'id': fingerprint(text)[:16], 'text': text, 'authors': []})
             item['authors'].append(model)
     adjudications = {}
@@ -633,8 +635,7 @@ def _review_pair(runner, candidate, detail, requirements):
                   'Every decision needs .review-input/plan.json evidence; refuted '
                   'and optional also require .review-input/packet/ evidence and a scope explanation. '
                   'Required defects identify their affected REQ ids; optional has requirements: []. '
-                  'Return ONLY JSON {"verdict":"pass|changes|blocked", "findings":["exact original or new text '
-                  'of confirmed/external issues only"], "coverage":{"REQ-id":"verified evidence or gap"}, '
+                  'Return ONLY JSON {"coverage":{"REQ-id":"verified evidence or gap"}, '
                   '"coverage_checks":{"REQ-id":{"status":"covered|gap","reason":"evidence or gap",'
                   '"evidence":[{"path":".review-input/plan.json","quote":"supporting excerpt or paraphrase"},'
                   '{"path":".review-input/packet/requirements.md","quote":"supporting requirement reference"}]}}, '
@@ -648,11 +649,10 @@ def _review_pair(runner, candidate, detail, requirements):
                   'Use the ACTUAL packet file path, not a guessed requirements.md. Every requirement '
                   'needs coverage_checks with packet and candidate references. A gap must correspond to '
                   'a confirmed/external issue. If a NEW required defect is discovered, put it in new_findings '
-                  'with a unique id and actual packet+candidate evidence, and include its text in findings. '
+                  'with a unique id and actual packet+candidate evidence. '
                   'Do not force new defects into unrelated original issue ids or classify them as optional. '
-                  'Use new_findings: [] when there are none. pass requires all requirements covered and all assigned '
-                  'findings refuted or optional with evidence; changes means '
-                  'confirmed defects remain; blocked means an external issue remains. '
+                  'Use new_findings: [] when there are none. The controller derives the verdict from decisions. '
+                  'The controller verifies the pinned file hashes. Do not compute or echo hashes or run shell for integrity checks. '
                   'Prefer dedicated read tools over shell or other general-purpose tools. No writes. '
                   'Keep the review in this model session and obey actual CLI permission denials. '
                   'Required identifiers: ' + json.dumps(requirements))

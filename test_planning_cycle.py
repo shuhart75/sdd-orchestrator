@@ -72,8 +72,11 @@ class PlanningCycleTests(unittest.TestCase):
         def generate(runner,model,*args):
             barrier.wait(timeout=5)
             return paths[model]
+        reviewed_after_peer = []
         def evaluate(runner,path):
             passed=path==paths[review_cycle.MODELS[1]]
+            if passed and runner.review_prior:
+                reviewed_after_peer.extend(item['text'] for item in runner.review_prior)
             return {'verdict':'pass' if passed else 'changes','findings':[] if passed else ['Missing behavior'],
                     'coverage':{r:'verified' for r in self.runner.cfg['requirements']},
                     'candidate_sha256':controller.digest(path)}
@@ -81,3 +84,4 @@ class PlanningCycleTests(unittest.TestCase):
             self.runner.plan()
         self.assertEqual(self.runner.state['plan_selection']['sha256'],controller.digest(paths[review_cycle.MODELS[1]]))
         self.assertEqual(self.runner.state['status'],'planned')
+        self.assertEqual(reviewed_after_peer, ['Missing behavior'])
