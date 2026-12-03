@@ -5,7 +5,7 @@ import subprocess
 from controller import save
 
 
-def validate(brief):
+def validate(brief, *, git_required=True):
     fields = {'project', 'title', 'description', 'criteria', 'constraints', 'references', 'attachments'}
     if not isinstance(brief, dict) or set(brief) != fields:
         raise ValueError('Неполная постановка задачи.')
@@ -25,6 +25,8 @@ def validate(brief):
         total += len(item['text'].encode('utf-8'))
     if total > 100000:
         raise ValueError('Общий размер текстовых вложений не должен превышать 100 КБ.')
+    if not git_required:
+        return brief
     project = Path(brief['project']).expanduser()
     if not project.is_absolute() or not project.is_dir():
         raise ValueError('Укажите полный путь к существующему Git-проекту на сервере.')

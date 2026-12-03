@@ -777,5 +777,12 @@ function renderHealth(health){
     }
   }
 }
-refresh();fetchHealth();setInterval(()=>{if(!document.hidden){refresh();fetchHealth();}},3000);
+async function openPanel() {
+  const selected = new URLSearchParams(location.search).get('run');
+  if (selected) {
+    try { await api('/api/select',{key:selected}); } catch(error) { toast(error.message); return; }
+  }
+  refresh();fetchHealth();setInterval(()=>{if(!document.hidden){refresh();fetchHealth();}},3000);
+}
+openPanel();
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh();});

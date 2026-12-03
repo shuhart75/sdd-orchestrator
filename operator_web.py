@@ -10,7 +10,7 @@ import re
 import secrets
 import threading
 import hashlib
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import operator_questions as questions
 import operator_view
@@ -43,6 +43,8 @@ class OperatorServer(ThreadingHTTPServer):
         self.actions = Actions(app_root()/'operator-control', scope=self.process_scope)
         # Reopening a server must not select an old wizard result over --config.
         self.adopted = {op['id'] for op in self.actions.operations() if op.get('config')}
+        from operator_workspace import Workspace
+        self.workspace = Workspace(self, app_root()/'operator-control')
         self.token = secrets.token_urlsafe(32)
         try:
             super().__init__(('127.0.0.1', port), Handler)
@@ -101,7 +103,7 @@ class OperatorServer(ThreadingHTTPServer):
         import operator_control
         operations = self.actions.operations()
         for op in reversed(operations):
-            if op['action'] == 'new' and op.get('config') and op['id'] not in self.adopted:
+            if op['action'] == 'new' and not op.get('workspace') and op.get('config') and op['id'] not in self.adopted:
                 path = Path(op['config'])
                 if path.is_file() and (path.parent/'state.json').is_file():
                     self.config, self.root = path.resolve(), path.resolve().parent
@@ -210,7 +212,15 @@ class Handler(BaseHTTPRequestHandler):
         if not self.authorized(api=path.startswith('/api/')):
             return
         try:
-            if path == '/api/state':
+            if path == '/api/workspace':
+                selected = parse_qs(urlsplit(self.path).query).get('task', [None])[0]
+                with self.server.state_lock:
+                    self.json(200, self.server.workspace.view(selected, parse_qs(urlsplit(self.path).query).get('project', [None])[0]))
+            elif path == '/api/folders':
+                from operator_workspace import folders
+                parent = parse_qs(urlsplit(self.path).query).get('parent', [None])[0]
+                self.json(200, folders(parent))
+            elif path == '/api/state':
                 with self.server.state_lock:
                     self.json(200, self.server.view())
             elif path == '/api/health':
@@ -316,7 +326,10 @@ class Handler(BaseHTTPRequestHandler):
                     content = stream.read(65536).decode('utf-8', errors='replace')
                 self.json(200, {'text': content, 'truncated': size > 65536})
             else:
-                static = {'/': ('index.html', 'text/html; charset=utf-8'),
+                static = {'/': ('projects.html', 'text/html; charset=utf-8'),
+                          '/projects.js': ('projects.js', 'text/javascript; charset=utf-8'),
+                          '/projects.css': ('projects.css', 'text/css; charset=utf-8'),
+                          '/operator': ('index.html', 'text/html; charset=utf-8'),
                           '/app.js': ('app.js', 'text/javascript; charset=utf-8'),
                           '/style.css': ('style.css', 'text/css; charset=utf-8'),
                           '/dashboard': ('dashboard.html', 'text/html; charset=utf-8'),
@@ -335,7 +348,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.authorized(api=True, mutation=True):
             return
-        if self.path not in ('/api/answers', '/api/actions', '/api/wizard/reply', '/api/wizard/cancel', '/api/select', '/api/messages'):
+        if self.path not in ('/api/workspace', '/api/answers', '/api/actions', '/api/wizard/reply', '/api/wizard/cancel', '/api/select', '/api/messages'):
             self.json(404, {'error': 'Команда не поддерживается.'})
             return
         try:
@@ -350,7 +363,9 @@ class Handler(BaseHTTPRequestHandler):
             with self.server.state_lock:
                 if self.path != '/api/answers':
                     try:
-                        if self.path == '/api/messages':
+                        if self.path == '/api/workspace':
+                            result = self.server.workspace.command(payload)
+                        elif self.path == '/api/messages':
                             if not self.server.config or self.headers.get('X-Operator-Run') != self.server.run_key():
                                 raise ValueError('Выбранный запуск изменился. Сообщение осталось в форме.')
                             from operator_dialogue import submit

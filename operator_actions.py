@@ -37,7 +37,7 @@ class Actions:
             raise ValueError('Некорректный каталог операции.')
         return folder
 
-    def operations(self):
+    def operations(self, *, history=False):
         self.children = [p for p in self.children if p.poll() is None]
         result = []
         for folder in sorted(self.folder.iterdir(), key=lambda p: p.name):
@@ -53,38 +53,43 @@ class Actions:
                                      'error': 'Процесс операции завершился без квитанции. Проверьте состояние запуска перед повтором.'}
                     except BlockingIOError:
                         pass
-                result.append({**state, 'id': folder.name, 'action': request['action'],
+                result.append({**state, **({'workspace': request['workspace']} if 'workspace' in request else {}), 'id': folder.name, 'action': request['action'],
                                'created_at': request['created_at'], 'config': state.get('config', request.get('config'))})
             except (OSError, ValueError, KeyError):
                 continue
         ordered = sorted(result, key=lambda x: x['created_at'], reverse=True)
-        return [op for i, op in enumerate(ordered) if i < 30 or op['status'] in ('queued', 'running', 'waiting')]
+        return [op for i, op in enumerate(ordered) if history or i < 30 or op['status'] in ('queued', 'running', 'waiting')]
 
-    def submit(self, config, payload):
+    def submit(self, config, payload, *, workspace=None, chat_context=None):
         if (not isinstance(payload, dict) or set(payload) not in ({'id', 'action', 'revision'}, {'id', 'action', 'revision', 'brief'})
-                or payload.get('action') not in ACTIONS):
+                or (payload.get('action') not in ACTIONS and not (workspace and payload.get('action') == 'chat'))):
             raise ValueError('Некорректное действие.')
         folder = self.path(payload['id'])
         with FileLock(self.folder/'submit.lock'):
             if (folder/'request.json').exists():
                 previous = read(folder/'request.json')
-                if previous['intent'] != payload:
+                if previous['intent'] != payload or previous.get('workspace') != workspace:
                     raise ValueError('Идентификатор уже относится к другой операции.')
                 return {'id': folder.name, 'accepted': True}
+            if payload.get('action') == 'chat' and (not workspace or 'brief' in payload or not chat_context):
+                raise ValueError('Укажите контекст диалога.')
             if 'brief' in payload:
                 if payload['action'] != 'new':
                     raise ValueError('Постановка разрешена только для новой работы.')
                 from operator_task import validate
-                validate(payload['brief'])
+                validate(payload['brief'], git_required=not workspace or workspace['source_mode'] == 'git')
             if payload['revision'] != revision(config):
                 raise ValueError('Выбранный запуск или контроллер изменился. Обновите страницу.')
             action = payload['action']
             current = operator_control.status(config.parent) if config else {'active': False, 'controllable': False}
-            if action != 'new' and config is None:
+            if action not in ('new', 'chat') and config is None:
                 raise ValueError('Сначала выберите или создайте запуск.')
             # A stop/diagnostic may run while the lifecycle worker is executing SDD.
             busy = [op for op in self.operations() if op['status'] in ('queued', 'running', 'waiting')
                     and op['action'] in ('new', 'resume', 'restart', 'export')]
+            if workspace:
+                busy = [op for op in busy if (op.get('workspace') or {}).get('task') == workspace['task']
+                        or (config and op.get('config') == str(config))]
             if action in ('new', 'resume', 'export') and (current['active'] or busy):
                 raise ValueError('Уже выполняется запуск или мастер. Завершите текущую операцию.')
             if action == 'restart' and (not current['controllable'] or any(op.get('phase') != 'execution' for op in busy)):
@@ -96,7 +101,11 @@ class Actions:
             request = {'intent': payload, 'action': action, 'created_at': time.time(),
                        'config': str(config) if config else None, 'config_sha256': digest(config) if config else None,
                        'instance': current.get('instance')}
-            folder.mkdir(mode=0o700)
+            if workspace:
+                request['workspace'] = workspace
+            if chat_context is not None:
+                request['chat_context'] = chat_context
+            folder.mkdir(mode=0o700, exist_ok=True)
             save(folder/'request.json', request)
             if action == 'stop':
                 try:
