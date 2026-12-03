@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Проекты · SDD Orchestrator</title>
+<style>
+:root { font: 16px/1.5 Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color:#192e30; background:#f7f8f5; }
+* { box-sizing:border-box; }
+body { margin:0; }
+button, input, select, textarea { font:inherit; color:inherit; }
+button { cursor:pointer; background:white; border:1px solid #ccd6cf; border-radius:8px; padding:8px 14px; text-align:left; }
+button:hover { background:#edf4ee; }
+:focus-visible { outline:3px solid #397f91; outline-offset:3px; }
+.shell { min-height:100vh; display:grid; grid-template-columns:minmax(220px, 19vw) 1fr; }
+aside { background:#183b37; color:#eef7ee; padding:28px 16px; }
+.brand { display:flex; align-items:center; gap:10px; font-size:18px; letter-spacing:-.4px; margin:0 8px 34px; }
+.mark { display:grid; grid-template-columns:8px 8px; gap:3px; transform:rotate(-8deg); }
+.mark i { height:8px; background:#bfe2bf; border-radius:2px; }
+.mark i:last-child { opacity:.45; }
+aside h2 { color:#b5ccc1; margin-left:8px; }
+aside button { display:block; width:100%; color:inherit; border:1px solid transparent; background:transparent; margin-bottom:4px; }
+aside button:hover, aside button[aria-current=true] { background:#2b514a; }
+#add { color:#c5ded0; }
+main { width:100%; max-width:1080px; padding:30px clamp(18px,5vw,76px) 60px; margin:auto; margin-top:0; min-width:0; overflow-wrap:anywhere; }
+header, .row { display:flex; align-items:center; justify-content:space-between; gap:14px; flex-wrap:wrap; }
+header { border-bottom:1px solid #d6ded6; padding-bottom:16px; margin-bottom:32px; }
+h1 { font-size:clamp(29px, 3.6vw, 48px); line-height:1.12; letter-spacing:-.045em; margin:10px 0 12px; }
+h2 { font-size:17px; margin:0 0 12px; }
+p { margin:8px 0; }
+.muted, small { color:#52665d; }
+.link { border:0; background:transparent; padding:5px 0; text-decoration:underline; text-underline-offset:3px; }
+section { margin-top:26px; }
+.panel, .task { background:#fff; border:1px solid #d4ddd5; border-radius:13px; padding:18px 22px; }
+.task { display:block; width:100%; margin-bottom:9px; }
+.task strong { display:block; font-size:18px; }
+.pill { display:inline-block; border-radius:20px; font-weight:600; font-size:13px; padding:4px 10px; background:#e5eee8; color:#295949; }
+.pill.wait { color:#75480c; background:#fff0cd; }
+.primary { background:#21594b; border-color:#21594b; color:white; }
+.primary:hover { background:#194839; }
+.focus { background:#edf3eb; border-left:4px solid #598466; }
+.focus.wait { background:#fff5df; border-left-color:#c58c33; }
+.focus p { margin-top:0; }
+.chat { border-top:1px solid #d6ded6; padding-top:18px; }
+.message { margin:10px 0; max-width:90%; white-space:pre-wrap; }
+.mine { background:#e8eee9; margin-left:auto; width:fit-content; padding:8px 14px; border-radius:12px; }
+.message small { display:block; font-weight:650; }
+textarea,input,select { border:1px solid #b8c6be; border-radius:7px; padding:10px; width:100%; background:white; }
+textarea { display:block; resize:vertical; min-height:70px; margin:6px 0 10px; }
+label { display:block; margin:12px 0 5px; font-weight:600; }
+dialog { width:min(480px, 94vw); border:1px solid #ccd6cf; border-radius:15px; padding:22px; }
+dialog::backdrop { background:#112c2990; }
+ol { padding-left:22px; }
+li + li { margin-top:6px; }
+[hidden] { display:none !important; }
+@media(max-width:720px) {
+.shell { display:block; } aside { padding:10px 16px; } .brand { margin:4px 0 8px; }
+aside h2 { display:none; } nav { display:flex; overflow:auto; gap:6px; }
+aside button { white-space:nowrap; width:auto; padding:7px 9px; } main { padding-top:18px; }
+header { margin-bottom:18px; } .panel,.task { padding:16px; }
+}
+</style>
+<div class="shell">
+<aside><strong class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>SDD Orchestrator</strong><h2>Проекты</h2><nav aria-label="Проекты" id="projects"></nav></aside>
+<main>
+<header><div id="breadcrumb"></div><small>Прототип · демоданные</small></header>
+<div id="view"></div>
+<section class="chat"><h2 id="chatTitle"></h2><div id="messages" role="log"></div>
+<form id="composer"><label for="entry" id="entryLabel"></label><textarea id="entry" required></textarea><button class="primary">Отправить</button></form></section>
+<p role="status" id="notice"></p>
+</main></div>
+<dialog id="creator"><form id="projectForm"><h2>Новый проект</h2>
+<label for="name">Название</label><input id="name" required maxlength="100">
+<label for="kind">Тип проекта</label><select id="kind"><option>Разработка</option><option>Общий</option></select>
+<label for="source" id="sourceLabel">Репозиторий или локальная Git-папка</label><input id="source" required>
+<p class="muted" id="kindHint"></p>
+<div class="row"><button type="button" id="cancel">Отмена</button><button class="primary">Создать проект</button></div>
+</form></dialog>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const storageKey = 'sdd.project-workspace.preview.v1';
+const labels = {plan:'Требуется решение', running:'В работе', checking:'Проверка на стенде', done:'Завершено', paused:'Приостановлено'};
+function task(id, name, stage, plan, detail) {
+  return {id, name, stage, plan, detail, messages:[], draft:''};
+}
+const registry = task('registry','Обновить реестр симуляций','plan',[
+  'Применить корпоративные компоненты таблицы и фильтров.',
+  'Проверить фильтрацию и переход из реестра в карточку.',
+  'Сравнить экраны до и после, включая узкое окно.'
+], 'Готов план из трёх шагов. Для начала работы нужно ваше решение.');
+const card = task('card','Исправить действия в карточке','checking',[
+  'Исправить размещение кнопок.', 'Пройти сценарий с клавиатуры и на узком экране.'
+], 'Исполнитель исправил размещение кнопок. Сейчас браузер проверяет, доступны ли действия в узком окне.');
+registry.messages.push({who:'Вы', text:'Приведи реестр симуляций к корпоративному стандарту. Сохрани фильтры и переход в карточку.'});
+card.messages.push({who:'Вы', text:'Проверь, что на узком экране видны все действия карточки.'});
+const initial = {projectId:'sim', taskId:null, projects:[
+  {id:'sim', name:'Модульные симуляции', kind:'Разработка', source:'simulations · принятая редакция 4', tasks:[registry,card], messages:[], draft:''},
+  {id:'docs', name:'Материалы проекта', kind:'Общий', source:'~/Documents/materials', tasks:[], messages:[], draft:''}
+]};
+let state = initial;
+try { state = JSON.parse(localStorage.getItem(storageKey)) || initial; } catch {}
+const project = () => state.projects.find(p => p.id === state.projectId);
+const current = () => project().tasks.find(t => t.id === state.taskId);
+const scope = () => current() || project();
+function save() {
+  try { localStorage.setItem(storageKey, JSON.stringify(state)); }
+  catch { $('notice').textContent = 'Браузер не разрешил сохранить изменения на этом устройстве.'; }
+}
+function element(tag, text, cls) {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  if (cls) node.className = cls;
+  return node;
+}
+function button(text, action, cls) {
+  const node = element('button',text,cls);
+  node.type = 'button';
+  node.onclick = action;
+  return node;
+}
+function select(projectId, taskId = null) {
+  state.projectId = projectId;
+  state.taskId = taskId;
+  save(); render(); window.scrollTo(0,0);
+  $('heading').focus({preventScroll:true});
+}
+function status(t) { return element('span',labels[t.stage],'pill' + (t.stage === 'plan' ? ' wait' : '')); }
+function openTask(t) { select(project().id, t.id); }
+function panel(title, body, waiting = false) {
+  const box = element('div','','panel focus' + (waiting ? ' wait' : ''));
+  box.append(element('h2',title),element('p',body));
+  return box;
+}
+function overview(p, view) {
+  const pending = p.tasks.filter(t => t.stage === 'plan');
+  const focus = pending.length ? panel('Нужно ваше решение','План готов к утверждению.',true)
+    : panel('Решений от вас не требуется',p.tasks.length ? 'Ход работы виден в каждом поручении.' : 'Опишите первое поручение в диалоге проекта.');
+  for (const t of pending) focus.append(button('Открыть план · ' + t.name, () => openTask(t)));
+  view.append(focus);
+  if (!p.tasks.length) return;
+  const list = element('section','');
+  list.append(element('h2','Поручения · ' + p.tasks.length));
+  for (const t of p.tasks) {
+    const row = button('', () => openTask(t), 'task');
+    const top = element('span','','row');
+    top.append(element('strong',t.name),status(t));
+    row.append(top,element('span',t.detail,'muted')); list.append(row);
+  }
+  view.append(list);
+}
+function transcript(who,text) { scope().messages.push({who,text}); }
+function approve(t) {
+  t.stage = 'running';
+  t.detail = 'План утверждён. Исполнитель приступил к первому шагу.';
+  transcript('Агент',t.detail);
+}
+function taskView(t, view) {
+  const focus = panel(labels[t.stage],t.detail,t.stage === 'plan');
+  view.append(focus);
+  const plan = element('section','','panel'), steps = element('ol','');
+  plan.append(element('h2','План поручения'));
+  t.plan.forEach(step => steps.append(element('li',step)));
+  plan.append(steps);
+  if (t.stage === 'plan') plan.append(button('Утвердить план',() => {
+    transcript('Вы','Утвердить план'); approve(t); save(); render();
+  },'primary'));
+  if (t.stage === 'checking') focus.append(button('Показать завершение проверки в демо',() => {
+    t.stage = 'done'; t.detail = 'Проверка завершена. Обе кнопки доступны в узком окне и с клавиатуры.';
+    transcript('Агент',t.detail); save(); render();
+  }));
+  if (t.stage === 'done') {
+    const result = element('details','');
+    result.append(element('summary','Открыть результат проверки'),element('p','Демоотчёт. При ширине 390 px действия помещаются в карточке. Клавишей Tab можно выбрать каждую кнопку.'));
+    focus.append(result);
+  }
+  view.append(plan);
+}
+function render() {
+  const p = project(), t = current();
+  const nav = $('projects');
+  nav.replaceChildren();
+  for (const each of state.projects) {
+    const link = button(each.name,() => select(each.id));
+    link.setAttribute('aria-current', String(each.id === p.id)); nav.append(link);
+  }
+  nav.append(button('+ Создать проект',() => $('creator').showModal()));
+  $('breadcrumb').replaceChildren(t ? button('‹ ' + p.name,() => select(p.id),'link') : element('span','Рабочее пространство'));
+  const view = $('view'), heading = element('h1',t ? t.name : p.name);
+  heading.tabIndex = -1; heading.id = 'heading';
+  view.replaceChildren(element('small',t ? 'Поручение · ' + p.name : 'Проект · ' + p.kind),heading);
+  const source = element('p',p.source,'muted'); view.append(source);
+  const block = element('section','');
+  if (t) taskView(t,block); else overview(p,block);
+  view.append(block);
+  $('chatTitle').textContent = t ? 'Диалог поручения' : 'Диалог проекта';
+  $('entryLabel').textContent = t ? 'Сообщение по поручению «' + t.name + '»' : 'Сообщение проекту «' + p.name + '»';
+  $('entry').placeholder = t ? 'Например, «Что сейчас происходит?»' : 'Опишите новое поручение или спросите, где нужен ответ';
+  $('entry').value = scope().draft;
+  $('messages').replaceChildren();
+  for (const msg of scope().messages) {
+    const line = element('div','','message' + (msg.who === 'Вы' ? ' mine' : ''));
+    line.append(element('small',msg.who),element('span',msg.text)); $('messages').append(line);
+  }
+}
+function newTask(p, text) {
+  const t = task(crypto.randomUUID(),text.slice(0,85),'plan',
+    [text, p.kind === 'Общий' ? 'Сверить результат с постановкой и правилами папки.' : 'Проверить изменение в отдельной рабочей копии.'],
+    'Подготовлен демонстрационный план. Вы можете его уточнить или утвердить.');
+  t.messages.push({who:'Вы',text});
+  p.tasks.unshift(t); transcript('Агент','Создано поручение «' + t.name + '».');
+  state.taskId = t.id;
+}
+function reply(text) {
+  const p = project(), t = current();
+  const phrase = text.toLowerCase().replace(/[.!?]+$/,'').trim();
+  const question = text.endsWith('?') || /^(что|где|почему|как|какие|покажи|расскажи)(?:\s|$)/u.test(phrase);
+  if (!t) {
+    if (question) {
+      const pending = p.tasks.filter(item => item.stage === 'plan').map(item => item.name);
+      transcript('Агент',pending.length ? 'Ждут утверждения плана: ' + pending.join(', ') + '.' : 'Сейчас открытых вопросов нет.');
+    } else newTask(p,text);
+  } else if (t.stage === 'plan' && ['утвердить план','утверждаю','утверждаю план','начинай','план устраивает, начинай'].includes(phrase)) {
+    approve(t);
+  } else if (t.stage === 'plan' && /^(добавь|учти|включи|проверь) /.test(phrase)) {
+    t.plan.push(text); t.detail = 'План обновлён и ждёт утверждения.'; transcript('Агент',t.detail);
+  } else if (['останови','приостанови'].includes(phrase) && ['checking','running'].includes(t.stage)) {
+    t.previous = {stage:t.stage, detail:t.detail}; t.stage = 'paused'; t.detail = 'Поручение приостановлено. Для возобновления напишите «Продолжай».';
+    transcript('Агент',t.detail);
+  } else if (t.stage === 'paused' && phrase === 'продолжай') {
+    Object.assign(t,t.previous); delete t.previous; transcript('Агент',t.detail);
+  } else if (question) transcript('Агент',t.detail);
+  else transcript('Агент','Сообщение сохранено. В прототипе можно спросить о статусе, уточнить или утвердить план, приостановить или продолжить выполнение.');
+}
+$('entry').oninput = () => { scope().draft = $('entry').value; save(); };
+$('composer').onsubmit = event => {
+  event.preventDefault();
+  const text = $('entry').value.trim();
+  if (!text) return;
+  scope().draft = ''; transcript('Вы',text); reply(text); save(); render();
+};
+$('kind').onchange = () => {
+  const dev = $('kind').value === 'Разработка';
+  $('sourceLabel').textContent = dev ? 'Репозиторий или локальная Git-папка' : 'Папка проекта';
+  $('kindHint').textContent = dev ? 'У каждого поручения будет своя рабочая копия.' : 'Агенты учитывают правила выбранной папки и её подкаталогов.';
+};
+$('kind').onchange();
+$('cancel').onclick = () => $('creator').close();
+$('projectForm').onsubmit = event => {
+  event.preventDefault();
+  const name = $('name').value.trim(), source = $('source').value.trim();
+  if (!name || !source) return;
+  const id = crypto.randomUUID();
+  state.projects.push({id,name,source,kind:$('kind').value,tasks:[],messages:[],draft:''});
+  $('creator').close(); $('projectForm').reset(); $('kind').onchange(); select(id);
+};
+render();
+</script>
+</html>
