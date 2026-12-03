@@ -1,5 +1,7 @@
 from pathlib import Path
 import tempfile
+import json
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -82,6 +84,31 @@ class AssignmentObserverTests(unittest.TestCase):
         self.assertEqual(next(iter(browser_signals(value).values()))['status'],'attention')
         value['history'].append(failure(4,'c'))
         self.assertEqual(browser_signals(value),{})
+
+    def test_scan_reports_health_and_scopes_diagnostic_errors(self):
+        from compact_diagnostics import HEADER, section
+        path = self.root/'diagnostics'/'latest-diagnostics.txt'
+        path.parent.mkdir()
+        def report(run, error):
+            summary = dict(run=run,error=error,created_at='2026-12-03T08:00:00+00:00')
+            path.write_text(HEADER + section('summary.json',json.dumps(summary)),encoding='utf-8')
+        key = self.t['id']
+        self.assertEqual(self.monitor.health(key)['status'],'pending')
+        report('another-run','foreign')
+        self.assertEqual(self.scan(),[])
+        report(self.root.name,'verification failed')
+        self.assertEqual(self.scan()[0]['detail'],'verification failed')
+        health = self.monitor.health(key)
+        self.assertEqual(health['status'],'active')
+        self.assertEqual(health['diagnostics']['report']['run'],self.root.name)
+        with patch('assignment_observer.time.time',return_value=time.time()+60):
+            self.assertEqual(self.monitor.health(key)['status'],'stale')
+        with patch.object(self.monitor,'observations',side_effect=ValueError('unreadable')):
+            with self.assertLogs('assignment_observer',level='ERROR'):
+                self.scan()
+        self.assertEqual(self.monitor.health(key)['status'],'error')
+        self.scan()
+        self.assertEqual(self.monitor.health(key)['status'],'active')
 
     def test_background_thread_runs_without_web_request(self):
         self.runtime.return_value = False

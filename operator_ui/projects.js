@@ -72,7 +72,11 @@ async function refresh() {
     const signature = JSON.stringify(data, (k,v) => k === 'projected_at' ? undefined : v);
     if (signature !== rendered) { render(); rendered = signature; }
   } catch(error) {
-    if (scope === generation) notice(error.message + ' Данные на экране могли устареть.');
+    if (scope === generation) {
+      notice(error.message + ' Данные на экране могли устареть.');
+      if ($('monitorTitle')) $('monitorTitle').textContent = 'Фоновый наблюдатель · нет свежих данных';
+      rendered = '';
+    }
   }
 }
 async function command(action, extra={}, id) {
@@ -152,7 +156,24 @@ function drawSignals(container, signals) {
   }
   if (archive.children.length>1) container.append(archive);
 }
+function monitorSummary(d) {
+  const panel = node('div','','panel');
+  const monitor = d.monitor || {};
+  const statuses = {active:'наблюдает', pending:'ожидает первой проверки', stale:'давно не обновлялся', error:'проверка не удалась'};
+  const title=node('strong','Фоновый наблюдатель · '+(statuses[monitor.status] || 'нет данных'));
+  title.id='monitorTitle'; panel.append(title);
+  if (monitor.checked_at) panel.append(node('small','Последняя успешная проверка поручения · '+reportDate({created_at:monitor.checked_at}),'step-count'));
+  const diagnostic = monitor.diagnostics || {};
+  const report = diagnostic.report;
+  let summary = report ? 'Диагностика от '+reportDate({created_at:report.at})+' · '+(report.problem || 'ошибка в сводке не указана')
+                       : 'Диагностический отчёт пока не проверен';
+  if (['queued','running'].includes(diagnostic.collection)) summary += ' · идёт сбор нового отчёта';
+  if (diagnostic.issue) summary += ' · '+diagnostic.issue;
+  panel.append(node('small',summary,'step-count'));
+  return panel;
+}
 function drawDetail(container,d) {
+  container.append(monitorSummary(d));
   drawSignals(container,d.signals || []);
   const active = d.operations.filter(o=>['waiting','running','queued'].includes(o.status));
   for (const op of active) {

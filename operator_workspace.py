@@ -254,6 +254,7 @@ class Workspace:
             signals = sorted(self.monitor.signals(t['id']).values(),key=lambda item:item['updated_at'],reverse=True)
             if selected == t['id']:
                 detail['signals'] = signals
+                detail['monitor'] = self.monitor.health(t['id'])
             attention = [item['title'] for item in signals if item['status'] == 'attention']
             rows.append(dict(attention=attention,id=t['id'], project=t['project'], name=t['name'], status=status,
                              accepted=accepted, total=len(units), parent=t.get('parent'),

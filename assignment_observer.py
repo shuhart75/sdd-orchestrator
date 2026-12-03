@@ -8,6 +8,7 @@ import time
 from check_progress import fingerprint
 from controller import read, save
 from platform_support import FileLock
+import observer_diagnostics
 import operator_control
 import operator_questions
 
@@ -190,13 +191,20 @@ class Monitor:
             with FileLock(self.directory/'poll.lock'):
                 ops = self.workspace.server.actions.operations(history=True)
                 _, tasks = self.workspace.catalog(ops)
+                path = self.directory/'monitor-status.json'
+                status = read(path) if path.exists() else {}
                 for task in tasks.values():
                     if self.stop.is_set():
                         break
                     try:
-                        self.update(task)
+                        previous = status.get(task['id'],{})
+                        diagnostics = observer_diagnostics.latest(task,self,previous.get('diagnostics',{}))
+                        self.update(task, diagnostics)
+                        status[task['id']] = dict(checked_at=time.time(), diagnostics=diagnostics)
                     except (OSError,ValueError,KeyError,TypeError):
+                        status.setdefault(task['id'],{})['failed_at'] = time.time()
                         logging.getLogger(__name__).exception('Assignment observation unavailable for %s', task['id'])
+                save(path,status)
         except BlockingIOError:
             pass  # A second local web server already owns this observation pass.
 
@@ -204,10 +212,38 @@ class Monitor:
         path = self.directory/(key+'.json')
         return read(path) if path.is_file() else {}
 
-    def update(self, task):
+    def health(self, key):
+        path = self.directory/'monitor-status.json'
+        record = read(path).get(key,{}) if path.is_file() else {}
+        checked = record.get('checked_at')
+        if record.get('failed_at'):
+            status = 'error'
+        elif not checked:
+            status = 'pending'
+        elif time.time() - checked > 3 * INTERVAL:
+            status = 'stale'
+        else:
+            status = 'active'
+        return {**record, 'status':status}
+
+    def update(self, task, diagnostics):
         key = task['id']
         previous = self.signals(key)
         facts = self.observations(task,previous)
+        report = diagnostics.get('report') or {}
+        issue = diagnostics.get('issue')
+        if issue:
+            facts['diagnostics-collection'] = signal('diagnostics',ATTENTION,'Проблема со сбором диагностики',issue,None)
+        elif diagnostics.get('collection') == 'succeeded':
+            facts['diagnostics-collection'] = signal('diagnostics',CLOSED,'Сбор диагностики','Отчёт собран и прочитан.',None)
+        if report:
+            problem = report.get('problem')
+            confirmed_ready = task['config'] and self.workspace.ready(Path(task['config']).parent,read(Path(task['config']).parent/'state.json'))
+            if problem and not confirmed_ready:
+                facts['diagnostics-report'] = signal('diagnostics',ATTENTION,'Ошибка в последней диагностике',problem,report['at'])
+            else:
+                reason = 'Результат принят.' if confirmed_ready else 'В более свежем отчёте эта ошибка не указана.'
+                facts['diagnostics-report'] = signal('diagnostics',CLOSED,'Последняя диагностика',reason,report['at'])
         for identity, old in previous.items():
             if old['kind'] == 'decision' and identity not in facts and old['status'] != CLOSED:
                 facts[identity] = signal('decision',CLOSED,old['title'],'Вопрос больше не ожидает ответа.',None)
