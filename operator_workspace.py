@@ -123,6 +123,8 @@ class Workspace:
     def __init__(self, server, root):
         self.server = server
         self.projects_file = root/'projects.json'
+        from assignment_observer import Monitor
+        self.monitor = Monitor(self)
 
     def registered(self):
         return read(self.projects_file) if self.projects_file.exists() else {}
@@ -249,7 +251,11 @@ class Workspace:
             status = 'waiting' if needs_answer else t['status']
             if root and not needs_answer and status == 'running' and not operator_control.active(root):
                 status = 'interrupted'
-            rows.append(dict(id=t['id'], project=t['project'], name=t['name'], status=status,
+            signals = sorted(self.monitor.signals(t['id']).values(),key=lambda item:item['updated_at'],reverse=True)
+            if selected == t['id']:
+                detail['signals'] = signals
+            attention = [item['title'] for item in signals if item['status'] == 'attention']
+            rows.append(dict(attention=attention,id=t['id'], project=t['project'], name=t['name'], status=status,
                              accepted=accepted, total=len(units), parent=t.get('parent'),
                              ready=self.ready(root,state) if root else False))
         chats = []

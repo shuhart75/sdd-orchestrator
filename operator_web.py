@@ -68,6 +68,13 @@ class OperatorServer(ThreadingHTTPServer):
         self.log_handler.setFormatter(logging.Formatter('%(asctime)s %(message)s'))
         self.logger.addHandler(self.log_handler)
 
+    def serve_forever(self, poll_interval=.5):
+        self.workspace.monitor.thread.start()
+        try:
+            super().serve_forever(poll_interval)
+        finally:
+            self.workspace.monitor.close()
+
     def server_close(self):
         super().server_close()
         self.process_scope.close()

@@ -1046,6 +1046,8 @@ def _execute_task_once(runner, task, record):
                           'result': 'pending', 'attempt': value['attempts']}
             if value['stage'] == 'adjudicate' and value.get('review_resolution'):
                 correction['dispute_id'] = value['review_resolution'].get('active_id')
+            if isinstance(detail, dict) and detail.get('missing_reasons'):
+                correction['checked_input'] = value.get('checks_binding', {}).get('workspace_snapshot_sha256')
             correction['sha256'] = fingerprint(correction)
             value['history'].append(correction)
             incident = recovery_incidents.begin(runner.root, scope=scope, task_id=task['id'],
