@@ -1,0 +1,325 @@
+'use strict';
+const $ = id => document.getElementById(id);
+const fragment = new URLSearchParams(location.hash.slice(1));
+if (fragment.has('token')) {
+  sessionStorage.setItem('operator-token', fragment.get('token'));
+  history.replaceState(null, '', location.pathname + location.search);
+}
+const params = new URLSearchParams(location.search);
+let project = params.get('project'), task = params.get('task');
+let model, generation = 0, polling = false, busy = false, rendered = '', folder = '', pickerPath = '';
+const labels = {waiting:'Нужен ответ', queued:'В очереди', running:'В работе', initialized:'Подготовка',
+  planning:'Планирование', blocked:'Заблокировано', failed:'Ошибка', interrupted:'Остановлено',
+  stopped:'Остановлено', complete:'Завершено', pending:'Ожидает', done:'Принято', succeeded:'Операция завершена'};
+const actionNames = {new:'Создать поручение', message:'Передать уточнение', stop:'Остановить', resume:'Продолжить',
+  diagnostics:'Снять диагностику', export:'Экспортировать результат'};
+const uuid = () => crypto.randomUUID().replaceAll('-','');
+function node(tag,text,cls) {
+  const el = document.createElement(tag);
+  if (text != null) el.textContent = text;
+  if (cls) el.className = cls;
+  return el;
+}
+function button(label, callback, cls) {
+  const b = node('button',label,cls);
+  b.type = 'button';
+  b.onclick = async () => {
+    b.disabled = true;
+    try { await callback(); } catch(error) { notice(error.message); } finally { b.disabled = false; }
+  };
+  return b;
+}
+function notice(message) { $('notice').textContent = message; }
+async function api(path, payload) {
+  const options = {headers:{Authorization:'Bearer ' + sessionStorage.getItem('operator-token')}, cache:'no-store'};
+  if (payload) {
+    options.method = 'POST';
+    options.headers['Content-Type'] = 'application/json';
+    options.body = JSON.stringify(payload);
+  }
+  const response = await fetch(path,options);
+  const data = await response.json();
+  if (!response.ok) throw Error(data.error || 'Запрос не выполнен.');
+  return data;
+}
+function draftKey() { return 'sdd-draft:' + project + '/' + (task || 'project'); }
+function navigate(p,t=null) {
+  generation++; project=p; task=t; model=null; rendered='';
+  const query = new URLSearchParams();
+  if (p) query.set('project',p);
+  if (t) query.set('task',t);
+  history.replaceState(null,'','/?' + query);
+  $('entry').value = sessionStorage.getItem(draftKey()) || '';
+  toggleChat(false); notice(''); $('view').replaceChildren(); $('messages').replaceChildren();
+  $('composer').hidden = true;
+  document.querySelector('main').scrollTop = 0;
+  return refresh();
+}
+async function refresh() {
+  const scope = ++generation;
+  try {
+    const query = new URLSearchParams();
+    if (project) query.set('project',project);
+    if (task) query.set('task',task);
+    const data = await api('/api/workspace?' + query);
+    if (scope !== generation) return;
+    if (!project && data.projects.length) {
+      const preferred = data.tasks.find(t => t.id === data.selected);
+      return navigate(preferred?.project || data.projects[0].id, preferred?.id);
+    }
+    model = data;
+    const signature = JSON.stringify(data, (k,v) => k === 'projected_at' ? undefined : v);
+    if (signature !== rendered) { render(); rendered = signature; }
+  } catch(error) {
+    if (scope === generation) notice(error.message + ' Данные на экране могли устареть.');
+  }
+}
+async function command(action, extra={}, id) {
+  if (busy) return;
+  const target = {project, task};
+  const payload = {...target, action, ...extra};
+  if (action === 'new' && !$('baseChoice').hidden) payload.base = $('base').value || null;
+  const signature = JSON.stringify(payload);
+  let pending = JSON.parse(sessionStorage.getItem('workspace-command') || 'null');
+  if (!pending || pending.signature !== signature) {
+    pending = {id:id || uuid(),signature};
+    sessionStorage.setItem('workspace-command',JSON.stringify(pending));
+  }
+  busy = true;
+  try {
+    const receipt = await api('/api/workspace',{...payload,id:pending.id});
+    sessionStorage.removeItem('workspace-command');
+    if (project === target.project && task === target.task) {
+      if (receipt.task) await navigate(project,receipt.task);
+      else if (receipt.project) await navigate(receipt.project);
+      else await refresh();
+    }
+    return receipt;
+  } finally { busy = false; }
+}
+function toggleChat(open) {
+  document.querySelector('.shell').classList.toggle('chat-open',open);
+  $('chatToggle').setAttribute('aria-expanded',String(open));
+  $('chatToggle').textContent = open ? 'К работе' : 'Диалог';
+}
+$('chatToggle').onclick = () => toggleChat($('chatToggle').getAttribute('aria-expanded') === 'false');
+function toolsBox() { return node('div','','tools'); }
+function taskCard(t) {
+  const row = button('',()=>navigate(t.project,t.id),'task');
+  row.append(node('strong',t.name),node('span',labels[t.status] || t.status,'pill' + (t.status === 'waiting' ? ' wait' : '')));
+  if (t.total) row.append(node('small','Принято задач: ' + t.accepted + ' из ' + t.total,'step-count'));
+  return row;
+}
+function question(box,title,options,respond,free) {
+  const block = node('section','','panel focus wait');
+  block.append(node('h2','Нужен ваш ответ'),node('p',title,'question'));
+  const choices = toolsBox();
+  options.forEach((option,index)=>choices.append(button(option,()=>respond(option,index))));
+  if (free) {
+    const field = node('textarea');
+    field.setAttribute('aria-label','Ответ на вопрос');
+    field.value = sessionStorage.getItem(free) || '';
+    field.oninput = () => sessionStorage.setItem(free,field.value);
+    choices.append(field,button('Ответить',async()=>{
+      if (!field.value.trim()) { field.focus(); return; }
+      await respond(field.value.trim()); sessionStorage.removeItem(free);
+    }));
+  }
+  block.append(choices); box.append(block);
+}
+function drawDetail(container,d) {
+  const active = d.operations.filter(o=>['waiting','running','queued'].includes(o.status));
+  for (const op of active) {
+    if (op.question && op.status === 'waiting') {
+      const q = op.question;
+      question(container,q.title,q.options || [],(text,index)=>command('reply',{
+        operation:op.id,question:q.id,value:index ?? text
+      }),q.kind === 'folder' || q.kind === 'file' ? 'wizard:' + q.id : null);
+    }
+  }
+  for (const q of d.questions || []) question(container,q.title,q.options || [],
+    text=>command('answer',{question:q.id,text,revision:q.revision}), 'answer:' + task + q.id + q.revision);
+  for (const op of d.operations.slice(0,1)) {
+    if (op.error || op.notice) container.append(node('p',op.error || op.notice,'panel'));
+  }
+  if (d.run) {
+    const box = node('section','','panel focus');
+    box.append(node('h2', d.run.ready ? 'Результат готов' : (d.runtime.active ? d.summary : 'Контроллер остановлен')));
+    const steps = node('ol','','steps');
+    for (const stage of d.stages) {
+      const li = node('li',(stage.status === 'done' ? '✓ ' : '') + stage.title,
+        stage.status === 'done' ? 'finished' : stage.status === 'running' && d.runtime.active ? 'current' : '');
+      if (li.className === 'current') li.setAttribute('aria-current','step');
+      li.title = stage.description; steps.append(li);
+    }
+    const completed = d.stages.filter(s=>s.status==='done').length;
+    box.append(steps,node('p','Завершено этапов: ' + completed + ' из ' + d.stages.length +
+      ' · осталось ' + (d.stages.length-completed)),node('p','Принято задач: ' + d.run.accepted_tasks + ' из ' + d.run.total_tasks));
+    if (d.run.accepted_tasks && d.run.accepted_tasks === d.run.total_tasks && !d.run.ready)
+      box.append(node('p','Все задачи приняты. Итоговая приёмка ещё не завершена.'));
+    for (const op of d.execution.operations.filter(op=>op.current && d.runtime.active))
+      box.append(node('p',[op.title,op.model].filter(Boolean).join(' · ')));
+    if (d.execution.telemetry_stale || d.execution.telemetry_incomplete) box.append(node('p','Нет свежего подтверждения активности.'));
+    const event = d.controller_events.at(-1);
+    if (event) box.append(node('small',new Date(event.at*1000).toLocaleString() + ' · ' + event.message));
+    container.append(box);
+    const controls = toolsBox();
+    const actions = ['diagnostics'];
+    if (d.runtime.controllable) actions.push('stop');
+    if (!d.runtime.active && !active.some(op=>['new','resume','restart'].includes(op.action)) && !d.run.ready) actions.push('resume');
+    if (d.run.ready) actions.push('export');
+    for (const action of actions) controls.append(button(actionNames[action],()=>command(action,{revision:d.revision})));
+    container.append(controls);
+    if (d.run.ready) container.append(node('p','Рабочая копия результата: ' + d.workdir));
+    if (d.tasks.length) {
+      const list=node('ul');
+      for (const t of d.tasks) list.append(node('li',t.title + ' · ' + (labels[t.status] || t.status)));
+      container.append(node('h2','План поручения'),list);
+    }
+  } else {
+    const op=d.operations[0];
+    if (op) container.append(node('p',op.messages?.at(-1) || labels[op.status] || op.status));
+  }
+  for (const op of d.operations.filter(o=>o.artifact && o.status==='succeeded'))
+    container.append(button('Скачать ' + (op.action==='diagnostics'?'диагностику':'результат'),async()=>{
+      const response=await fetch('/api/artifact/'+op.id,{headers:{Authorization:'Bearer '+sessionStorage.getItem('operator-token')}});
+      if (!response.ok) throw Error('Не удалось скачать файл.');
+      const a=node('a'); a.href=URL.createObjectURL(await response.blob());
+      a.download=op.action==='diagnostics'?'sdd-diagnostics-'+op.id+'.txt':'sdd-result-'+op.id+'.patch';
+      a.click(); setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+    }));
+}
+function message(who,text) {
+  const line=node('div','','message' + (who==='Вы'?' mine':''));
+  line.append(node('small',who),node('span',text)); $('messages').append(line);
+}
+function render() {
+  const p = model.projects.find(item=>item.id===project), t = model.tasks.find(item=>item.id===task);
+  const d = model.detail;
+  const nav=$('projects');
+  nav.replaceChildren();
+  for (const item of model.projects) {
+    const b=button(item.name,()=>navigate(item.id)); b.setAttribute('aria-current',String(item.id===project)); nav.append(b);
+  }
+  nav.append(button('+ Создать проект',()=>$('creator').showModal()));
+  $('breadcrumb').replaceChildren(t ? button('‹ '+p.name,()=>navigate(project),'link') : node('span','Рабочее пространство'));
+  const view=$('view');
+  view.replaceChildren(node('small',p ? (t ? 'Поручение · '+p.name : 'Проект · '+p.kind) : 'Проекты'),
+    node('h1',t?.name || p?.name || 'Ваши проекты'));
+  if (p) view.append(node('p',p.source,'muted'));
+  const list=model.tasks.filter(row=>row.project===project);
+  if (t && d) drawDetail(view,d);
+  else if (p) {
+    const waiting=list.filter(row=>row.status==='waiting');
+    if (waiting.length) {
+      const attention=node('section','','panel focus wait');
+      attention.append(node('h2','Нужно ваше решение'));
+      for (const row of waiting) attention.append(button(row.name,()=>navigate(project,row.id)));
+      view.append(attention);
+    }
+    view.append(node('h2','Поручения · '+list.length));
+    for (const row of list) view.append(taskCard(row));
+    if (!list.length) view.append(node('p','Опишите первое поручение в диалоге проекта.'));
+  } else view.append(button('Создать проект',()=>$('creator').showModal(),'primary'));
+  $('chatTitle').textContent = t ? 'Диалог поручения' : 'Диалог проекта';
+  $('chatScope').textContent = t ? p.name+' / '+t.name : p?.name || '';
+  $('composer').hidden = !p;
+  $('direct').textContent = t ? 'Передать уточнение' : 'Создать поручение';
+  $('direct').value = t ? 'message' : 'new';
+  $('direct').disabled = !!t && !d?.revision;
+  const bases = list.filter(row=>row.ready);
+  const previousBase = $('base').value;
+  const baseScope = project + '/' + (task || '');
+  const previousProject = $('base').dataset.project;
+  $('baseChoice').hidden = !bases.length || (!!t && !d?.run?.ready);
+  $('base').replaceChildren(new Option('Исходный проект',''),...bases.map(row=>new Option(row.name,row.id)));
+  const tips = bases.filter(base=>!bases.some(row=>row.parent===base.id));
+  const defaultBase = t && d?.run?.ready ? t.id : tips.length===1 ? tips[0].id : '';
+  $('base').value = previousProject === baseScope && [...$('base').options].some(o=>o.value===previousBase)
+    ? previousBase : defaultBase;
+  $('base').dataset.project = baseScope;
+  $('advanced').href = d?.run_key ? '/operator?run=' + d.run_key : '/operator';
+  $('entryLabel').textContent = 'Сообщение агенту';
+  $('entry').placeholder = t ? 'Спросите о ходе работы или уточните задачу' : 'Опишите поручение или задайте вопрос';
+  const stream=$('messages');
+  const pinned=stream.scrollHeight-stream.scrollTop-stream.clientHeight<12;
+  stream.replaceChildren();
+  if (d?.brief) message('Постановка',d.brief);
+  for (const item of d?.dialogue || []) message('Вводная',item.text);
+  for (const q of d?.answers || []) message('Сохранённый ответ',q.title+'\n'+q.text);
+  for (const turn of model.chats) {
+    message('Вы',turn.text);
+    const result=turn.response;
+    message('Агент',result?.reply || turn.error || 'Готовлю ответ…');
+    if (result && actionNames[result.action]) {
+      const extra = ['new','message'].includes(result.action) ? {text:result.text || turn.text} : {revision:d?.revision};
+      if (extra.text) stream.append(node('p',extra.text,'task-text'));
+      const id=turn.id.slice(0,31)+(turn.id.endsWith('0')?'1':'0');
+      stream.append(button(actionNames[result.action],()=>command(result.action,extra,id)));
+    }
+  }
+  if (pinned) stream.scrollTop=stream.scrollHeight;
+}
+$('entry').oninput=()=>sessionStorage.setItem(draftKey(),$('entry').value);
+$('composer').onsubmit=async event=>{
+  event.preventDefault();
+  const text=$('entry').value.trim(), key=draftKey();
+  if (!text || busy) return;
+  try {
+    if (await command(event.submitter?.value || 'chat',{text})) {
+      sessionStorage.removeItem(key);
+      if (draftKey()===key && $('entry').value.trim()===text) $('entry').value='';
+    }
+  } catch(error) { notice(error.message); }
+};
+function sourceMode() { return $('kind').value === 'Общий' ? 'folder' : $('sourceMode').value==='remote' ? 'remote' : 'git'; }
+function updateSource() {
+  const remote=sourceMode()==='remote';
+  $('sourceChoice').hidden=$('kind').value==='Общий'; $('localSource').hidden=remote;
+  $('remoteSource').hidden=!remote; $('remote').disabled=!remote; $('remote').required=remote;
+  $('kindHint').textContent=sourceMode()==='folder'?'Контроллер создаст рабочую копию папки для каждого поручения.':'Каждое поручение получит отдельную рабочую копию.';
+}
+$('sourceMode').onchange=$('kind').onchange=updateSource;
+let listing = 0;
+async function browse(path) {
+  const current=++listing; $('chooseFolder').disabled=true; $('pickerError').textContent='';
+  try {
+    const data=await api('/api/folders?parent='+encodeURIComponent(path || ''));
+    if (current!==listing) return;
+    pickerPath=data.path; $('folderPath').textContent=data.path; $('folderNav').replaceChildren();
+    for (const root of data.roots) $('folderNav').append(button(root,()=>browse(root)));
+    $('folderNav').append(button('На уровень выше',()=>browse(data.parent)));
+    $('folders').replaceChildren(...data.children.map(child=>button(child,()=>browse(data.path+'/'+child))));
+    $('chooseFolder').disabled=false;
+  } catch(error) { if (current===listing) $('pickerError').textContent=error.message; }
+}
+$('pickFolder').onclick=async()=>{
+  $('pickFolder').disabled=true;
+  try {
+    const choice=await api('/api/folder-picker',{});
+    if (!$('creator').open) return;
+    if (choice.path) { folder=choice.path; $('folderName').textContent=folder; }
+    else if (choice.browse) { $('picker').showModal(); await browse(folder); }
+  } catch(error) { $('folderError').textContent=error.message; }
+  finally { $('pickFolder').disabled=false; }
+};
+$('dismissPicker').onclick=()=>$('picker').close();
+$('chooseFolder').onclick=()=>{folder=pickerPath; $('folderName').textContent=folder; $('picker').close();};
+$('cancel').onclick=()=>$('creator').close();
+$('creator').onclose=()=>{ $('projectForm').reset(); folder=''; $('folderName').textContent='Папка не выбрана'; $('folderError').textContent=''; updateSource(); };
+$('projectForm').onsubmit=async event=>{
+  event.preventDefault();
+  try {
+    const source=sourceMode()==='remote'?$('remote').value:folder;
+    if (!source) throw Error('Выберите папку проекта.');
+    const receipt=await command('project',{kind:$('kind').value,name:$('name').value,source_mode:sourceMode(),source});
+    if(receipt) $('creator').close();
+  } catch(error) { $('folderError').textContent=error.message; }
+};
+$('entry').value=sessionStorage.getItem(draftKey()) || '';
+updateSource(); refresh();
+setInterval(async()=>{
+  if (document.hidden || busy || polling || document.activeElement?.matches('#view textarea')) return;
+  polling=true;
+  try { await refresh(); } finally { polling=false; }
+},4000);

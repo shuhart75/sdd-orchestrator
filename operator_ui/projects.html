@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Проекты · SDD Orchestrator</title>
+<link rel="stylesheet" href="/projects.css">
+<div class="shell">
+<aside><button type="button" id="chatToggle" aria-expanded="false" aria-controls="chat">Диалог</button><strong class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>SDD Orchestrator</strong><h2>Проекты</h2><nav aria-label="Проекты" id="projects"></nav></aside>
+<main>
+<header><div id="breadcrumb"></div><small><a id="advanced" href="/operator">Подробная панель</a></small></header>
+<div id="view" aria-label="Ход работы"></div>
+<p role="status" id="notice"></p></main>
+<section class="chat" id="chat" aria-labelledby="chatTitle">
+<div class="chat-head"><h2 id="chatTitle"></h2><small id="chatScope"></small></div><div id="messages" role="log" aria-labelledby="chatTitle"></div>
+<form id="composer"><label for="entry" id="entryLabel"></label><div id="baseChoice" hidden><label for="base">Основа новой работы</label><select id="base"></select></div><textarea id="entry" required></textarea><div class="tools"><button class="primary" value="chat">Отправить</button><button id="direct" value="new">Создать поручение</button></div></form></section>
+</div>
+<dialog id="creator"><form id="projectForm"><h2>Новый проект</h2>
+<label for="name">Название</label><input id="name" required maxlength="100">
+<label for="kind">Тип проекта</label><select id="kind"><option>Разработка</option><option>Общий</option></select>
+<div id="sourceChoice"><label for="sourceMode">Источник</label><select id="sourceMode"><option value="folder">Локальная Git-папка</option><option value="remote">Удалённый репозиторий</option></select></div>
+<div id="localSource"><p id="folderLabel">Папка проекта</p><button type="button" id="pickFolder" aria-describedby="folderLabel folderName">Выбрать папку…</button>
+
+<output id="folderName">Папка не выбрана</output></div>
+<div id="remoteSource" hidden><label for="remote">Адрес Git-репозитория</label><input id="remote" disabled></div>
+<p id="folderError" role="alert"></p><p class="muted" id="kindHint"></p>
+<div class="row"><button type="button" id="cancel">Отмена</button><button class="primary">Создать проект</button></div>
+</form></dialog>
+<dialog id="picker" aria-label="Выбор папки"><h2>Папка на компьютере контроллера</h2>
+<p id="folderPath"></p><div id="folderNav" class="tools"></div><div id="folders"></div>
+<p id="pickerError" role="alert"></p><div class="tools"><button id="dismissPicker">Отмена</button><button id="chooseFolder" class="primary">Выбрать эту папку</button></div></dialog>
+<script src="/projects.js"></script>
+</html>
