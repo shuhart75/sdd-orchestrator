@@ -45,6 +45,51 @@ class ProjectWorkspaceTests(unittest.TestCase):
         restarted = Workspace(self.workspace.server, self.root/'control')
         self.assertEqual(len(restarted.view(None)['tasks']),2)
 
+    def test_resumed_stand_question_tracks_its_task_and_real_decisions_remain_visible(self):
+        import operator_questions as mailbox
+        config = self.root/'runs'/'resumed'/'config.json'
+        root = config.parent
+        save(config, {'source': str(self.source), 'requirements_sha256': 'pinned'})
+        save(root/'plan.json', {'tasks': [{'id': 'stand', 'depends_on': []}]})
+        key = project_key(str(config))
+        self.workspace.server.runs.return_value = [
+            dict(key=key, source=str(self.source), name='resumed', config=str(config), status='running')]
+        with patch('desktop_notifications.notify_question'):
+            old = mailbox.request(root, 'stand', 'service-recovery', 'Как восстановить стенд?')
+        record = dict(status='waiting-user', question_ids=[old])
+        state = dict(status='running', tasks={'stand': record})
+        save(root/'state.json', state)
+        self.workspace.monitor.scan()
+        initial = self.workspace.view(key, self.project)
+        question, = initial['detail']['questions']
+        self.assertEqual(initial['tasks'][0]['status'], 'waiting')
+        self.assertTrue(initial['tasks'][0]['attention'])
+
+        for status in ('pending', 'running'):
+            record['status'] = status
+            save(root/'state.json', state)
+            current = self.workspace.view(key, self.project)
+            self.assertEqual(current['tasks'][0]['attention'], [])
+            self.assertNotEqual(current['tasks'][0]['status'], 'waiting')
+            self.assertEqual(current['detail']['questions'], [])
+            self.assertEqual(current['detail']['service_retries'], ['stand'])
+        with self.assertRaisesRegex(ValueError, 'повторно проверит'):
+            self.workspace.command(dict(action='answer', task=key, project=self.project,
+                                        question=old, revision=question['revision'], text='Устаревший ответ'))
+        self.workspace.monitor.scan()
+        self.assertEqual(self.workspace.monitor.signals(key)['question-' + old]['status'], 'closed')
+        self.assertFalse(mailbox.questions(root)[0]['resolved'])
+        with patch('desktop_notifications.notify_question'):
+            approval = mailbox.request(root, 'stand', 'service:app', 'Разрешить запуск?',
+                                       options=list(mailbox.SERVICE_START_OPTIONS))
+        current = self.workspace.view(key, self.project)
+        self.assertEqual([q['id'] for q in current['detail']['questions']], [approval])
+        self.assertEqual(current['tasks'][0]['status'], 'waiting')
+        record['status'] = 'waiting-user'
+        save(root/'state.json', state)
+        self.assertEqual({q['id'] for q in self.workspace.view(key, self.project)['detail']['questions']},
+                         {old, approval})
+
     def test_general_source_copies_rules_and_empty_folders_do_not_require_git(self):
         folder = self.root/'operation'
         folder.mkdir()

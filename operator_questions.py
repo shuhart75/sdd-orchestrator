@@ -206,6 +206,15 @@ def questions(root, pending_only=False, *, historical=False):
         return result
 
 
+def service_retry_scheduled(question, state):
+    """A saved stand question follows its owning task back into the queue on resume."""
+    if question.get('topic') != 'service-recovery' or question.get('action') or is_verification(question):
+        return False
+    task = state.get('tasks', {}).get(question['task'], {})
+    return (task.get('status') in ('pending', 'running', 'waiting-scope')
+            and question['id'] in task.get('question_ids', []))
+
+
 def question_revision(question):
     """Bind browser answers to the exact decision and context displayed."""
     return fingerprint({k: question.get(k) for k in (
@@ -239,6 +248,10 @@ def answer(root, question_id, text, explanation='', *, idempotent=False, expecte
                 return previous
         if path.exists() or (folder / (question_id + '-resolved.json')).exists():
             raise ValueError('Question already answered/resolved; previous decision preserved')
+        if expected_revision and question.get('topic') == 'service-recovery':
+            from controller import read
+            if service_retry_scheduled(question, read(Path(root) / 'state.json')):
+                raise ValueError('Контроллер повторно проверит стенд. Ответ на прежний вопрос уже не требуется.')
         value = {'question': question_id, 'binding': question['binding'],
                  'text': text.strip(), 'explanation': explanation.strip(), 'answered_at': time.time()}
         if question.get('action') is not None:

@@ -55,7 +55,7 @@ function navigate(p,t=null) {
   history.replaceState(null,'','/?' + query);
   $('entry').value = sessionStorage.getItem(draftKey()) || '';
   toggleChat(false); notice(''); $('view').replaceChildren(); $('messages').replaceChildren();
-  $('composer').hidden = true;
+  $('composer').hidden = true; $('clearChat').hidden = true;
   document.querySelector('main').scrollTop = 0;
   return refresh();
 }
@@ -273,6 +273,12 @@ function drawDetail(container,d) {
         }
       }
     }
+    for (const id of new Set(d.service_retries || [])) {
+      const retry = d.tasks.find(item=>item.id === id);
+      const stage = retry?.status === 'running' ? 'в работе' : 'в очереди';
+      box.append(node('p','Повторная проверка стенда: задача «' + (retry?.title || id) + '» ' + stage +
+        '. На прежний вопрос о стенде отвечать не нужно.'));
+    }
     if (!pendingDecisions.size && d.runtime.active) box.append(node('small','От вас сейчас не требуется решение.'));
     if (d.execution.telemetry_stale || d.execution.telemetry_incomplete) box.append(node('p','Нет свежего подтверждения активности.'));
     const event = d.controller_events.at(-1);
@@ -413,12 +419,25 @@ function render() {
   const stream=$('messages');
   const pinned=stream.scrollHeight-stream.scrollTop-stream.clientHeight<12;
   stream.replaceChildren();
-  if (d?.brief) message('Постановка',d.brief);
-  for (const item of d?.dialogue || []) message('Вводная',item.text);
-  for (const q of d?.answers || []) message('Сохранённый ответ',q.title+'\n'+q.text);
+  const storageKey = 'sdd-hidden-chat:' + JSON.stringify([project,task]);
+  const hidden = new Set(JSON.parse(localStorage.getItem(storageKey) || '[]'));
+  const entries = [];
+  function visible(id) {
+    entries.push(id);
+    return !hidden.has(id);
+  }
+  if (d?.brief && visible('brief')) message('Постановка',d.brief);
+  for (const item of d?.dialogue || []) {
+    if (visible('input:' + item.id)) message('Вводная',item.text);
+  }
+  for (const q of d?.answers || []) {
+    if (visible('answer:' + q.id)) message('Сохранённый ответ',q.title+'\n'+q.text);
+  }
   for (const turn of model.chats) {
-    message('Вы',turn.text);
+    if (visible('user:' + turn.id)) message('Вы',turn.text);
     const result=turn.response;
+    const prefix = result || turn.error ? 'reply:' : 'pending:';
+    if (!visible(prefix + turn.id)) continue;
     message('Агент',result?.reply || turn.error || 'Готовлю ответ…');
     if (result && actionNames[result.action]) {
       const extra = ['new','message'].includes(result.action) ? {text:result.text || turn.text} : {revision:d?.revision};
@@ -427,8 +446,23 @@ function render() {
       stream.append(button(actionNames[result.action],()=>command(result.action,extra,id)));
     }
   }
+  const clear = $('clearChat');
+  clear.hidden = !stream.childElementCount;
+  clear.onclick = () => {
+    try {
+      localStorage.setItem(storageKey, JSON.stringify(entries));
+      stream.replaceChildren();
+      clear.hidden = true;
+      $('entry').focus();
+    } catch {
+      notice('Браузер не сохранил очистку чата.');
+    }
+  };
   if (pinned) stream.scrollTop=stream.scrollHeight;
 }
+window.addEventListener('storage',event=>{
+  if (model && event.key === 'sdd-hidden-chat:' + JSON.stringify([project,task])) render();
+});
 $('entry').oninput=()=>sessionStorage.setItem(draftKey(),$('entry').value);
 $('entry').onkeydown=event=>{
   if (event.key !== 'Enter' || event.isComposing || event.shiftKey || event.altKey || event.repeat) return;
