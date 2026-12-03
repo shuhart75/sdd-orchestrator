@@ -37,6 +37,14 @@ section { margin-top:26px; }
 .task { display:block; width:100%; margin-bottom:9px; }
 .task strong { display:block; font-size:18px; }
 .pill { display:inline-block; border-radius:20px; font-weight:600; font-size:13px; padding:4px 10px; background:#e5eee8; color:#295949; }
+.step-count { display:block; margin-top:8px; font-size:14px; }
+.steps { display:grid; grid-template-columns:repeat(4,1fr); padding:0; margin:12px 0 18px; list-style:none; gap:5px; }
+.steps li { border-top:4px solid #cdd6d0; padding-top:5px; margin:0; font-size:14px; color:#52665d; }
+.steps li.finished { border-color:#568564; }
+.steps li.current { border-color:#235c4d; color:#173e33; font-weight:700; }
+.steps li.waiting { border-color:#b18038; color:#764a0e; }
+.event { display:block; margin:8px 0 12px; }
+@media(max-width:520px) { .steps { grid-template-columns:1fr 1fr; gap:8px; } }
 .pill.wait { color:#75480c; background:#fff0cd; }
 .primary { background:#21594b; border-color:#21594b; color:white; }
 .primary:hover { background:#194839; }
@@ -113,6 +121,7 @@ const registry = task('registry','Обновить реестр симуляци
 const card = task('card','Исправить действия в карточке','checking',[
   'Исправить размещение кнопок.', 'Пройти сценарий с клавиатуры и на узком экране.'
 ], 'Исполнитель исправил размещение кнопок. Сейчас браузер проверяет, доступны ли действия в узком окне.');
+card.finishedItems = 1;
 registry.messages.push({who:'Вы', text:'Приведи реестр симуляций к корпоративному стандарту. Сохрани фильтры и переход в карточку.'});
 card.messages.push({who:'Вы', text:'Проверь, что на узком экране видны все действия карточки.'});
 const initial = {projectId:'sim', taskId:null, projects:[
@@ -154,6 +163,42 @@ function panel(title, body, waiting = false) {
   box.append(element('h2',title),element('p',body));
   return box;
 }
+const milestones = ['План', 'Согласование', 'Выполнение', 'Проверка'];
+const completedByStage = {plan:1, running:2, checking:3, done:4};
+function completedStages(t) {
+  const stage = t.stage === 'paused' ? t.previous.stage : t.stage;
+  return completedByStage[stage];
+}
+function countText(t) {
+  const completed = completedStages(t);
+  return 'Завершено этапов: ' + completed + ' из ' + milestones.length + ' · осталось ' + (milestones.length - completed);
+}
+function stepper(t) {
+  const list = element('ol','','steps');
+  list.setAttribute('aria-label','Этапы поручения');
+  const completed = completedStages(t);
+  milestones.forEach((name,index) => {
+    const step = element('li',name);
+    if (index < completed) {
+      step.className = 'finished'; step.textContent = '✓ ' + name;
+      step.setAttribute('aria-label',name + ', завершено');
+    } else if (index === completed) {
+      step.className = t.stage === 'paused' || t.stage === 'plan' ? 'current waiting' : 'current';
+      step.setAttribute('aria-current','step');
+      step.textContent = '● ' + name;
+    }
+    list.append(step);
+  });
+  return list;
+}
+function recordEvent(t,text) {
+  t.lastEvent = {text, time:new Date().toISOString()};
+}
+function eventText(t) {
+  if (!t.lastEvent) return 'Время последнего события в этом снимке не записано.';
+  const time = new Date(t.lastEvent.time).toLocaleString('ru-RU');
+  return 'Последнее событие · ' + time + ' · ' + t.lastEvent.text;
+}
 function overview(p, view) {
   const pending = p.tasks.filter(t => t.stage === 'plan');
   const focus = pending.length ? panel('Нужно ваше решение','План готов к утверждению.',true)
@@ -167,7 +212,7 @@ function overview(p, view) {
     const row = button('', () => openTask(t), 'task');
     const top = element('span','','row');
     top.append(element('strong',t.name),status(t));
-    row.append(top,element('span',t.detail,'muted')); list.append(row);
+    row.append(top,element('span',t.detail,'muted'),element('span',countText(t),'step-count')); list.append(row);
   }
   view.append(list);
 }
@@ -175,25 +220,47 @@ function transcript(who,text) { scope().messages.push({who,text}); }
 function approve(t) {
   t.stage = 'running';
   t.detail = 'План утверждён. Исполнитель приступил к первому шагу.';
+  recordEvent(t,'План утверждён.');
   transcript('Агент',t.detail);
 }
 function taskView(t, view) {
   const focus = panel(labels[t.stage],t.detail,t.stage === 'plan');
+  const summary = element('small',countText(t),'step-count');
+  focus.prepend(summary,stepper(t));
+  focus.append(element('small',eventText(t),'event'));
   view.append(focus);
   const plan = element('section','','panel'), steps = element('ol','');
   plan.append(element('h2','План поручения'));
-  t.plan.forEach(step => steps.append(element('li',step)));
+  t.plan.forEach((step,index) => {
+    const finished = t.stage === 'done' || index < (t.finishedItems || 0);
+    steps.append(element('li',(finished ? '✓ ' : '') + step));
+  });
   plan.append(steps);
   if (t.stage === 'plan') plan.append(button('Утвердить план',() => {
     transcript('Вы','Утвердить план'); approve(t); save(); render();
   },'primary'));
+  if (t.stage === 'running') focus.append(button('Показать следующий шаг в демо',() => {
+    t.finishedItems = (t.finishedItems || 0) + 1;
+    const lastItem = t.plan[t.finishedItems - 1];
+    recordEvent(t,'Завершён пункт плана: ' + lastItem);
+    if (t.finishedItems === t.plan.length) {
+      t.stage = 'checking';
+      t.detail = 'Все пункты плана выполнены. Идёт итоговая проверка результата.';
+    } else {
+      t.detail = 'Выполнено пунктов плана: ' + t.finishedItems + ' из ' + t.plan.length + '. Сейчас: ' + t.plan[t.finishedItems];
+    }
+    save(); render();
+  }));
   if (t.stage === 'checking') focus.append(button('Показать завершение проверки в демо',() => {
-    t.stage = 'done'; t.detail = 'Проверка завершена. Обе кнопки доступны в узком окне и с клавиатуры.';
+    t.stage = 'done';
+    t.detail = t.id === 'card' ? 'Проверка завершена. Обе кнопки доступны в узком окне и с клавиатуры.' : 'Итоговая проверка завершена. Результат соответствует плану.';
+    recordEvent(t,'Итоговая проверка пройдена.');
     transcript('Агент',t.detail); save(); render();
   }));
   if (t.stage === 'done') {
     const result = element('details','');
-    result.append(element('summary','Открыть результат проверки'),element('p','Демоотчёт. При ширине 390 px действия помещаются в карточке. Клавишей Tab можно выбрать каждую кнопку.'));
+    const report = t.id === 'card' ? 'Демоотчёт. При ширине 390 px действия помещаются в карточке. Клавишей Tab можно выбрать каждую кнопку.' : 'Демоотчёт. Проверены все пункты утверждённого плана.';
+    result.append(element('summary','Открыть результат проверки'),element('p',report));
     focus.append(result);
   }
   view.append(plan);
@@ -231,6 +298,7 @@ function newTask(p, text) {
   const t = task(crypto.randomUUID(),text.slice(0,85),'plan',
     [text, p.kind === 'Общий' ? 'Сверить результат с постановкой и правилами папки.' : 'Проверить изменение в отдельной рабочей копии.'],
     'Подготовлен демонстрационный план. Вы можете его уточнить или утвердить.');
+  recordEvent(t,'План подготовлен и передан на согласование.');
   t.messages.push({who:'Вы',text});
   p.tasks.unshift(t); transcript('Агент','Создано поручение «' + t.name + '».');
   state.taskId = t.id;
@@ -247,11 +315,13 @@ function reply(text) {
   } else if (t.stage === 'plan' && ['утвердить план','утверждаю','утверждаю план','начинай','план устраивает, начинай'].includes(phrase)) {
     approve(t);
   } else if (t.stage === 'plan' && /^(добавь|учти|включи|проверь) /.test(phrase)) {
-    t.plan.push(text); t.detail = 'План обновлён и ждёт утверждения.'; transcript('Агент',t.detail);
+    t.plan.push(text); recordEvent(t,'Учтено уточнение к плану.'); t.detail = 'План обновлён и ждёт утверждения.'; transcript('Агент',t.detail);
   } else if (['останови','приостанови'].includes(phrase) && ['checking','running'].includes(t.stage)) {
+    recordEvent(t,'Работа приостановлена по вашей команде.');
     t.previous = {stage:t.stage, detail:t.detail}; t.stage = 'paused'; t.detail = 'Поручение приостановлено. Для возобновления напишите «Продолжай».';
     transcript('Агент',t.detail);
   } else if (t.stage === 'paused' && phrase === 'продолжай') {
+    recordEvent(t,'Работа возобновлена по вашей команде.');
     Object.assign(t,t.previous); delete t.previous; transcript('Агент',t.detail);
   } else if (question) transcript('Агент',t.detail);
   else transcript('Агент','Сообщение сохранено. В прототипе можно спросить о статусе, уточнить или утвердить план, приостановить или продолжить выполнение.');
