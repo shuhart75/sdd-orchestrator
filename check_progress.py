@@ -104,7 +104,7 @@ class Journal:
                             'environment': self.runner.env, 'command': file_identity(Path(command).resolve()),
                             'inputs': inputs, 'check': check})
 
-    def begin(self, index, check):
+    def begin(self, index, check, workspace_sha256=None):
         from controller import digest
         binding = self.binding(check)
         key = fingerprint([self.value['checks_sha256'], index, check])
@@ -120,7 +120,7 @@ class Journal:
                         and log.resolve().is_relative_to((self.runner.root/'logs').resolve())
                         and digest(log) == old['log_sha256'])
         step = {'index': index, 'check': check, 'binding': binding, 'status': 'running',
-                'receipt_key': key,
+                'workspace_sha256': workspace_sha256, 'receipt_key': key,
                 'started_at': time.time(), 'reuse_reason': 'matching verified inputs' if reusable else
                 'reuse not declared' if binding is None else 'inputs changed or no valid successful receipt'}
         # Only the newest outcome for a step may justify reuse. In particular a

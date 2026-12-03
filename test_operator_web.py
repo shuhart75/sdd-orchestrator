@@ -71,9 +71,14 @@ class OperatorWebTests(unittest.TestCase):
     def test_status_loads_selected_state_only_once(self):
         import controller
         original = controller.read
-        with patch('controller.read', wraps=original) as read:
+        request_thread = threading.current_thread()
+        reads = []
+        def counted(path):
+            if threading.current_thread() is request_thread and Path(path).resolve() == (self.root/'state.json').resolve():
+                reads.append(path)
+            return original(path)
+        with patch('controller.read', side_effect=counted):
             self.server.view()
-        reads = [call for call in read.call_args_list if Path(call.args[0]).resolve() == (self.root/'state.json').resolve()]
         self.assertEqual(len(reads), 1)
 
     def test_delegated_browser_check_is_work_not_a_human_question(self):

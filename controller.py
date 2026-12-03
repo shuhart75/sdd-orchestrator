@@ -1080,7 +1080,7 @@ executed test names/counts, not just a successful command or test compilation.
             return [{'check': item['check'], 'ok': False, 'returncode': None,
                      'timed_out': False, 'category': 'environment', 'prerequisite': item,
                       'log': str(log)} for item in missing]
-        from check_progress import Journal
+        from check_progress import Journal, fingerprint
         journal = Journal(self, root, checks, name)
         for check in checks:
             self.progress('Проверка ' + name + ': ' + str(len(reports) + 1) + '/' + str(len(checks)))
@@ -1092,7 +1092,7 @@ executed test names/counts, not just a successful command or test compilation.
             if not services_before['complete']:
                 raise Blocked('Cannot inspect services before checks; run bootstrap --diagnose')
             self.check_existing_workspace_processes(services_before, root, name)
-            reused = journal.begin(len(reports), check)
+            reused = journal.begin(len(reports), check, fingerprint(before))
             if reused:
                 reports.append(reused)
                 self.progress('Сохранённый результат проверки подтверждён: ' + str(len(reports)) + '/' + str(len(checks)))

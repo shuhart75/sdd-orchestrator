@@ -13,9 +13,8 @@ APPLE_SCRIPT = '''on run argv
 end run'''
 
 
-def deliver():
+def deliver(body='Новый вопрос. Откройте мастер: «Прогресс и ответы на вопросы».'):
     title = 'GigaCode SDD'
-    body = 'Новый вопрос. Откройте мастер: «Прогресс и ответы на вопросы».'
     enabled = os.environ.get('SDD_DESKTOP_NOTIFICATIONS')
     if enabled == '0' or (enabled is None and os.environ.get('CI') == 'true'):
         return {'status': 'disabled'}

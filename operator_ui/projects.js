@@ -107,6 +107,7 @@ function toolsBox() { return node('div','','tools'); }
 function taskCard(t) {
   const row = button('',()=>navigate(t.project,t.id),'task');
   row.append(node('strong',t.name),node('span',labels[t.status] || t.status,'pill' + (t.status === 'waiting' ? ' wait' : '')));
+  if (t.attention?.length) row.append(node('span','Требует внимания · '+t.attention[0],'step-count'));
   if (t.total) row.append(node('small','Принято задач: ' + t.accepted + ' из ' + t.total,'step-count'));
   return row;
 }
@@ -127,7 +128,31 @@ function question(box,title,options,respond,free) {
   }
   block.append(choices); box.append(block);
 }
+function drawSignals(container, signals) {
+  const titles = {attention:'Требует внимания', watching:'Контроллер разбирается', closed:'Закрыто'};
+  const archive = node('details');
+  archive.append(node('summary','Закрытые сигналы'));
+  for (const signal of signals) {
+    const box = node('section','',signal.status==='attention'?'panel focus wait':'panel');
+    box.append(node('small',titles[signal.status]),node('h2',signal.title),node('p',signal.detail));
+    const history = node('details');
+    history.append(node('summary','История сигнала'));
+    for (const item of signal.history) history.append(node('p',new Date(item.at*1000).toLocaleString()+' · '+item.detail));
+    box.append(history);
+    if (signal.status==='closed') archive.append(box);
+    else {
+      box.append(button('Обсудить с агентом',async()=>{
+        const text='Объясни сигнал «'+signal.title+'». '+signal.detail+' Что уже проверено и что делать дальше?';
+        if (matchMedia('(max-width: 880px)').matches) toggleChat(true);
+        await command('chat',{text});
+      }));
+      container.append(box);
+    }
+  }
+  if (archive.children.length>1) container.append(archive);
+}
 function drawDetail(container,d) {
+  drawSignals(container,d.signals || []);
   const active = d.operations.filter(o=>['waiting','running','queued'].includes(o.status));
   for (const op of active) {
     if (op.question && op.status === 'waiting') {
@@ -199,7 +224,8 @@ function render() {
   const nav=$('projects');
   nav.replaceChildren();
   for (const item of model.projects) {
-    const b=button(item.name,()=>navigate(item.id)); b.setAttribute('aria-current',String(item.id===project)); nav.append(b);
+    const count=model.tasks.filter(row=>row.project===item.id && (row.attention?.length || row.status==='waiting')).length;
+    const b=button(count ? item.name+' · требуют внимания: '+count : item.name,()=>navigate(item.id)); b.setAttribute('aria-current',String(item.id===project)); nav.append(b);
   }
   nav.append(button('+ Создать проект',()=>$('creator').showModal()));
   $('breadcrumb').replaceChildren(t ? button('‹ '+p.name,()=>navigate(project),'link') : node('span','Рабочее пространство'));
@@ -210,10 +236,10 @@ function render() {
   const list=model.tasks.filter(row=>row.project===project);
   if (t && d) drawDetail(view,d);
   else if (p) {
-    const waiting=list.filter(row=>row.status==='waiting');
+    const waiting=list.filter(row=>row.status==='waiting' || row.attention?.length);
     if (waiting.length) {
       const attention=node('section','','panel focus wait');
-      attention.append(node('h2','Нужно ваше решение'));
+      attention.append(node('h2','Требует внимания'));
       for (const row of waiting) attention.append(button(row.name,()=>navigate(project,row.id)));
       view.append(attention);
     }
