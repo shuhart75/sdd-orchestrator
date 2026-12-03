@@ -10,12 +10,13 @@ let project = params.get('project'), task = params.get('task');
 let model, generation = 0, polling = false, busy = false, rendered = '', folder = '', pickerPath = '';
 const labels = {waiting:'Нужен ответ', queued:'В очереди', running:'В работе', initialized:'Подготовка',
   planning:'Планирование', blocked:'Заблокировано', failed:'Ошибка', interrupted:'Остановлено',
-  stopped:'Остановлено', complete:'Завершено', pending:'Ожидает', done:'Принято', succeeded:'Операция завершена'};
+  stopped:'Остановлено', complete:'Завершено', pending:'Ожидает', done:'Принято',
+  accepted:'Проверено, ожидает интеграции', succeeded:'Операция завершена'};
 let diagnosticHistoryTask = null;
 const questionSubmissions = new Map();
 let lastAnswer = null;
 const actionNames = {new:'Создать поручение', message:'Передать уточнение', stop:'Остановить', resume:'Продолжить',
-  diagnostics:'Снять диагностику', export:'Экспортировать результат'};
+  diagnostics:'Скачать диагностику', export:'Экспортировать результат'};
 const uuid = () => crypto.randomUUID().replaceAll('-','');
 function node(tag,text,cls) {
   const el = document.createElement(tag);
@@ -246,21 +247,57 @@ function drawDetail(container,d) {
     }
     const completed = d.stages.filter(s=>s.status==='done').length;
     box.append(steps,node('p','Завершено этапов: ' + completed + ' из ' + d.stages.length +
-      ' · осталось ' + (d.stages.length-completed)),node('p','Принято задач: ' + d.run.accepted_tasks + ' из ' + d.run.total_tasks));
+      ' · осталось ' + (d.stages.length-completed)),node('p','Принято задач: ' + d.run.accepted_tasks + ' из ' + d.run.total_tasks +
+      ' · осталось ' + Math.max(0, d.run.total_tasks - d.run.accepted_tasks)));
     if (d.run.accepted_tasks && d.run.accepted_tasks === d.run.total_tasks && !d.run.ready)
       box.append(node('p','Все задачи приняты. Итоговая приёмка ещё не завершена.'));
-    for (const op of d.execution.operations.filter(op=>op.current && d.runtime.active))
-      box.append(node('p',[op.title,op.model].filter(Boolean).join(' · ')));
+    const operations = d.execution.operations.filter(op=>op.current && d.runtime.active && op.purpose !== 'observation');
+    if (operations.length) box.append(node('h3','Что выполняется сейчас'));
+    for (const op of operations) {
+      const activity = op.activity || {};
+      const operation = node('section');
+      operation.append(node('p',[op.title,op.model].filter(Boolean).join(' · ')));
+      const current = activity.pending_actions || [];
+      if (current.length) operation.append(node('small',current.join(' · ')));
+      else if (activity.recent_events?.length) operation.append(node('small',activity.recent_events.at(-1).action));
+      box.append(operation);
+    }
+    if (d.runtime.active) {
+      for (const item of d.tasks) {
+        for (const candidate of item.candidates || []) {
+          const wait = candidate.resource_wait;
+          if (wait?.state === 'waiting') {
+            box.append(node('p',item.title + ' · ' + candidate.model + ' ждёт ' +
+              (wait.resources || []).join(', ') + (wait.holder ? ' · занято ' + wait.holder : '')));
+          }
+        }
+      }
+    }
+    if (!pendingDecisions.size && d.runtime.active) box.append(node('small','От вас сейчас не требуется решение.'));
     if (d.execution.telemetry_stale || d.execution.telemetry_incomplete) box.append(node('p','Нет свежего подтверждения активности.'));
     const event = d.controller_events.at(-1);
     if (event) box.append(node('small',new Date(event.at*1000).toLocaleString() + ' · ' + event.message));
     container.append(box);
     const controls = toolsBox();
-    const actions = ['diagnostics'];
+    const actions = [];
     if (d.runtime.controllable) actions.push('stop');
     if (!d.runtime.active && !active.some(op=>['new','resume','restart'].includes(op.action)) && !d.run.ready) actions.push('resume');
     if (d.run.ready) actions.push('export');
     for (const action of actions) controls.append(button(actionNames[action],()=>command(action,{revision:d.revision})));
+    const collecting = active.some(op=>op.action==='diagnostics');
+    const diagnosticButton = button(collecting?'Готовим отчёт…':actionNames.diagnostics, async()=>{
+      const id = uuid();
+      const key = diagnosticDownloadKey();
+      sessionStorage.setItem(key,id);
+      try {
+        if (!await command('diagnostics',{revision:d.revision},id)) sessionStorage.removeItem(key);
+      } catch (error) {
+        sessionStorage.removeItem(key);
+        throw error;
+      }
+    });
+    diagnosticButton.disabled = collecting;
+    controls.append(diagnosticButton);
     container.append(controls);
     if (d.run.ready) container.append(node('p','Рабочая копия результата: ' + d.workdir));
     if (d.tasks.length) {
@@ -274,6 +311,12 @@ function drawDetail(container,d) {
   }
   const artifacts = d.operations.filter(op=>op.artifact && op.status==='succeeded');
   const reports = artifacts.filter(op=>op.action==='diagnostics');
+  const key = diagnosticDownloadKey();
+  const requested = d.operations.find(op=>op.id===sessionStorage.getItem(key));
+  if (requested?.status==='succeeded' && requested.artifact) {
+    sessionStorage.removeItem(key);
+    downloadArtifact(requested).catch(error=>notice(error.message));
+  } else if (requested?.status==='failed') sessionStorage.removeItem(key);
   if (reports.length) {
     const latest = reports[0]; // Operations arrive newest first.
     const downloads = toolsBox();
@@ -298,14 +341,21 @@ function drawDetail(container,d) {
 function reportDate(op) {
   return new Date(op.created_at*1000).toLocaleString('ru-RU');
 }
+function diagnosticDownloadKey() {
+  return 'sdd-diagnostic-download:' + project + '/' + task;
+}
 function artifactButton(op,label) {
-  return button(label,async()=>{
-    const response=await fetch('/api/artifact/'+op.id,{headers:{Authorization:'Bearer '+sessionStorage.getItem('operator-token')}});
-    if (!response.ok) throw Error('Не удалось скачать файл.');
-    const a=node('a'); a.href=URL.createObjectURL(await response.blob());
-    a.download=op.action==='diagnostics'?'sdd-diagnostics-'+op.id+'.txt':'sdd-result-'+op.id+'.patch';
-    a.click(); setTimeout(()=>URL.revokeObjectURL(a.href),1000);
-  });
+  return button(label,()=>downloadArtifact(op));
+}
+async function downloadArtifact(op) {
+  const response=await fetch('/api/artifact/'+op.id,{headers:{Authorization:'Bearer '+sessionStorage.getItem('operator-token')}});
+  if (!response.ok) throw Error('Не удалось скачать файл.');
+  const url=URL.createObjectURL(await response.blob());
+  const link=node('a');
+  link.href=url;
+  link.download=op.action==='diagnostics'?'sdd-diagnostics-'+op.id+'.txt':'sdd-result-'+op.id+'.patch';
+  link.click();
+  setTimeout(()=>URL.revokeObjectURL(url),1000);
 }
 function message(who,text) {
   const line=node('div','','message' + (who==='Вы'?' mine':''));
@@ -380,6 +430,14 @@ function render() {
   if (pinned) stream.scrollTop=stream.scrollHeight;
 }
 $('entry').oninput=()=>sessionStorage.setItem(draftKey(),$('entry').value);
+$('entry').onkeydown=event=>{
+  if (event.key !== 'Enter' || event.isComposing || event.shiftKey || event.altKey || event.repeat) return;
+  const direct = event.ctrlKey || event.metaKey;
+  if (direct && (!task || $('direct').disabled)) return;
+  event.preventDefault();
+  const submitter = direct ? $('direct') : $('composer').querySelector('button[value="chat"]');
+  $('composer').requestSubmit(submitter);
+};
 $('composer').onsubmit=async event=>{
   event.preventDefault();
   const text=$('entry').value.trim(), key=draftKey();

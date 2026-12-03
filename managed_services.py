@@ -10,7 +10,7 @@ import socket
 import threading
 import time
 import urllib.request
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 import operator_questions as oq
 from platform_support import launch_process, process_scope_pids, stop_process_scope
@@ -45,6 +45,7 @@ def healthy(spec):
 
 def manifest(root, paths):
     from controller import under, digest
+    root = Path(root).resolve()
     result = {}
     for name in paths:
         if any(Path(root, *Path(name).parts[:i]).is_symlink() for i in range(1, len(Path(name).parts)+1)):
@@ -109,7 +110,49 @@ def validate(spec, work):
             raise ValueError('Invalid service artifact path')
     if not isinstance(spec.get('reason'), str) or not spec['reason'].strip():
         raise ValueError('Service needs its purpose and data scope')
-    return {k: spec[k] for k in ('id', 'cwd', 'argv', 'ports', 'health', 'artifacts', 'reason')}
+    fields = ('id', 'cwd', 'argv', 'ports', 'health', 'artifacts', 'reason')
+    validated = {k: spec[k] for k in fields}
+    if 'postgresql' in spec:
+        dependency = spec['postgresql']
+        if (not isinstance(dependency, str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,64}', dependency)
+                or dependency == spec['id']):
+            raise ValueError('Invalid PostgreSQL service dependency')
+        validated['postgresql'] = dependency
+    return validated
+
+
+def spring_environment(spec, env, database_port):
+    """Bind the approved local JDBC connection without modifying project settings."""
+    result = dict(env)
+    port_args = [arg.split('=', 1)[1] for arg in spec['argv']
+                 if arg.startswith(('--server.port=', '-Dserver.port='))]
+    if any(port != str(spec['ports'][0]) for port in port_args):
+        raise ValueError('Spring launch argument conflicts with the declared listener port')
+    result['SERVER_PORT'] = str(spec['ports'][0])
+    if database_port is None:
+        return result
+    config_arg = '--spring.config.additional-location=file:'
+    configs = [Path(arg[len(config_arg):]) for arg in spec['argv'] if arg.startswith(config_arg)]
+    if len(configs) != 1 or not configs[0].is_absolute() or configs[0].suffix != '.properties':
+        raise ValueError('PostgreSQL binding requires one approved absolute Spring properties file')
+    if any(arg.startswith(('--spring.datasource.url=', '-Dspring.datasource.url=')) for arg in spec['argv']):
+        raise ValueError('PostgreSQL binding conflicts with an explicit JDBC launch argument')
+    try:
+        with configs[0].open(encoding='utf-8') as stream:
+            raw = stream.read(65537)
+    except (OSError, UnicodeError):
+        raise ValueError('Approved Spring properties could not be read') from None
+    urls = re.findall(r'^\s*spring\.datasource\.url\s*[=:]\s*(jdbc:postgresql://[^\s]+)\s*$', raw, re.M)
+    if len(raw) > 65536 or len(urls) != 1:
+        raise ValueError('PostgreSQL binding requires one concrete local JDBC URL')
+    parsed = urlsplit(urls[0][len('jdbc:'):])
+    if parsed.hostname not in ('127.0.0.1', 'localhost', '::1') or parsed.username or parsed.password or not parsed.path.strip('/'):
+        raise ValueError('PostgreSQL binding requires a loopback JDBC URL with a database name')
+    if parsed.port is None or parsed.fragment:
+        raise ValueError('PostgreSQL binding requires a concrete JDBC host and port')
+    host = '[::1]' if parsed.hostname == '::1' else parsed.hostname
+    result['SPRING_DATASOURCE_URL'] = 'jdbc:' + urlunsplit(parsed._replace(netloc=f'{host}:{database_port}'))
+    return result
 
 
 class Manager:
@@ -121,6 +164,103 @@ class Manager:
     @property
     def folder(self):
         return self.runner.root / 'managed-services'
+
+    def ready_service(self, name, task=None, ports=None):
+        """Return the run's selected, approved, healthy service and verify its listener."""
+        from controller import read
+        with self.lock:
+            identity = self._selection().get(name)
+            if not isinstance(identity, str) or not re.fullmatch(r'[a-f0-9]{64}', identity):
+                return None
+            path = self.folder / identity / 'service.json'
+            if path.is_symlink() or path.parent.is_symlink():
+                raise ValueError('Service registry must not contain symlinks')
+            value = read(path)
+            spec = value['spec']
+            if (value['status'] != 'ready' or spec['id'] != name
+                    or identity != oq.fingerprint({'spec': spec, 'files': value['files']})
+                    or (task is not None and task != value['task'])
+                    or (ports is not None and ports != spec['ports'])):
+                return None
+            frozen = Path(value['workspace'])
+            if (frozen.is_symlink() or not frozen.resolve().is_relative_to(path.parent.resolve())
+                    or manifest(frozen, spec['artifacts']) != value['files']):
+                return None
+            answer = oq.response(self.runner.root, value['question_id'])
+            if not answer or answer['text'] != oq.SERVICE_START_OPTIONS[0] or not healthy(spec):
+                return None
+            inventory = inspect_services()
+            listeners = {(p['pid'], p.get('started'), port) for p in inventory.get('services', [])
+                         for port in p.get('ports', [])}
+            owned = {port for p in value.get('listener_identities', []) for port in p['ports']
+                     if (p['pid'], p.get('started'), port) in listeners}
+            return value if inventory.get('complete') and set(spec['ports']) <= owned else None
+
+    def recovery(self, identity, task, error=None):
+        from controller import read
+        from prior_context import redact
+        with self.lock:
+            slot = self.folder / identity
+            record = slot / 'service.json'
+            if not re.fullmatch(r'[a-f0-9]{64}', identity) or slot.is_symlink() or record.is_symlink():
+                raise ValueError('Invalid pending service record')
+            value = read(record)
+            spec = value['spec']
+            if value['task'] != task:
+                raise ValueError('Pending service belongs to another task')
+            ready = self.ready_service(spec['id'], task, spec['ports'])
+            if ready:
+                return {'service': ready['spec']['id'], 'status': 'ready',
+                        'health': ready['spec']['health'], 'ports': ready['spec']['ports'],
+                        'artifacts_sha256': ready['files'],
+                        'instruction': 'Reuse this approved service. Verify it serves the required artifact before collecting evidence.'}
+            result = {'service': spec['id'], 'status': 'failed', 'health': spec['health'],
+                      'reason': redact(str(error or value.get('error', 'unknown')))[0],
+                      'readiness': value.get('readiness_probe')}
+            log = Path(value.get('log', ''))
+            if log.parent.resolve() == slot.resolve() and not log.is_symlink():
+                try:
+                    with log.open('rb') as stream:
+                        stream.seek(max(0, log.stat().st_size - 32768))
+                        lines = stream.read(32768).decode('utf-8', 'replace').splitlines()
+                    result['launch_evidence'] = redact('\n'.join(
+                        line[:800] for line in lines if re.search(
+                            r'error|exception|refused|started on port|initialized with port|failed', line, re.I))[-6000:])[0]
+                except OSError:
+                    pass
+            result['instruction'] = ('Investigate this startup failure using the recorded evidence. Preserve completed work. '
+                'Reuse a ready controller service when suitable. Request a corrected launch only if needed; '
+                'request an operator decision only for an unresolved external prerequisite.')
+            return result
+
+    def postgresql_dependency(self, spec):
+        if 'postgresql' in spec:
+            return spec['postgresql']
+        # Older saved stands used these names before service dependencies
+        # could be declared.
+        if spec['id'] == 'stand-app-8082' and 'stand-postgresql-5434' in self._selection():
+            return 'stand-postgresql-5434'
+        return None
+
+    def launch_environment(self, value):
+        spec = value['spec']
+        argv = spec['argv']
+        spring = (Path(argv[0]).stem.lower() == 'java' and '-jar' in argv
+                  and any(arg.startswith('--spring.') for arg in argv))
+        if not spring or len(spec['ports']) != 1:
+            if 'postgresql' in spec:
+                raise ValueError('PostgreSQL binding requires a Spring Java service with one declared port')
+            return self.runner.env
+        dependency = self.postgresql_dependency(spec)
+        db_port = None
+        if dependency:
+            database = self.ready_service(dependency, value['task'] if 'postgresql' not in spec else None)
+            if (not database or database['spec']['health'] != {'tcp': True}
+                    or Path(database['spec']['argv'][0]).stem.lower() != 'postgres'
+                    or len(database['spec']['ports']) != 1):
+                raise ValueError('Approved PostgreSQL service is not ready: ' + dependency)
+            db_port = database['spec']['ports'][0]
+        return spring_environment(spec, self.runner.env, db_port)
 
     def prepare(self, spec, work, task):
         from controller import read, save, under
@@ -274,12 +414,13 @@ class Manager:
                 raise RuntimeError('Service port is occupied; existing listener preserved: ' + str(occupied_ports))
 
             log = path.parent / ('launch-' + str(time.time_ns()) + '.log')
+            env = self.launch_environment(value)
             value.update(status='starting', log=str(log))
             save(path, value)
             self.runner.progress('Стенд: запускаю ' + spec['id'] + '; проверяю готовность; журнал: ' + str(log))
             with log.open('wb') as output:
                 proc = launch_process(spec['argv'], cwd=Path(value['workspace']) / spec['cwd'],
-                    env=self.runner.env, stdin=-3, stdout=output, stderr=-2)
+                    env=env, stdin=-3, stdout=output, stderr=-2)
             self.active[identity] = proc
             value.update(pid=proc.pid, status='starting')
             save(path, value)
@@ -318,6 +459,7 @@ class Manager:
                                                     'ports': p['ports']} for p in listeners]
                     probe['reason'] = 'ready'
                     value.update(status='ready', ready_at=time.time(), readiness_probe=probe)
+                    value.pop('error', None)
                     save(path, value)
                     selected = self._selection()
                     selected[spec['id']] = identity
@@ -452,7 +594,9 @@ class Manager:
         if not self.folder.exists():
             return
         inventory = None
-        for value in self._selected_records():
+        records = self._selected_records()
+        # PostgreSQL has no service dependencies, so restore its listener first.
+        for value in sorted(records, key=lambda item: self.postgresql_dependency(item['spec']) is not None):
             path = self.folder / value['identity'] / 'service.json'
             if value['status'] in ('ready', 'stopped', 'starting'):
                 if value.get('pid') and value['status'] != 'stopped':

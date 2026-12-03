@@ -223,6 +223,28 @@ class ReviewCycleTests(unittest.TestCase):
         report['prior_findings']={'issue':{'status':'resolved','evidence':'task be checks now run the missing behavior test'}}
         self.assertEqual(review_cycle.validate_result(root,self.result(root,'model',report=report),sha,self.runner.cfg['requirements'],prior=prior)[0]['verdict'],'pass')
 
+    def test_adjudication_derives_verdict_from_evidence_bound_decisions(self):
+        root = self.fixture.root/'review'
+        root.mkdir()
+        expected = plan_review.prepare(root, self.runner.root/'input', self.candidate, root/'missing')
+        requirements = self.runner.cfg['requirements']
+        references = []
+        for path in ('.review-input/plan.json', '.review-input/packet/requirements.md'):
+            references.append({'path': path, 'quote': (root/path).read_text(encoding='utf-8').strip()})
+        issue = {'id': 'stand-port', 'text': 'The declared listener port is wrong'}
+        report = {
+            'verdict': 'pass', 'findings': [],
+            'coverage': {req: 'Reviewed against pinned inputs' for req in requirements},
+            'coverage_checks': {req: {'status': 'covered', 'reason': 'Available evidence',
+                                     'evidence': references} for req in requirements},
+            'decisions': {issue['id']: {'status': 'confirmed', 'reason': 'Wrong launch configuration',
+                                       'requirements': list(requirements), 'evidence': references}},
+        }
+        checked, _ = review_cycle.validate_adjudication(
+            root, self.result(root, 'model', report=report), expected, requirements, 'model', [issue])
+        self.assertEqual(checked['verdict'], 'changes')
+        self.assertEqual(checked['findings'], [issue['text']])
+
     def test_changes_change_strategy_and_no_progress_survives_restart(self):
         self.runner.state['preflight']={'config_sha256':digest(self.fixture.config),'passed':True}
         report={'verdict':'changes','findings':['task be lacks a behavior test'], 'coverage':{'REQ-BE':'gap','REQ-FE':'covered'}}

@@ -1245,20 +1245,19 @@ executed test names/counts, not just a successful command or test compilation.
         checks = task.get('checks', [])
         if checks:
             try:
-                if task['id'] == 'integration':
-                    from execution_inputs import missing_prerequisites, npm_prerequisite_checks
-                    missing = missing_prerequisites(self.main, checks, self.env)
-                    setup = npm_prerequisite_checks(self.main, missing, self.env)
-                    if setup:
-                        self.progress('Готовлю зависимости для итоговой проверки в интеграционной рабочей копии')
-                        results = self.checks(self.main, setup, 'integration-integration-prepare', stop_event=self.stop)
-                        record['integration_preparation'] = results
-                        self.persist()
-                        if failed := next((result for result in results if not result['ok']), None):
-                            raise Blocked('Не удалось подготовить зависимости для итоговой проверки. Журнал: '
-                                          + failed['log'])
-                        if snapshot(self.main)['status']:
-                            raise Blocked('Подготовка зависимостей изменила файлы интеграционной рабочей копии')
+                from execution_inputs import missing_prerequisites, npm_prerequisite_checks
+                missing = missing_prerequisites(self.main, checks, self.env)
+                setup = npm_prerequisite_checks(self.main, missing, self.env)
+                if setup:
+                    self.progress('Готовлю зависимости для проверки в интеграционной рабочей копии')
+                    results = self.checks(self.main, setup, 'integration-' + task['id'] + '-prepare', stop_event=self.stop)
+                    record['integration_preparation'] = results
+                    self.persist()
+                    if failed := next((result for result in results if not result['ok']), None):
+                        raise Blocked('Не удалось подготовить зависимости для интеграционной проверки. Журнал: '
+                                      + failed['log'])
+                    if snapshot(self.main)['status']:
+                        raise Blocked('Подготовка зависимостей изменила файлы интеграционной рабочей копии')
                 integration_results = self.checks(self.main, checks, 'integration-' + task['id'], stop_event=self.stop)
                 record['integration_checks'] = integration_results
                 self.persist()  # Persist check results immediately
@@ -1330,8 +1329,15 @@ executed test names/counts, not just a successful command or test compilation.
         self.services.restore(self.stop)
         import scope_repair
         import dynamic_scope
-        for task in tasks:
+        service_recovery = {q['id'] for q in operator_questions.questions(self.root)
+                            if q['topic'] == 'service-recovery'}
+        # A saved patch may already be committed without passing its checks.
+        # Finish that journal before applying another verified candidate.
+        resume_order = sorted(tasks, key=lambda task: 'integration_base' not in self.state['tasks'][task['id']])
+        for task in resume_order:
             record = self.state['tasks'][task['id']]
+            if record['status'] == 'waiting-user' and service_recovery.intersection(record.get('question_ids', [])):
+                record['status'] = 'pending'
             if record['status'] == 'waiting-user' and browser_workflow.obligations(self.root, task['id']):
                 record['status'] = 'pending'
             if record['status'] == 'waiting-user' and (scope_repair.needs_refresh(
@@ -1347,6 +1353,7 @@ executed test names/counts, not just a successful command or test compilation.
                     self.logger.info('Resuming integration: task_id=%s has_integration_base=%s has_integration_checks=%s',
                                    task['id'], 'integration_base' in record, 'integration_checks' in record)
                     self.integrate(task, record)
+                    operator_questions.resolve_task(self.root, task['id'])
                 else:
                     record['status'] = 'pending'
         (self.root / 'service-stop.json').unlink(missing_ok=True)
@@ -1404,10 +1411,14 @@ executed test names/counts, not just a successful command or test compilation.
                         accepted = future.result()
                         self.state['tasks'][task['id']] = accepted
                         self.persist()
-                        self.integrate(task, accepted)
-                        operator_questions.resolve_task(self.root, task['id'])
-                        done = sum(r['status'] == 'done' for r in self.state['tasks'].values())
-                        self.progress('Принято задач: ' + str(done) + '/' + str(len(tasks)))
+                        if any(r.get('integration_base') and r['status'] != 'done'
+                               for key, r in self.state['tasks'].items() if key != task['id']):
+                            self.progress(task['id'] + ': ревью пройдено; жду завершения предыдущей интеграции')
+                        else:
+                            self.integrate(task, accepted)
+                            operator_questions.resolve_task(self.root, task['id'])
+                            done = sum(r['status'] == 'done' for r in self.state['tasks'].values())
+                            self.progress('Принято задач: ' + str(done) + '/' + str(len(tasks)))
                     except dynamic_scope.ScopeWait as exc:
                         record = self.state['tasks'][task['id']]
                         record.update(status='waiting-scope', error=str(exc))

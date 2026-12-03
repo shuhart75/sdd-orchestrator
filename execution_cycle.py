@@ -1078,7 +1078,7 @@ def _execute_task_once(runner, task, record):
             persist()
         if value.get('status') == 'waiting-user':
             reply = questions.response(runner.root, value['question_id'])
-            if not reply:
+            if not reply and not (value.get('service_pending') and value.get('service_retry')):
                 raise CandidateStalled(value['model'] + ': waiting for operator')
             value['operator_answers'] = questions.replies(runner.root, task['id'])
             value['answer_generation'] = questions.fingerprint(value['operator_answers'])
@@ -1157,21 +1157,25 @@ def _execute_task_once(runner, task, record):
                 if value.get('service_pending'):
                     pending_service = value['service_pending']
                     answer = questions.response(runner.root, value['question_id'])
-                    if answer and (answer['text'] == 'Разрешить этот запуск' or value.get('service_retry')):
+                    if value.get('service_retry'):
+                        feedback = runner.services.recovery(pending_service, task['id'])
+                        questions.resolve_service_recovery(runner.root, value['question_id'])
+                    elif answer and answer['text'] == questions.SERVICE_START_OPTIONS[0]:
                         try:
-                            runner.services.ensure(pending_service, stop)
+                            service = runner.services.ensure(pending_service, stop)
                         except (RuntimeError, OSError, ValueError) as exc:
-                            value['question_id'] = questions.request(runner.root, task['id'], 'service-recovery',
-                                'Не удалось подготовить стенд. Как устранить причину или какой разрешённый запуск использовать?',
-                                details=str(exc), generation=value.get('answer_generation', ''), model=value['model'])
-                            value['status'] = 'waiting-user'
-                            value['service_retry'] = True
-                            persist()
-                            raise CandidateStalled('Service needs operator input')
-                    value['feedback'] = {'service': pending_service, 'operator_answer': answer,
+                            feedback = runner.services.recovery(pending_service, task['id'], exc)
+                            runner.progress(task['id'] + ': результат запуска сервиса передан исполнителю')
+                        else:
+                            feedback = {'service': service['spec']['id'], 'status': 'ready',
+                                        'health': service['spec']['health'], 'ports': service['spec']['ports']}
+                    else:
+                        feedback = {'service': pending_service, 'status': 'declined'}
+                    value['feedback'] = {**feedback, 'operator_answer': answer,
                                          'rule': 'Use ready controller services; never bypass a refusal.'}
                     value.pop('service_pending', None)
                     value.pop('service_retry', None)
+                    value.pop('question_id', None)
                     persist()
                 def resource_state(state):
                     value['resource_wait'] = {**state, 'resources': task['resources'], 'stage': value['stage']}

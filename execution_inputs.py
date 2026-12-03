@@ -59,9 +59,13 @@ def npm_prerequisite_checks(root, missing, env):
         cwd = item['check'].get('cwd', '.')
         folder = (root / cwd).resolve()
         modules = folder / 'node_modules'
-        if (item['kind'] != 'missing-dependency-entry' or not folder.is_relative_to(root)
+        entry = folder / item['path']
+        npm_shim = (item['kind'] == 'missing-executable'
+                    and entry.parent == modules / '.bin')
+        if ((item['kind'] != 'missing-dependency-entry' and not npm_shim)
+                or not folder.is_relative_to(root)
                 or modules.is_symlink()
-                or not Path(item['path']).is_relative_to(modules)
+                or not entry.is_relative_to(modules)
                 or not (folder / 'package.json').is_file()
                 or not any((folder / name).is_file()
                            for name in ('npm-shrinkwrap.json', 'package-lock.json'))):
