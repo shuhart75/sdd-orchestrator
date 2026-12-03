@@ -12,6 +12,8 @@ const labels = {waiting:'Нужен ответ', queued:'В очереди', run
   planning:'Планирование', blocked:'Заблокировано', failed:'Ошибка', interrupted:'Остановлено',
   stopped:'Остановлено', complete:'Завершено', pending:'Ожидает', done:'Принято', succeeded:'Операция завершена'};
 let diagnosticHistoryTask = null;
+const questionSubmissions = new Map();
+let lastAnswer = null;
 const actionNames = {new:'Создать поручение', message:'Передать уточнение', stop:'Остановить', resume:'Продолжить',
   diagnostics:'Снять диагностику', export:'Экспортировать результат'};
 const uuid = () => crypto.randomUUID().replaceAll('-','');
@@ -116,11 +118,50 @@ function taskCard(t) {
   if (t.total) row.append(node('small','Принято задач: ' + t.accepted + ' из ' + t.total,'step-count'));
   return row;
 }
-function question(box,title,options,respond,free) {
+function question(box, q, operation) {
+  const target = {project,task};
+  const wizard = operation != null;
+  const key = JSON.stringify([project,task,operation,q.id,q.revision]);
+  const free = wizard ? (['folder','file'].includes(q.kind) ? 'wizard:' + q.id : null)
+                      : 'answer:' + task + q.id + q.revision;
   const block = node('section','','panel focus wait');
-  block.append(node('h2','Нужен ваш ответ'),node('p',title,'question'));
+  block.append(node('h2','Нужен ваш ответ'),node('p',q.title,'question'));
   const choices = toolsBox();
-  options.forEach((option,index)=>choices.append(button(option,()=>respond(option,index))));
+  const feedback = node('p');
+  feedback.setAttribute('role','status');
+  function showStatus() {
+    const state = questionSubmissions.get(key);
+    feedback.textContent = state?.message || '';
+    feedback.hidden = !state;
+    for (const control of choices.querySelectorAll('button,textarea')) control.disabled = !!state?.locked;
+  }
+  async function submit(text,index) {
+    if (questionSubmissions.get(key)?.locked) return;
+    questionSubmissions.set(key,{locked:true,message:'Сохраняем ответ…'});
+    showStatus();
+    try {
+      const payload = wizard ? {action:'reply',operation,question:q.id,value:index ?? text}
+                             : {action:'answer',question:q.id,revision:q.revision,text};
+      // The mailbox and wizard bind retries to the question. Chat and lifecycle
+      // commands have independent receipts and may already be in flight.
+      const result = await api('/api/workspace',{...target,...payload});
+      if (result.saved !== true) throw Error('Сервер не подтвердил сохранение ответа.');
+      lastAnswer = {...target,text};
+      questionSubmissions.set(key,{locked:true,message:'Ответ сохранён.'});
+      if (free) sessionStorage.removeItem(free);
+    } catch(error) {
+      questionSubmissions.set(key,{locked:false,message:'Не удалось сохранить ответ. ' + error.message});
+    }
+    if (target.project === project && target.task === task) {
+      showStatus();
+      // A poll may have replaced this card while the request was in flight.
+      rendered = '';
+      await refresh();
+    }
+  }
+  for (const [index,option] of (q.options || []).entries()) {
+    choices.append(button(option,()=>submit(option,index)));
+  }
   if (free) {
     const field = node('textarea');
     field.setAttribute('aria-label','Ответ на вопрос');
@@ -128,10 +169,11 @@ function question(box,title,options,respond,free) {
     field.oninput = () => sessionStorage.setItem(free,field.value);
     choices.append(field,button('Ответить',async()=>{
       if (!field.value.trim()) { field.focus(); return; }
-      await respond(field.value.trim()); sessionStorage.removeItem(free);
+      await submit(field.value.trim());
     }));
   }
-  block.append(choices); box.append(block);
+  showStatus();
+  block.append(choices,feedback); box.append(block);
 }
 function drawSignals(container, signals) {
   const titles = {attention:'Требует внимания', watching:'Контроллер разбирается', closed:'Закрыто'};
@@ -174,18 +216,21 @@ function monitorSummary(d) {
 }
 function drawDetail(container,d) {
   container.append(monitorSummary(d));
-  drawSignals(container,d.signals || []);
   const active = d.operations.filter(o=>['waiting','running','queued'].includes(o.status));
+  const pendingDecisions = new Set((d.questions || []).map(q=>q.revision));
   for (const op of active) {
-    if (op.question && op.status === 'waiting') {
-      const q = op.question;
-      question(container,q.title,q.options || [],(text,index)=>command('reply',{
-        operation:op.id,question:q.id,value:index ?? text
-      }),q.kind === 'folder' || q.kind === 'file' ? 'wizard:' + q.id : null);
-    }
+    if (op.status === 'waiting' && op.question) pendingDecisions.add(op.question.id);
   }
-  for (const q of d.questions || []) question(container,q.title,q.options || [],
-    text=>command('answer',{question:q.id,text,revision:q.revision}), 'answer:' + task + q.id + q.revision);
+  drawSignals(container,(d.signals || []).filter(signal=>signal.kind !== 'decision' ||
+    signal.status === 'closed' || pendingDecisions.has(signal.proof)));
+  if (lastAnswer?.task === task && lastAnswer.project === project) {
+    const receipt=node('p','Ответ сохранён: '+lastAnswer.text,'panel');
+    receipt.setAttribute('role','status'); container.append(receipt);
+  }
+  for (const op of active) {
+    if (op.question && op.status === 'waiting') question(container,op.question,op.id);
+  }
+  for (const q of d.questions || []) question(container,q,null);
   for (const op of d.operations.slice(0,1)) {
     if (op.error || op.notice) container.append(node('p',op.error || op.notice,'panel'));
   }

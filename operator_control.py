@@ -8,9 +8,14 @@ import uuid
 from platform_support import FileLock
 
 
+# Status callers in the web worker and the observer share a process. Their
+# short probes must not mistake each other's lock for a running controller.
+_probe_lock = threading.Lock()
+
+
 def active(root):
     try:
-        with FileLock(Path(root) / 'run.lock'):
+        with _probe_lock, FileLock(Path(root) / 'run.lock'):
             return False
     except BlockingIOError:
         return True
