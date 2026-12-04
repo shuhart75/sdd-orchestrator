@@ -98,7 +98,8 @@ async function command(action, extra={}, id) {
     const receipt = await api('/api/workspace',{...payload,id:pending.id});
     sessionStorage.removeItem('workspace-command');
     if (project === target.project && task === target.task) {
-      if (receipt.task) await navigate(project,receipt.task);
+      if (receipt.removed) await navigate(null);
+      else if (receipt.task) await navigate(project,receipt.task);
       else if (receipt.project) await navigate(receipt.project);
       else await refresh();
     }
@@ -123,7 +124,7 @@ function question(box, q, operation) {
   const target = {project,task};
   const wizard = operation != null;
   const key = JSON.stringify([project,task,operation,q.id,q.revision]);
-  const free = wizard ? (['folder','file'].includes(q.kind) ? 'wizard:' + q.id : null)
+  const free = wizard ? (['folder','file','text'].includes(q.kind) ? 'wizard:' + q.id : null)
                       : 'answer:' + task + q.id + q.revision;
   const block = node('section','','panel focus wait');
   block.append(node('h2','Нужен ваш ответ'),node('p',q.title,'question'));
@@ -316,7 +317,20 @@ function drawDetail(container,d) {
     }
   } else {
     const op=d.operations[0];
-    if (op) container.append(node('p',op.messages?.at(-1) || labels[op.status] || op.status));
+    if (op?.general) {
+      const panel = node('section','','panel focus');
+      const phases = {execution:'Выполнение поручения',research:'Параллельное исследование',review:'Проверка аудитором'};
+      panel.append(node('h2', op.status === 'succeeded' ? 'Результат поручения' :
+        op.status === 'waiting' ? 'Ожидается ваш ответ' : phases[op.phase] || labels[op.status]));
+      for (const item of op.answers || []) panel.append(node('p',item.question),node('p','Ваш ответ: '+item.operator,'task-text'));
+      if (op.result) panel.append(node('p',op.result,'task-text'));
+      else if (op.messages?.length) panel.append(node('p',op.messages.at(-1)));
+      for (const item of op.activity || []) panel.append(node('small',
+        'Ответов инструментов: '+item.results+' из '+item.calls+' · '+Math.floor(item.elapsed)+' с','step-count'));
+      if (['queued','running','waiting'].includes(op.status))
+        panel.append(button('Остановить поручение',()=>command('cancel',{operation:op.id})));
+      container.append(panel);
+    } else if (op) container.append(node('p',op.messages?.at(-1) || labels[op.status] || op.status));
   }
   const artifacts = d.operations.filter(op=>op.artifact && op.status==='succeeded');
   const reports = artifacts.filter(op=>op.action==='diagnostics');
@@ -370,16 +384,33 @@ function message(who,text) {
   const line=node('div','','message' + (who==='Вы'?' mine':''));
   line.append(node('small',who),node('span',text)); $('messages').append(line);
 }
-function render() {
-  const p = model.projects.find(item=>item.id===project), t = model.tasks.find(item=>item.id===task);
-  const d = model.detail;
+function drawProjects() {
+  if (!model) return;
   const nav=$('projects');
   nav.replaceChildren();
-  for (const item of model.projects) {
+  const query = $('projectSearch').value.trim().toLocaleLowerCase('ru');
+  const order = $('projectSort').value;
+  const projects = model.projects.filter(item=>
+    [item.name,item.source,item.kind].some(text=>text.toLocaleLowerCase('ru').includes(query)));
+  projects.sort((a,b)=>{
+    if (order === 'activity' && a.last_activity !== b.last_activity) return b.last_activity-a.last_activity;
+    if (order === 'kind' && a.kind !== b.kind) return a.kind.localeCompare(b.kind,'ru');
+    return a.name.localeCompare(b.name,'ru');
+  });
+  for (const item of projects) {
     const count=model.tasks.filter(row=>row.project===item.id && (row.attention?.length || row.status==='waiting')).length;
     const b=button(count ? item.name+' · требуют внимания: '+count : item.name,()=>navigate(item.id)); b.setAttribute('aria-current',String(item.id===project)); nav.append(b);
   }
+  if (!projects.length && query) nav.append(node('small','Проекты не найдены'));
   nav.append(button('+ Создать проект',()=>$('creator').showModal()));
+}
+$('projectSearch').oninput = drawProjects;
+$('projectSort').value = localStorage.getItem('sdd-project-sort') || 'name';
+$('projectSort').onchange = ()=>{localStorage.setItem('sdd-project-sort',$('projectSort').value); drawProjects();};
+function render() {
+  const p = model.projects.find(item=>item.id===project), t = model.tasks.find(item=>item.id===task);
+  const d = model.detail;
+  drawProjects();
   $('breadcrumb').replaceChildren(t ? button('‹ '+p.name,()=>navigate(project),'link') : node('span','Рабочее пространство'));
   const view=$('view');
   view.replaceChildren(node('small',p ? (t ? 'Поручение · '+p.name : 'Проект · '+p.kind) : 'Проекты'),
@@ -388,6 +419,10 @@ function render() {
   const list=model.tasks.filter(row=>row.project===project);
   if (t && d) drawDetail(view,d);
   else if (p) {
+    view.append(button('Удалить из списка',async()=>{
+      if (window.confirm('Удалить проект «'+p.name+'» из списка? Папка и сохранённые поручения останутся на диске.'))
+        await command('delete-project');
+    },'link'));
     const waiting=list.filter(row=>row.status==='waiting' || row.attention?.length);
     if (waiting.length) {
       const attention=node('section','','panel focus wait');
@@ -405,7 +440,8 @@ function render() {
   $('direct').textContent = t ? 'Передать уточнение' : 'Создать поручение';
   $('direct').value = t ? 'message' : 'new';
   $('direct').disabled = !!t && !d?.revision;
-  const bases = list.filter(row=>row.ready);
+  $('direct').hidden = p?.kind === 'Общий' && (!t || !d?.revision);
+  const bases = p?.kind === 'Общий' ? [] : list.filter(row=>row.ready);
   const previousBase = $('base').value;
   const baseScope = project + '/' + (task || '');
   const previousProject = $('base').dataset.project;
@@ -417,8 +453,9 @@ function render() {
     ? previousBase : defaultBase;
   $('base').dataset.project = baseScope;
   $('advanced').href = d?.run_key ? '/operator?run=' + d.run_key : '/operator';
-  $('entryLabel').textContent = 'Сообщение агенту';
-  $('entry').placeholder = t ? 'Спросите о ходе работы или уточните задачу' : 'Опишите поручение или задайте вопрос';
+  $('entryLabel').textContent = !t && p?.kind === 'Общий' ? 'Поручение агенту' : 'Сообщение агенту';
+  const followup = d?.operations?.some(op=>op.id === task && op.general && op.status === 'succeeded');
+  $('entry').placeholder = followup ? 'Продолжите работу с этим результатом' : t ? 'Спросите о ходе работы или уточните задачу' : 'Опишите поручение или задайте вопрос';
   const stream=$('messages');
   const pinned=stream.scrollHeight-stream.scrollTop-stream.clientHeight<12;
   stream.replaceChildren();
@@ -480,7 +517,10 @@ $('composer').onsubmit=async event=>{
   const text=$('entry').value.trim(), key=draftKey();
   if (!text || busy) return;
   try {
-    if (await command(event.submitter?.value || 'chat',{text})) {
+    const generalProject = !task && model.projects.find(item=>item.id===project)?.kind === 'Общий';
+    const completed = model.detail?.operations?.some(op=>op.id === task && op.general && op.status === 'succeeded');
+    const action = generalProject || completed ? 'new' : event.submitter?.value || 'chat';
+    if (await command(action,{text})) {
       sessionStorage.removeItem(key);
       if (draftKey()===key && $('entry').value.trim()===text) $('entry').value='';
     }
@@ -491,7 +531,7 @@ function updateSource() {
   const remote=sourceMode()==='remote';
   $('sourceChoice').hidden=$('kind').value==='Общий'; $('localSource').hidden=remote;
   $('remoteSource').hidden=!remote; $('remote').disabled=!remote; $('remote').required=remote;
-  $('kindHint').textContent=sourceMode()==='folder'?'Контроллер создаст рабочую копию папки для каждого поручения.':'Каждое поручение получит отдельную рабочую копию.';
+  $('kindHint').textContent=sourceMode()==='folder'?'Агенты работают прямо в выбранной папке и читают её правила.':'Каждое поручение получит отдельную рабочую копию.';
 }
 $('sourceMode').onchange=$('kind').onchange=updateSource;
 let listing = 0;

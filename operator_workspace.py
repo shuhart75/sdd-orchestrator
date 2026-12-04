@@ -4,7 +4,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 from urllib.parse import urlsplit
 
@@ -51,24 +50,7 @@ def prepare_source(folder, source, mode, commit=None):
         git(folder, '-c', 'protocol.allow=never', '-c', 'protocol.https.allow=always',
             '-c', 'protocol.ssh.allow=always', 'clone', '--', remote_url(source), str(dest))
     else:
-        original = Path(source).resolve(strict=True)
-        if not original.is_dir() or dest.resolve().is_relative_to(original):
-            raise ValueError('Папка проекта включает каталог данных контроллера.')
-        # Retain folder rules. Never follow links outside the selected tree.
-        def ignore(directory, names):
-            omitted = []
-            for name in names:
-                item = Path(directory)/name
-                if name == '.git':
-                    omitted.append(name)
-                elif item.is_symlink() or not (item.is_file() or item.is_dir()):
-                    raise ValueError('Для копии общего проекта нужен обычный файл или папка: ' + str(item))
-            return omitted
-        shutil.copytree(original, dest, ignore=ignore)
-        git(dest, 'init', '--quiet')
-        git(dest, 'add', '--all')
-        git(dest, '-c', 'user.name=SDD', '-c', 'user.email=sdd@localhost',
-            '-c', 'commit.gpgSign=false', 'commit', '--allow-empty', '-m', 'Project folder snapshot')
+        raise ValueError('Неизвестный режим рабочей копии.')
     return dest
 
 
@@ -151,7 +133,7 @@ class Workspace:
         record = dict(id=key, name=name, source=source, kind=kind, source_mode=mode)
         with FileLock(self.projects_file.with_suffix('.lock')):
             projects = self.registered()
-            if key in projects and projects[key] != record:
+            if key in projects and not projects[key].get('deleted') and projects[key] != record:
                 raise ValueError('Проект с этим источником уже зарегистрирован.')
             projects[key] = record
             save(self.projects_file, projects)
@@ -205,7 +187,8 @@ class Workspace:
             t['operations'] = [o for o in operations if o['action'] != 'chat' and
                                ((o.get('workspace') or {}).get('task') == t['id']
                                 or o['id'] == t['id'] or (t['config'] and o.get('config') == t['config']))]
-        return projects, tasks
+        visible = {key: p for key, p in projects.items() if not p.get('deleted')}
+        return visible, {key: t for key, t in tasks.items() if t['project'] in visible}
 
     def assignment_section(self, project, selected, section, *, key=None, path=None):
         from operator_results import assignment, material
@@ -281,9 +264,18 @@ class Workspace:
             rows.append(dict(attention=attention,id=t['id'], project=t['project'], name=t['name'], status=status,
                              accepted=accepted, total=len(units), parent=t.get('parent'),
                              ready=self.ready(root,state) if root else False))
+        for item in projects.values():
+            item['last_activity'] = 0
+        for t in tasks.values():
+            item = projects[t['project']]
+            for op in t['operations']:
+                item['last_activity'] = max(item['last_activity'], op.get('updated_at') or op['created_at'])
         chats = []
         for op in operations:
             binding = op.get('workspace') or {}
+            owner = projects.get(binding.get('project'))
+            if owner and op['action'] == 'chat':
+                owner['last_activity'] = max(owner['last_activity'], op.get('updated_at') or op['created_at'])
             if op['action'] == 'chat' and binding.get('project') == project and binding.get('task') == selected:
                 request = read(self.server.actions.path(op['id'])/'request.json')
                 chats.append(dict(id=op['id'], text=request['chat_context']['message'], status=op['status'],
@@ -306,7 +298,22 @@ class Workspace:
             return self.register(value)
         operations = self.server.actions.operations(history=True)
         projects, tasks = self.catalog(operations)
+        if action == 'delete-project' and self.registered().get(value['project'], {}).get('deleted'):
+            return {'removed': value['project']}
         p = projects[value['project']]
+        if action == 'delete-project':
+            ongoing = {'running', 'queued', 'waiting'}
+            for task in tasks.values():
+                if task['project'] != p['id']:
+                    continue
+                if (any(op['status'] in ongoing for op in task['operations'])
+                        or (task['config'] and operator_control.active(Path(task['config']).parent))):
+                    raise ValueError('В проекте есть активное поручение. Завершите или остановите его перед удалением.')
+            with FileLock(self.projects_file.with_suffix('.lock')):
+                stored = self.registered()
+                stored[p['id']] = {**p, 'deleted': True}
+                save(self.projects_file, stored)
+            return {'removed': p['id']}
         if action == 'chat':
             selected = value.get('task')
             if selected and tasks[selected]['project'] != p['id']:
@@ -330,6 +337,8 @@ class Workspace:
             source, mode = p['source'], p['source_mode']
             parent = value.get('base')
             commit = None
+            if parent and mode == 'folder':
+                raise ValueError('Общее поручение выполняется в выбранной папке проекта.')
             if parent:
                 base = tasks[parent]
                 if base['project'] != p['id'] or not base['config']:
@@ -343,6 +352,13 @@ class Workspace:
                 source, mode = str(root/'work'/'main'), 'accepted'
             brief = dict(project=source, title=description.splitlines()[0][:100], description=description,
                          constraints='', criteria='', references='', attachments=[])
+            if mode == 'folder' and value.get('task'):
+                previous = tasks[value['task']]
+                if previous['project'] != p['id']:
+                    raise ValueError('Поручение принадлежит другому проекту.')
+                op = next((op for op in previous['operations'] if op['id'] == previous['id']), {})
+                if op.get('general') and op.get('status') == 'succeeded':
+                    parent = previous['id']
             self.server.actions.submit(None, dict(id=key, revision=revision(None), action='new', brief=brief),
                                        workspace=dict(project=p['id'], task=key, source_mode=mode,parent=parent,commit=commit))
             return {'task': key}

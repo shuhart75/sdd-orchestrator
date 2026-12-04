@@ -6,7 +6,7 @@ import uuid
 
 from controller import read, save
 from operator_actions import Actions
-from operator_workspace import Workspace, prepare_source, git, project_key, agent_reply
+from operator_workspace import Workspace, project_key, agent_reply
 
 
 class ProjectWorkspaceTests(unittest.TestCase):
@@ -90,15 +90,63 @@ class ProjectWorkspaceTests(unittest.TestCase):
         self.assertEqual({q['id'] for q in self.workspace.view(key, self.project)['detail']['questions']},
                          {old, approval})
 
-    def test_general_source_copies_rules_and_empty_folders_do_not_require_git(self):
-        folder = self.root/'operation'
-        folder.mkdir()
-        (self.source/'AGENTS.md').write_text('Project rules', encoding='utf-8')
-        dest = prepare_source(folder,str(self.source),'folder')
-        self.assertEqual(git(dest,'show','HEAD:AGENTS.md'),'Project rules')
+    def test_general_task_uses_selected_folder_and_independent_review(self):
+        from operator_worker import perform
+        (self.source/'AGENTS.md').write_text('Local rules', encoding='utf-8')
+        try:
+            (self.source/'Prototipes').symlink_to(self.source/'absent')
+        except OSError:
+            pass  # Windows accounts may lack symlink privileges.
+        task = self.new_task()
+        folder = self.root/'control'/task
+        def session(cli, cwd, prompt, log, *, approval_mode, **kwargs):
+            self.assertEqual(cwd, self.source)
+            self.assertIn('AGENTS.md', prompt)
+            self.assertTrue(log.is_relative_to(folder))
+            role = log.name.split('-')[0]
+            if role == 'execution' and 'local evidence' not in prompt:
+                answer = '{"research":["inspect A","inspect B"]}'
+            elif role == 'research':
+                answer = 'local evidence'
+            elif role == 'execution':
+                answer = '{"result":"готово"}'
+            else:
+                self.assertEqual(role, 'review')
+                answer = '{"accepted":true}'
+            self.assertEqual(approval_mode, 'auto-edit' if role == 'execution' else 'plan')
+            return dict(ok=True, text=answer)
+        with patch('bootstrap.find_cli', return_value='gigacode'), patch('general_assignment.run_session', side_effect=session):
+            self.assertEqual(perform(folder), 0)
+        result = self.workspace.view(task, self.project)['detail']['operations'][0]
+        self.assertEqual((result['status'], result['result']), ('succeeded', 'готово'))
+        self.assertFalse((folder/'source').exists())
         self.assertFalse((self.source/'.git').exists())
-        with self.assertRaises(ValueError):
-            prepare_source(folder,str(self.root),'folder')
+        self.assertGreater(self.workspace.view(None)['projects'][0]['last_activity'], 0)
+        self.workspace.command(dict(action='delete-project', project=self.project))
+        self.assertEqual(self.workspace.view(None)['projects'], [])
+        self.assertTrue((self.source/'AGENTS.md').is_file())
+        self.assertTrue((folder/'state.json').is_file())
+        restored = self.workspace.register(dict(kind='Общий', name='Материалы',
+                                                source_mode='folder', source=str(self.source)))
+        self.assertEqual(restored['project'], self.project)
+        self.assertEqual(self.workspace.view(task, self.project)['detail']['operations'][0]['result'], 'готово')
+
+    def test_general_questions_are_researched_before_asking_the_operator(self):
+        from operator_worker import perform, WebUI
+        from unittest.mock import call
+        task = self.new_task()
+        folder = self.root/'control'/task
+        responses = ['{"question":"Где данные?"}', '{"answer":"В папке input"}',
+                     '{"question":"Какой выбор утверждён?"}', '{"needs_user":true}',
+                     '{"result":"Готово"}', '{"correction":"Укажите источник"}',
+                     '{"result":"Источник input"}', '{"accepted":true}']
+        with patch('bootstrap.find_cli', return_value='gigacode'), patch(
+                'general_assignment.run_session', side_effect=[dict(ok=True, text=s) for s in responses]), patch.object(
+                WebUI, 'ask', return_value='Вариант Б') as ask:
+            self.assertEqual(perform(folder), 0)
+        self.assertEqual(ask.call_args_list, [call('text', 'Какой выбор утверждён?')])
+        self.assertEqual(read(folder/'state.json')['result'], 'Источник input')
+        self.assertEqual(read(folder/'state.json')['answers'][0]['operator'], 'Вариант Б')
 
     def test_legacy_run_progress_and_ready_base(self):
         config = self.root/'runs'/'old'/'config.json'

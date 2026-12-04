@@ -162,6 +162,11 @@ class Actions:
         folder = self.path(key)
         with FileLock(self.folder/'submit.lock'):
             state = read(folder/'state.json')
+            request = read(folder/'request.json')
+            general = (request.get('workspace') or {}).get('source_mode') == 'folder' and request['action'] == 'new' and not state.get('config')
+            if general and state['status'] in ('running', 'queued', 'waiting'):
+                save(folder/'cancel.json', {'cancel': True})
+                return {'cancelled': True}
             qid = (state.get('question') or {}).get('id', '')
             if state.get('status') != 'waiting' or (folder/('reply-' + qid + '.json')).exists():
                 raise ValueError('Мастер уже продолжен. Для остановки работы используйте отдельное действие.')
