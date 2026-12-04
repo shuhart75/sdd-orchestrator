@@ -16,7 +16,7 @@ let diagnosticHistoryTask = null;
 const questionSubmissions = new Map();
 const expandedMessages = new Set();
 const actionNames = {new:'Создать поручение', message:'Передать уточнение', stop:'Остановить', resume:'Продолжить',
-  diagnostics:'Скачать диагностику', export:'Экспортировать результат'};
+  diagnostics:'Скачать новую диагностику', export:'Экспортировать результат'};
 const uuid = () => crypto.randomUUID().replaceAll('-','');
 function node(tag,text,cls) {
   const el = document.createElement(tag);
