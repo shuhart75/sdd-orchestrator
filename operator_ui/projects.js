@@ -311,7 +311,18 @@ function drawDetail(container,d) {
     if (d.run.ready) container.append(node('p','Рабочая копия результата: ' + d.workdir));
     if (d.tasks.length) {
       const list=node('ul');
-      for (const t of d.tasks) list.append(node('li',t.title + ' · ' + (labels[t.status] || t.status)));
+      for (const t of d.tasks) {
+        const acceptedAt = t.integrated_at ? ' · ' + new Date(t.integrated_at * 1000).toLocaleString('ru-RU') : '';
+        const row = node('li', t.title + ' · ' + (labels[t.status] || t.status) + acceptedAt);
+        if (t.error && ['blocked', 'waiting-user'].includes(t.status)) row.append(node('p', t.error));
+        if (t.resolved_errors?.length) {
+          const history = node('details');
+          history.append(node('summary','Устранённые ошибки'));
+          for (const entry of t.resolved_errors) history.append(node('p', entry.message));
+          row.append(history);
+        }
+        list.append(row);
+      }
       container.append(node('h2','План поручения'),list);
     }
   } else {

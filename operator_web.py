@@ -132,10 +132,7 @@ class OperatorServer(ThreadingHTTPServer):
         records = questions.questions(self.root) if self.config else []
         from browser_workflow import obligations
         browser_checks = obligations(self.root) if self.config else []
-        delegated_ids = {item['id'] for item in browser_checks}
-        retry_ids = {q['id'] for q in state.get('service_retries', [])}
-        state['questions'] = [q for q in records if not q.get('answer') and not q.get('resolved')
-                              and q['id'] not in delegated_ids and q['id'] not in retry_ids]
+        actionable_ids = {q['id'] for q in state.get('questions', [])}
         view = operator_view.project(state)
         view['browser_checks'] = browser_checks
         view['project_links'] = self.project_links.view(self.run_key(), records)
@@ -148,7 +145,7 @@ class OperatorServer(ThreadingHTTPServer):
             if question.get('answer'):
                 item['answer'] = {key: question['answer'].get(key) for key in ('text', 'explanation', 'answered_at')}
                 view['answers'].append(item)
-            elif not question.get('resolved') and question['id'] not in delegated_ids and question['id'] not in retry_ids:
+            elif question['id'] in actionable_ids:
                 view['questions'].append(item)
         view['answers'].sort(key=lambda q: q['answer'].get('answered_at') or 0, reverse=True)
         for operation, raw in zip(view['execution']['operations'], state.get('operations', [])):

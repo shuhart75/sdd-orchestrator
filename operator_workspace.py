@@ -263,8 +263,7 @@ class Workspace:
             state = read(root/'state.json') if root else {}
             units = state.get('tasks', {})
             accepted = sum(unit.get('status') == 'done' for unit in units.values())
-            mailbox = operator_questions.questions(root, pending_only=True) if root else []
-            questions = [q for q in mailbox if not operator_questions.service_retry_scheduled(q, state)]
+            questions = operator_questions.actionable(root, state) if root else []
             needs_answer = pending or questions
             status = 'waiting' if needs_answer else t['status']
             if root and not needs_answer and status == 'running' and not operator_control.active(root):

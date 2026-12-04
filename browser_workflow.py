@@ -193,8 +193,7 @@ def release(root, key, result):
         record = json.loads(path.read_text())
         record.update(status='needs-human', events_path=result['events_path'], updated_at=time.time())
         save(path, record)
-    from desktop_notifications import notify_question
-    notify_question(root, key)
+    questions.notify_actionable(root, state=None, ids=[key])
     return True
 
 

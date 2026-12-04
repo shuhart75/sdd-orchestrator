@@ -1289,7 +1289,11 @@ executed test names/counts, not just a successful command or test compilation.
         else:
             self.logger.warning('No integration checks defined: task_id=%s', task['id'])
 
-        record.update(status='done', integrated_head=head)
+        finished_at = time.time()
+        error = record.pop('error', None)
+        if error:
+            record.setdefault('resolved_errors', []).append({'message': error, 'resolved_at': finished_at})
+        record.update(status='done', integrated_head=head, integrated_at=finished_at)
         self.state['main_head'] = head
         self.persist()
         self.logger.info('Integration succeeded: task_id=%s head=%s', task['id'], head[:12])
@@ -1336,7 +1340,7 @@ executed test names/counts, not just a successful command or test compilation.
         import scope_repair
         import dynamic_scope
         service_recovery = {q['id'] for q in operator_questions.questions(self.root)
-                            if q['topic'] == 'service-recovery'}
+                            if q['topic'] == 'service-recovery' or operator_questions.legacy_service_approval(q)}
         # A saved patch may already be committed without passing its checks.
         # Finish that journal before applying another verified candidate.
         resume_order = sorted(tasks, key=lambda task: 'integration_base' not in self.state['tasks'][task['id']])
@@ -1446,6 +1450,9 @@ executed test names/counts, not just a successful command or test compilation.
                     finally:
                         self.scopes.finish(task)
                     self.persist()
+                    if self.state['tasks'][task['id']]['status'] == 'waiting-user':
+                        operator_questions.notify_actionable(self.root, self.state,
+                            self.state['tasks'][task['id']].get('question_ids', []))
                     operator_input.report(self, 'running')
                     run_status.publish(self)
         if self.stop.is_set():
@@ -1460,6 +1467,7 @@ executed test names/counts, not just a successful command or test compilation.
         while any(operator_questions.is_verification(q) for q in operator_questions.questions(self.root, pending_only=True)):
             self.state['status'] = 'waiting-user'
             self.persist()
+            operator_questions.notify_actionable(self.root, self.state)
             run_status.publish(self)
             if self.stop.wait(.5):
                 self.state['status'] = 'interrupted'
@@ -1516,7 +1524,6 @@ executed test names/counts, not just a successful command or test compilation.
                    'operator_revision': self.state['operator_revision']['id']}
         if rec.get('status') in ('blocked', 'waiting-user'):
             rec['status'] = 'running'
-            rec.pop('error', None)
         rec['operator_revision'] = self.state['operator_revision']['id']
         self.state['integration'] = rec
         self.persist()
@@ -1534,14 +1541,14 @@ executed test names/counts, not just a successful command or test compilation.
                     # Human evidence changed after review; revalidate the saved variant.
                     continue
                 except operator_questions.WaitingForOperator as exc:
-                    self.state['integration'].update(status='waiting-user', error=str(exc))
+                    self.state['integration'].update(status='waiting-user', error=str(exc), question_ids=exc.question_ids)
                     self.persist()
+                    operator_questions.notify_actionable(self.root, self.state, exc.question_ids)
                     run_status.publish(self)
                     while not any(operator_questions.response(self.root, key) for key in exc.question_ids):
                         if self.stop.wait(.5):
                             raise Interrupted('Ожидание ответа остановлено; вопрос и рабочие файлы сохранены')
                     self.state['integration'].update(status='running')
-                    self.state['integration'].pop('error', None)
                     self.persist()
                     run_status.publish(self)
             if accepted.get('acceptance_revision') != acceptance_revision.identity(self):
