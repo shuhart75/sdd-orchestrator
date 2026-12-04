@@ -207,6 +207,22 @@ class Workspace:
                                 or o['id'] == t['id'] or (t['config'] and o.get('config') == t['config']))]
         return projects, tasks
 
+    def assignment_section(self, project, selected, section, *, key=None, path=None):
+        from operator_results import assignment, material
+        _, tasks = self.catalog(self.server.actions.operations(history=True))
+        task = tasks.get(selected)
+        if not task or task['project'] != project:
+            raise ValueError('Поручение не найдено в выбранном проекте.')
+        root = Path(task['config']).parent if task['config'] else None
+        if section == 'material':
+            return material(root, key, path)
+        brief = {'title': task['name'], 'description': task['brief']}
+        creation = next((op for op in task['operations'] if op['action'] == 'new' and op['id'] == selected), None)
+        if creation:
+            request = read(self.server.actions.path(selected)/'request.json')
+            brief = request['intent'].get('brief') or brief
+        return assignment(root, brief, section)
+
     def view(self, selected, project=None):
         operations = self.server.actions.operations(history=True)
         projects, tasks = self.catalog(operations)

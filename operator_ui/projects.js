@@ -216,7 +216,10 @@ function monitorSummary(d) {
   return panel;
 }
 function drawDetail(container,d) {
-  container.append(monitorSummary(d));
+  const sections = toolsBox();
+  sections.append(button('Постановка задачи',()=>openAssignment('brief')));
+  if (d.run) sections.append(button('Результат и доказательства',()=>openAssignment('results')));
+  container.append(sections,monitorSummary(d));
   const active = d.operations.filter(o=>['waiting','running','queued'].includes(o.status));
   const pendingDecisions = new Set((d.questions || []).map(q=>q.revision));
   for (const op of active) {
