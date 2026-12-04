@@ -183,6 +183,8 @@ class GeneralPlan:
     def accept_output(self, step, output):
         if 'retry' in output and step['status'] != 'reconcile':
             raise ValueError('Повтор записи требует проверки результата предыдущей попытки.')
+        if len(output) != 1:
+            raise ValueError('Неоднозначный ответ исполнителя шага.')
         for field, status in [('result','review'), ('question','question'), ('wait','external'), ('retry','pending')]:
             if string(output.get(field)):
                 key = {'result':'candidate','retry':'remaining'}.get(field,field)
@@ -232,7 +234,7 @@ class GeneralPlan:
             if step['status'] == 'review':
                 verdict = self.ask_model('review','Проверь критерий шага и результат по фактам. '
                     'Верни {"accepted":true} или {"correction":"конкретное замечание"}.', self.data(step))
-                if verdict.get('accepted') is True:
+                if verdict == {'accepted':True}:
                     step.update(status='done',result=step.pop('candidate'),updated_at=time.time())
                     self.persist()
                 else:
@@ -318,7 +320,7 @@ class GeneralPlan:
             if all(step['status']=='done' for step in self.state['steps']):
                 self.ui.write(phase='review')
                 verdict = self.ask_model('review', FINAL, self.state)
-                if string(verdict.get('result')):
+                if set(verdict) == {'result'} and string(verdict['result']):
                     return verdict['result']
                 step = next((s for s in self.state['steps'] if s['id']==verdict.get('step')), None)
                 if step is None:

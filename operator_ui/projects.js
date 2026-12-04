@@ -46,7 +46,13 @@ async function api(path, payload) {
   if (!response.ok) throw Error(data.error || 'Запрос не выполнен.');
   return data;
 }
-function draftKey() { return 'sdd-draft:' + project + '/' + (task || 'project'); }
+function openGeneralQuestion() {
+  return model?.detail?.general && model.detail.operations.find(op=>op.status==='waiting' && op.question?.kind==='text');
+}
+function draftKey() {
+  const question = openGeneralQuestion();
+  return 'sdd-draft:' + project + '/' + (task || 'project') + (question ? '/'+question.question.id : '');
+}
 function navigate(p,t=null) {
   generation++; project=p; task=t; model=null; rendered='';
   const query = new URLSearchParams();
@@ -653,7 +659,11 @@ function render() {
     ? previousBase : defaultBase;
   $('base').dataset.project = baseScope;
   $('advanced').href = d?.run_key ? '/operator?run=' + d.run_key : '/operator';
-  const pendingAnswer = d?.general && d.operations.find(op=>op.status==='waiting' && op.question?.kind==='text');
+  const pendingAnswer = openGeneralQuestion();
+  if ($('entry').dataset.draft !== draftKey()) {
+    $('entry').dataset.draft = draftKey();
+    $('entry').value = sessionStorage.getItem(draftKey()) || '';
+  }
   $('entryLabel').textContent = pendingAnswer ? pendingAnswer.question.title :
     !t && p?.kind === 'Общий' ? 'Поручение агенту' : 'Сообщение агенту';
   const followup = d?.operations?.some(op=>op.id === task && op.general && op.status === 'succeeded');
@@ -677,7 +687,7 @@ $('composer').onsubmit=async event=>{
     const generalProject = !task && model.projects.find(item=>item.id===project)?.kind === 'Общий';
     const completed = model.detail?.operations?.some(op=>op.id === task && op.general && op.status === 'succeeded');
     const action = generalProject || completed ? 'new' : event.submitter?.value || 'chat';
-    const pending = model.detail?.general && model.detail.operations.find(op=>op.status==='waiting' && op.question?.kind==='text');
+    const pending = openGeneralQuestion();
     const receipt = pending ? await command('reply',{operation:pending.id,question:pending.question.id,value:text})
                             : await command(action,{text});
     if (receipt) {

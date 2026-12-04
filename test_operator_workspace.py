@@ -175,6 +175,20 @@ class ProjectWorkspaceTests(unittest.TestCase):
         self.assertEqual(restored['project'], self.project)
         self.assertEqual(self.workspace.view(task, self.project)['detail']['operations'][0]['result'], 'готово')
 
+    def test_resume_general_relaunches_same_task_and_deduplicates_the_request(self):
+        task = self.new_task()
+        folder = self.root/'control'/task
+        save(folder/'general-plan.json', dict(steps=[], answers=[], sources=[]))
+        save(folder/'state.json', dict(status='stopped',general=True))
+        save(folder/'cancel.json', dict(cancel=True))
+        payload = dict(action='resume-general', task=task, project=self.project, id=uuid.uuid4().hex)
+        self.assertEqual(self.workspace.command(payload), {'saved':True})
+        self.assertEqual(self.workspace.command(payload), {'saved':True})
+        self.assertEqual(self.workspace.server.actions.scope.launch.call_count, 2)
+        self.assertFalse((folder/'cancel.json').exists())
+        self.assertEqual(read(folder/'state.json')['status'], 'queued')
+        self.assertTrue((folder/'general-plan.json').is_file())
+
     def test_general_failure_exposes_auditor_state_and_downloadable_diagnostics(self):
         import json
         from operator_worker import perform

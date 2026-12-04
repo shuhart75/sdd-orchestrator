@@ -146,7 +146,7 @@ class Monitor:
                     plan = read(plan_path)
                     for step in plan['steps']:
                         key = 'external-' + step['id']
-                        if step['status'] == 'external' and op['status'] == 'running':
+                        if step['status'] == 'external' and op['status'] in ('running','waiting'):
                             facts[key] = signal('external', ATTENTION, 'Ожидается внешнее действие',
                                                 step['wait'], step['id'])
                         elif key in previous:
