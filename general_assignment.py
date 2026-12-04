@@ -8,15 +8,15 @@ import time
 import bootstrap
 from controller import Interrupted, read, save
 from general_plan import GeneralPlan, PermissionDenied
-from transport import run_session, unclassified_plan_shell_refusal
+from transport import plan_shell_refusal, run_session
 
 
 ROLES = ('planning', 'execution', 'research', 'decision', 'review')
 
 
 PLAN_READ_RECOVERY = (
-    'GigaCode отклонил команду, поскольку не смог подтвердить, что она только читает данные. '
-    'Продолжи с помощью доступных файловых инструментов чтения и поиска. '
+    'GigaCode заблокировал вызов shell в режиме планирования. '
+    'В этой попытке используй только доступные файловые инструменты чтения и поиска. '
     'Опирайся на реальные файлы и зарегистрированные настройки проекта. '
     'Если обязательный факт нельзя установить доступными инструментами, верни конкретный вопрос '
     'или вынеси проверку факта в отдельный шаг плана, если без неё можно спланировать остальное. '
@@ -106,9 +106,10 @@ def run(ui, brief, binding):
     role_sessions = {}
 
     def session(role, instruction, mode):
-        if mode == 'plan':
-            instruction += ('\nДля изучения проекта сначала используй файловые инструменты чтения и поиска. '
-                            'Команды с возможными изменениями выдели в отдельные шаги плана.')
+        if role == 'planning':
+            instruction += ('\nДля изучения проекта используй файловые инструменты чтения, поиска и просмотра каталогов. '
+                            'Вызовы shell планируй как последующие шаги. Если нужный факт пока невозможно проверить, '
+                            'укажи это в плане или задай конкретный вопрос.')
         result = run_attempt(role, instruction, mode, retry_plan=mode == 'plan')
         if result is not None:
             return result
@@ -140,7 +141,7 @@ def run(ui, brief, binding):
                 outcome = 'stopped'
                 raise Interrupted('Поручение остановлено.')
             if not result.get('ok') or not result.get('text', '').strip():
-                if retry_plan and unclassified_plan_shell_refusal(result):
+                if retry_plan and plan_shell_refusal(result):
                     return None
                 message = failure_message(result.get('errors', []), bool(result.get('permission_denials')))
                 with lock:

@@ -31,7 +31,7 @@ def parse_events(path: Path, *, _legacy_denial_text=False) -> dict:
     errors, denials, tool_calls, tool_results = [], [], {}, []
     resolved_tool_calls = {}
     syntax_errors = []
-    unclassified_plan_shell = set()
+    plan_shell_refusals = set()
     missing_path_errors = []
     read_tool_errors = []
     session_id, final_text, terminal = None, "", None
@@ -115,10 +115,8 @@ def parse_events(path: Path, *, _legacy_denial_text=False) -> dict:
                                 and not denied and (error in missing_path_errors or not any(
                                     word in body for word in ('denied', 'blocked', 'permission', 'approval')))):
                             read_tool_errors.append(error)
-                        if (tool_calls.get(tool_id, '').lower() == 'run_shell_command'
-                                and 'plan mode could not determine whether this shell command is read-only' in body
-                                and 'the command was not run; plan mode remains active' in body):
-                            unclassified_plan_shell.add(tool_id)
+                        if tool_calls.get(tool_id, '').lower() == 'run_shell_command' and plan_shell_blocked(body):
+                            plan_shell_refusals.add(tool_id)
                         if (tool_calls.get(tool_id, '').lower() in {'bash', 'run_shell_command'}
                                 and 'shell security policy denied this command' in body
                                 and 'reason: command_substitution' in body):
@@ -164,7 +162,7 @@ def parse_events(path: Path, *, _legacy_denial_text=False) -> dict:
             "event_count": event_count, "terminal_result": terminal is not None,
             "provider_failure": provider_failure,
             "tool_calls": tool_calls, "resolved_tool_calls": resolved_tool_calls, "tool_results": tool_results,
-            "syntax_errors": syntax_errors, "unclassified_plan_shell": sorted(unclassified_plan_shell), "missing_path_errors": missing_path_errors,
+            "syntax_errors": syntax_errors, "plan_shell_refusals": sorted(plan_shell_refusals), "missing_path_errors": missing_path_errors,
             "read_tool_errors": read_tool_errors}
 
 
@@ -298,15 +296,21 @@ def review_diagnostic_errors(result):
     return errors if errors <= allowed else None
 
 
-def unclassified_plan_shell_refusal(result):
-    """Recognize the Plan mode response that confirms no execution took place."""
-    if not result.get('permission_denials') or not result.get('unclassified_plan_shell'):
+def plan_shell_blocked(body):
+    return (body.startswith('plan mode blocked this shell command because it was classified as state-modifying.')
+            or (body.startswith('plan mode could not determine whether this shell command is read-only,')
+                and 'the command was not run; plan mode remains active' in body))
+
+
+def plan_shell_refusal(result):
+    """Retry Plan-mode investigation only when the CLI explicitly blocked every denied call."""
+    if not result.get('permission_denials') or not result.get('plan_shell_refusals'):
         return False
     if not execution_result_usable(result):
         return False
     evidence = parse_events(Path(result['events_path']))
     declared = {item.get('tool_use_id') for item in evidence['permission_denials']}
-    if declared != set(evidence['unclassified_plan_shell']):
+    if declared != set(evidence['plan_shell_refusals']):
         return False
     errors = review_diagnostic_errors(result)
     return errors is not None and evidence['permission_denials'] == result['permission_denials']
