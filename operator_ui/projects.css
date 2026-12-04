@@ -57,6 +57,8 @@ section { margin-top:26px; }
 #folderError:empty, #notice:empty { display:none; }
 .message { margin:10px 0; max-width:90%; white-space:pre-wrap; }
 .mine { background:#e8eee9; margin-left:auto; width:fit-content; padding:8px 14px; border-radius:12px; }
+.message .message { max-width:100%; margin:6px 0 0; padding-left:10px; border-left:2px solid #ccd6cf; }
+.chat-disclosure, .message > button { display:block; }
 .message small { display:block; font-weight:650; }
 textarea,input,select { border:1px solid #b8c6be; border-radius:7px; padding:10px; width:100%; background:white; }
 textarea { display:block; resize:vertical; min-height:70px; margin:6px 0 10px; }

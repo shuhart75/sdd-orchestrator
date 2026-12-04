@@ -46,6 +46,10 @@ class Actions:
             try:
                 request = read(folder/'request.json')
                 state = read(folder/'state.json') if (folder/'state.json').exists() else {'status': 'queued'}
+                question = state.get('question') or {}
+                if (state['status'] == 'waiting' and ID.fullmatch(question.get('id', ''))
+                        and (folder/('reply-' + question['id'] + '.json')).is_file()):
+                    state = {**state, 'status': 'running', 'question': None}
                 if state['status'] in ('queued', 'running', 'waiting') and time.time()-request['created_at'] > 30:
                     try:
                         with FileLock(folder/'worker.lock'):
@@ -155,7 +159,8 @@ class Actions:
                 valid = isinstance(value, str) and 0 < len(value) <= 4096
             if not valid:
                 raise ValueError('Выберите вариант или укажите полный путь.')
-            save(path, {'value': value})
+            save(path, {'value': value, 'title': q.get('title'), 'asked_at': q.get('created_at') or state.get('updated_at'),
+                        'text': q['options'][value] if type(value) is int else value, 'answered_at': time.time()})
         return {'saved': True}
 
     def cancel(self, key):

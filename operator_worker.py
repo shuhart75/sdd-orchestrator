@@ -33,7 +33,7 @@ class WebUI:
         self.write()
 
     def ask(self, kind, title, options=None):
-        q = {'id': uuid.uuid4().hex, 'kind': kind, 'title': title, 'options': options or []}
+        q = {'id': uuid.uuid4().hex, 'kind': kind, 'title': title, 'options': options or [], 'created_at': time.time()}
         self.write(status='waiting', question=q)
         while True:
             if (self.folder/'cancel.json').exists():

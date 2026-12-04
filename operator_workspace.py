@@ -101,6 +101,30 @@ def project_key(source):
     return hashlib.sha256(source.encode()).hexdigest()
 
 
+def decision_ids(detail):
+    return ({q['revision'] for q in detail.get('questions', [])}
+            | {op['question']['id'] for op in detail.get('operations', [])
+               if op['status'] == 'waiting' and op.get('question')})
+
+
+def wizard_history(folder, operation):
+    answers = []
+    legacy = list(operation.get('answers', []))
+    for path in sorted(folder.glob('reply-*.json'), key=lambda p: p.stat().st_mtime):
+        receipt = read(path)
+        value = receipt['value']
+        title = receipt.get('title')
+        match = next((a for a in legacy if a['operator'] == value and
+                      (not title or a['question'] == title)), None)
+        if match:
+            legacy.remove(match)
+            title = match['question']
+        text = receipt.get('text', value if isinstance(value, str) else f'Вариант {value + 1}')
+        answers.append(dict(id=path.stem, title=title or 'Вопрос мастера', text=text,
+                            asked_at=receipt.get('asked_at'), answered_at=receipt.get('answered_at')))
+    return answers
+
+
 class Workspace:
     def __init__(self, server, root):
         self.server = server
@@ -218,6 +242,8 @@ class Workspace:
             if project and t['project'] != project:
                 raise ValueError('Поручение принадлежит другому проекту.')
             detail = {'operations': t['operations'], 'brief': t['brief'],
+                      'answers': [a for op in t['operations'] if op['action'] in ('new', 'resume', 'restart')
+                                  for a in wizard_history(self.server.actions.path(op['id']), op)],
                       'brief_at': next((op['created_at'] for op in t['operations']
                                         if op['action'] == 'new' and op['id'] == t['id']), None)}
             if t['config']:
@@ -234,15 +260,20 @@ class Workspace:
                         description='Подтверждение плана оператором до начала выполнения.'))
                 detail['service_retries'] = [q['task'] for q in data['service_retries']]
                 detail['questions'] = [dict(id=q['id'], title=render_question(root,q), options=q.get('options', []),
-                                            revision=operator_questions.question_revision(q))
+                                            created_at=q.get('created_at'), revision=operator_questions.question_revision(q))
                                        for q in data['questions']]
                 if any(item['status'] == 'queued' for item in detail['dialogue']):
                     detail['run']['ready'] = False
                     detail['summary'] = 'Вводные ждут применения'
                 detail['run_key'] = project_key(str(config.resolve()))
-                detail['answers'] = [dict(id=q['id'], title=q['question'], text=q['answer']['text'],
-                                         answered_at=q['answer'].get('answered_at')) for q in
-                                     operator_questions.questions(root) if q.get('answer')]
+                for q in operator_questions.questions(root, historical=True):
+                    answer, closed = q.get('answer'), q.get('resolved')
+                    if answer or closed:
+                        detail['answers'].append(dict(id=q['id'], title=q['question'], asked_at=q.get('created_at'),
+                            text=answer['text'] if answer else None, explanation=(answer or {}).get('explanation'),
+                            answered_at=answer.get('answered_at') if answer else closed.get('resolved_at')))
+                closed_ids = {a['id'] for a in detail['answers']}
+                detail['questions'] = [q for q in detail['questions'] if q['id'] not in closed_ids]
         archived = read(self.archive_file) if self.archive_file.exists() else {}
         rows = []
         for item in projects.values():
@@ -287,11 +318,32 @@ class Workspace:
                              accepted=accepted, total=len(units), parent=t.get('parent'),
                              ready=self.ready(root,state) if root else False))
         chats = []
+        receipts = {op['id']: op for op in operations}
+        current = detail or {}
+        inputs = {item['id'] for item in current.get('dialogue', [])}
+        decisions = decision_ids(current)
         for op in operations:
             binding = op.get('workspace') or {}
             if op['action'] == 'chat' and binding.get('project') == project and binding.get('task') == selected:
                 request = read(self.server.actions.path(op['id'])/'request.json')
+                context = request['chat_context']
+                # The original workspace UI used this stable ID when accepting a proposal.
+                action_id = op['id'][:-1] + ('1' if op['id'].endswith('0') else '0')
+                action = (op.get('response') or {}).get('action')
+                receipt = receipts.get(action_id, {})
+                previous = context.get('detail') or {}
+                outcome = None
+                if action == 'message' and action_id in inputs:
+                    outcome = 'Уточнение передано'
+                elif action and receipt.get('action') == action and (receipt.get('workspace') or {}).get('project') == project:
+                    outcome = 'Ошибка операции' if receipt['status'] == 'failed' else {
+                        'new': 'Поручение создано', 'stop': 'Запрос остановки передан',
+                        'resume': 'Запрос продолжения передан'}.get(action)
+                elif (decision_ids(previous) - decisions or
+                      (action in ('stop', 'resume') and previous.get('revision') != current.get('revision'))):
+                    outcome = 'Предложение больше не актуально'
                 chats.append(dict(id=op['id'], text=request['chat_context']['message'], status=op['status'],
+                                  action_id=action_id, outcome=outcome,
                                   sent_at=request['created_at'], replied_at=op.get('updated_at') if
                                   (op.get('response') or op.get('error')) else None,
                                   response=op.get('response'), error=op.get('error')))
