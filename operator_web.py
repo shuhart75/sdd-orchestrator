@@ -229,7 +229,8 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     value = self.server.workspace.assignment_section(
                         query['project'][0], query['task'][0], query['section'][0],
-                        key=query.get('key', [None])[0], path=query.get('path', [None])[0])
+                        key=query.get('key', [None])[0], path=query.get('path', [None])[0],
+                        head=query.get('head', [None])[0])
                 except (ValueError, UnicodeError) as exc:
                     self.json(400, {'error': str(exc)})
                     return

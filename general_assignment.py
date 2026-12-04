@@ -56,6 +56,8 @@ def describe(operation, folder):
         failure = {'message': failure_message([error])}
     path = folder/'general-plan.json'
     plan = read(path) if path.is_file() else None
+    if plan:
+        plan.pop('step_journal', None)
     return {'status': status, 'roles': roles, 'failure': failure, 'plan': plan}
 
 

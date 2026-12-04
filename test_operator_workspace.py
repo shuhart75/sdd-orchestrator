@@ -30,6 +30,113 @@ class ProjectWorkspaceTests(unittest.TestCase):
         self.assertEqual(self.workspace.command(payload), self.workspace.command(payload))
         return key
 
+    def test_template_extract_save_and_replay_pin_the_edited_brief(self):
+        key = self.new_task()
+        folder = self.workspace.server.actions.path(key)
+        save(folder/'state.json', dict(status='succeeded', general=True))
+        save(folder/'general-plan.json', dict(steps=[dict(title='Собрать материалы', check='Проверить список')]))
+        draft = self.workspace.assignment_section(self.project, key, 'template')
+        self.assertEqual(draft['steps'], ['Собрать материалы. Проверка: Проверить список'])
+        self.assertNotIn('attachments', draft['brief'])
+        identity = uuid.uuid4().hex
+        payload = dict(project=self.project, action='save-template', template_id=identity,
+                       version=0, template=draft['brief'])
+        self.assertEqual(self.workspace.command(payload)['saved']['version'], 1)
+        self.assertEqual(self.workspace.command(payload)['saved']['version'], 1)
+        restarted = Workspace(self.workspace.server, self.root/'control')
+        template, = restarted.view(None, self.project)['templates']
+        replay = dict(id=uuid.uuid4().hex, action='new', project=self.project, text='Обновить документ',
+                      template={**template, 'criteria': 'Есть источники'})
+        task = restarted.command(replay)['task']
+        request = read(restarted.server.actions.path(task)/'request.json')
+        self.assertEqual(request['intent']['brief']['criteria'], 'Есть источники')
+        self.assertEqual(request['intent']['brief']['description'], 'Обновить документ')
+        self.assertEqual(request['workspace']['template'], {'id': identity, 'version': 1})
+        restarted.command({**payload, 'version': 1, 'template': {**draft['brief'], 'title': 'Новая версия'}})
+        self.assertEqual(restarted.command(replay), {'task': task})
+        with self.assertRaisesRegex(ValueError, 'обновился'):
+            restarted.command({**replay, 'id': uuid.uuid4().hex})
+        with self.assertRaisesRegex(ValueError, 'учётные данные'):
+            restarted.command({**payload, 'version': 2, 'template': {**draft['brief'], 'constraints': 'password=dummy'}})
+
+    def test_changes_use_saved_assignments_and_task_commits(self):
+        from workspace import git
+        root = self.root/'runs'/'development'
+        work = root/'work'/'main'
+        work.mkdir(parents=True)
+        git(work, 'init')
+        git(work, 'config', 'user.email', 'fixture@example.com')
+        git(work, 'config', 'user.name', 'Fixture')
+        tracked = work/'result.txt'
+        tracked.write_text('baseline\n', encoding='utf-8')
+        git(work, 'add', 'result.txt')
+        git(work, 'commit', '-m', 'initial')
+        base = git(work, 'rev-parse', 'HEAD')
+        tracked.write_text('integrated\n', encoding='utf-8')
+        git(work, 'add', 'result.txt')
+        git(work, 'commit', '-m', 'integrate change')
+        head = git(work, 'rev-parse', 'HEAD')
+        tracked.write_text('working tree only\n', encoding='utf-8')
+        config = root/'config.json'
+        save(config, {'source': str(self.source), 'baseline': base})
+        save(root/'state.json', {'status': 'running', 'main_head': head, 'tasks': {
+            'implementation': {'status': 'done', 'integration_base': base, 'integrated_head': head}}})
+        key = project_key(str(config))
+        self.workspace.server.runs.return_value = [dict(key=key, name='development', source=str(self.source),
+                                                       config=str(config), status='running')]
+        current = self.workspace.assignment_section(self.project, key, 'changes')
+        self.assertEqual(current['files'], [{'path': 'result.txt', 'status': 'M'}])
+        self.assertFalse(current['accepted'])
+        task = self.workspace.assignment_section(self.project, key, 'changes', key='implementation')
+        self.assertTrue(task['accepted'])
+        patch = self.workspace.assignment_section(self.project, key, 'changes', head=head, path='result.txt')
+        self.assertIn('+integrated', patch['text'])
+        self.assertNotIn('working tree only', patch['text'])
+        with self.assertRaisesRegex(ValueError, 'Версия изменилась'):
+            self.workspace.assignment_section(self.project, key, 'changes', head=base, path='result.txt')
+        with self.assertRaisesRegex(ValueError, 'другому|не найдено'):
+            self.workspace.assignment_section('other', key, 'changes')
+
+    def test_template_followup_preserves_inferred_development_project(self):
+        source = self.root/'legacy-source'
+        config = self.root/'runs'/'legacy'/'config.json'
+        save(config, {'source': str(source)})
+        save(config.parent/'state.json', {'status': 'complete', 'main_head': 'a'*40})
+        save(config.parent/'readiness.json', {'required_complete': True})
+        run_key, project = project_key(str(config)), project_key(str(source))
+        self.workspace.server.runs.return_value = [dict(key=run_key, name='legacy', source=str(source),
+                                                       config=str(config), status='complete')]
+        identity = uuid.uuid4().hex
+        item = dict(title='Проверить проект', description='Проверить изменения')
+        template = self.workspace.command(dict(project=project, action='save-template', template_id=identity,
+                                               version=0, template=item))['saved']
+        task = self.workspace.command(dict(project=project, action='new', id=uuid.uuid4().hex,
+                                          text=item['description'], base=run_key, template=template))['task']
+        view = self.workspace.view(task, project)
+        record = next(p for p in view['projects'] if p['id'] == project)
+        self.assertEqual((record['name'], record['source']), ('legacy-source', str(source)))
+        self.assertEqual(view['templates'], [template])
+
+    def test_journal_reports_recorded_candidates_and_fresh_operation_separately(self):
+        from operator_journal import development
+        import time
+        now = time.time()
+        root = self.root/'runs'/'journal'
+        save(root/'config.json', {'execution_models': ['one']})
+        save(root/'state.json', {'status': 'running', 'tasks': {'feature': {'status': 'running'}}})
+        save(root/'plan.json', {'tasks': [{'id': 'feature', 'depends_on': []}]})
+        save(root/'progress'/'one.json', {'task': 'feature', 'model': 'one', 'stage': 'checks',
+                                        'status': 'running', 'attempt': 2,
+                                        'metrics_events': [{'at': now, 'attempt': 1, 'stage': 'execute', 'ok': False}]})
+        save(root/'console-status.json', {'observed_at': now, 'operations': [
+            {'task_id': 'feature', 'title': 'Проверяем результат', 'model': 'one', 'activity': {}},
+            {'task_id': 'integration', 'title': 'Не этот шаг'}]})
+        journal = development(root, 'feature', True)
+        self.assertEqual(journal['variants'][0]['events'][0]['attempt'], 1)
+        self.assertEqual([op['title'] for op in journal['operations']], ['Проверяем результат'])
+        self.assertEqual(development(root, 'feature', False)['operations'], [])
+        self.assertEqual(development(root, 'stage:integration', True)['operations'][0]['title'], 'Не этот шаг')
+
     def test_parallel_wizards_and_scoped_retries(self):
         first, second = self.new_task(), self.new_task()
         self.assertEqual(self.workspace.server.actions.scope.launch.call_count, 2)

@@ -108,3 +108,9 @@ a { color:#235c4d; }
 .general-steps .external, .general-steps .question { border-color:#b18038; }
 .general-steps small { display:block; }
 .general-steps summary { cursor:pointer; }
+
+.steps button { font:inherit; color:inherit; text-align:left; max-width:100%; overflow-wrap:anywhere; }
+#templatePanel { width:min(620px, 94vw); max-height:90dvh; overflow:auto; }
+#templatePanel textarea { width:100%; min-height:3.5em; }
+#templatePanel #templateDescription { min-height:6em; }
+.coverage-filter { width:auto; }

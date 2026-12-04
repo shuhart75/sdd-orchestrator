@@ -106,7 +106,7 @@ async function command(action, extra={}, id) {
   if (busy) return;
   const target = {project, task};
   const payload = {...target, action, ...extra};
-  if (action === 'new' && !$('baseChoice').hidden) payload.base = $('base').value || null;
+  if (action === 'new' && !('base' in extra) && !$('baseChoice').hidden) payload.base = $('base').value || null;
   const signature = JSON.stringify(payload);
   let pending = JSON.parse(sessionStorage.getItem('workspace-command') || 'null');
   if (!pending || pending.signature !== signature || (id && id !== pending.id)) {
@@ -307,6 +307,9 @@ function drawDetail(container,d) {
       sections.append(node('small', d.run.ready ? 'Веб-стенд для этого поручения не сохранён.' :
         'Адрес стенда появится после запуска веб-сервиса.'));
   }
+  if (d.run) sections.append(button('Что изменилось',()=>openAssignment('changes')));
+  if (d.run?.ready || d.general?.status === 'succeeded')
+    sections.append(button('Сохранить как шаблон',()=>saveAssignmentTemplate()));
   container.append(sections,monitorSummary(d));
   const active = d.operations.filter(o=>['waiting','running','queued'].includes(o.status));
   const pendingDecisions = new Set((d.questions || []).map(q=>q.revision));
@@ -328,9 +331,12 @@ function drawDetail(container,d) {
     box.append(node('h2', d.run.ready ? 'Результат готов' : (d.runtime.active ? d.summary : 'Контроллер остановлен')));
     const steps = node('ol','','steps');
     for (const stage of d.stages) {
-      const li = node('li',(stage.status === 'done' ? '✓ ' : '') + stage.title,
+      const li = node('li',null,
         stage.status === 'done' ? 'finished' : stage.status === 'running' && d.runtime.active ? 'current' : '');
       if (li.className === 'current') li.setAttribute('aria-current','step');
+      const label = (stage.status === 'done' ? '✓ ' : '') + stage.title;
+      li.append(stage.id === 'approval' ? node('span',label) :
+        button(label,()=>openAssignment('journal','stage:'+stage.id),'link'));
       li.title = stage.description; steps.append(li);
     }
     const completed = d.stages.filter(s=>s.status==='done').length;
@@ -384,7 +390,9 @@ function drawDetail(container,d) {
       const list=node('ul');
       for (const t of d.tasks) {
         const acceptedAt = t.integrated_at ? ' · ' + new Date(t.integrated_at * 1000).toLocaleString('ru-RU') : '';
-        const row = node('li', t.title + ' · ' + (labels[t.status] || t.status) + acceptedAt);
+        const row = node('li');
+        row.append(button(t.title,()=>openAssignment('journal',t.id),'link'),
+          node('small',(labels[t.status] || t.status) + acceptedAt));
         if (t.error && ['blocked', 'waiting-user'].includes(t.status)) row.append(node('p', t.error));
         if (t.resolved_errors?.length) {
           const history = node('details');
@@ -417,7 +425,7 @@ function drawDetail(container,d) {
           const row = node('li','',step.status);
           const working = op.status === 'running' || op.status === 'waiting';
           const title = !working && step.status === 'running' ? 'Прервано' : states[step.status];
-          row.append(node('strong',step.title),node('small',title+' · '+(
+          row.append(button(step.title,()=>openAssignment('journal',step.id),'link'),node('small',title+' · '+(
             ['review','reconcile'].includes(step.status)?'Аудитор':step.mode==='read'?'Исследователь':'Исполнитель')));
           if (step.updated_at) row.append(node('small',chatDate.format(new Date(step.updated_at*1000))));
           if (step.wait || step.question) row.append(node('p',step.wait || step.question));
@@ -659,6 +667,118 @@ $('assignmentFilter').onchange = $('assignmentSort').onchange = ()=>{
   localStorage.setItem('sdd-assignment-sort',$('assignmentSort').value);
   drawAssignmentRows();
 };
+const templateFields = ['title','description','criteria','constraints','references'];
+const templateDialog = $('templatePanel');
+const templateForm = $('templateForm');
+$('templateClose').onclick = ()=>templateDialog.close();
+
+function openTemplate(item={}, run=false, steps=[]) {
+  const owner = project;
+  const templateId = item.id || uuid();
+  const runId = uuid();
+  const base = $('templateBase');
+  const choices = model.tasks.filter(row=>row.project===owner && row.ready);
+  base.replaceChildren(new Option('Исходный проект',''),...choices.map(row=>new Option(row.name,row.id)));
+  base.value = choices.some(row=>row.id===$('base').value) ? $('base').value : '';
+  base.hidden = !run || !choices.length;
+  $('templateBaseLabel').hidden = base.hidden;
+  $('templateError').textContent = '';
+  $('templateTitle').textContent = run ? 'Новое поручение по шаблону' : item.id ? 'Изменить шаблон' : 'Новый шаблон';
+  for (const key of templateFields) templateForm.elements.namedItem(key).value = item[key] || '';
+  const addSteps = $('templateSteps');
+  addSteps.hidden = !steps.length;
+  addSteps.onclick = () => {
+    const field = $('templateConstraints');
+    const procedure = steps.map((step,index)=>String(index+1)+'. '+step).join('\n');
+    const combined = [field.value.trim(), 'Порядок работы\n'+procedure].filter(Boolean).join('\n\n');
+    if (combined.length > field.maxLength) {
+      $('templateError').textContent = 'Порядок работы не помещается в поле ограничений.';
+      return;
+    }
+    field.value = combined;
+    addSteps.hidden = true;
+    field.focus();
+  };
+  const submit = $('templateSubmit');
+  submit.textContent = run ? 'Создать поручение' : 'Сохранить шаблон';
+  submit.disabled = false;
+  templateForm.onsubmit = async event=>{
+    event.preventDefault();
+    if (owner !== project) return;
+    const content = Object.fromEntries(new FormData(templateForm));
+    submit.disabled = true;
+    try {
+      if (run) {
+        const receipt = await command('new',{text:content.description, base:base.value || null,
+          template:{...content,id:templateId,version:item.version}},runId);
+        if (!receipt) throw Error('Дождитесь завершения предыдущей команды.');
+      } else {
+        await api('/api/workspace',{action:'save-template',project:owner,template_id:templateId,
+          version:item.version || 0,template:content});
+        await refresh();
+      }
+      templateDialog.close();
+    } catch (error) { $('templateError').textContent = error.message; }
+    finally { submit.disabled = false; }
+  };
+  templateDialog.showModal();
+}
+
+async function saveAssignmentTemplate() {
+  const target = {project,task};
+  const report = await api('/api/assignment?' + new URLSearchParams({...target,section:'template'}));
+  if (target.project === project && target.task === task) openTemplate(report.brief,false,report.steps);
+}
+
+function drawTemplates(view) {
+  const panel = node('section','','panel');
+  panel.append(node('h2','Шаблоны поручений'));
+  for (const item of model.templates || []) {
+    const row = toolsBox();
+    row.append(button(item.title,()=>openTemplate(item,true)),
+      button('Изменить',()=>openTemplate(item),'link'),
+      button('Скачать JSON',()=>{
+        const content = Object.fromEntries(templateFields.map(key=>[key,item[key]]));
+        const data = JSON.stringify({format:'sdd-assignment-template-v1',...content},null,2);
+        const url = URL.createObjectURL(new Blob([data],{type:'application/json'}));
+        const link = node('a');
+        link.href = url;
+        link.download = 'sdd-template.json';
+        link.click();
+        setTimeout(()=>URL.revokeObjectURL(url),1000);
+      },'link'),
+      button('Удалить',async()=>{
+        if (!window.confirm('Удалить шаблон «'+item.title+'»?')) return;
+        await api('/api/workspace',{action:'delete-template',project,template_id:item.id,version:item.version});
+        await refresh();
+      },'link'));
+    panel.append(row);
+  }
+  const picker = node('input');
+  picker.type = 'file';
+  picker.accept = '.json,application/json';
+  picker.hidden = true;
+  picker.onchange = async () => {
+    const owner = project;
+    const file = picker.files[0];
+    if (!file) return;
+    try {
+      if (file.size > 800000) throw Error('Файл шаблона слишком велик.');
+      const data = JSON.parse(await file.text());
+      if (data?.format !== 'sdd-assignment-template-v1' ||
+          !templateFields.every(key=>typeof data[key] === 'string'))
+        throw Error('Файл не содержит шаблон поручения SDD.');
+      if (owner === project) openTemplate(Object.fromEntries(templateFields.map(key=>[key,data[key]])));
+    } catch (error) { notice(error.message); }
+    finally { picker.value = ''; }
+  };
+  const controls = toolsBox();
+  controls.append(button('Новый шаблон',()=>openTemplate(),'link'),
+    button('Импортировать JSON',()=>picker.click(),'link'),picker);
+  panel.append(controls);
+  view.append(panel);
+}
+
 function render() {
   const p = model.projects.find(item=>item.id===project), t = model.tasks.find(item=>item.id===task);
   const d = model.detail;
@@ -675,6 +795,7 @@ function render() {
       if (window.confirm('Удалить проект «'+p.name+'» из списка? Папка и сохранённые поручения останутся на диске.'))
         await command('delete-project');
     },'link'));
+    drawTemplates(view);
     const waiting=list.filter(needsAttention);
     if (waiting.length) {
       const attention=node('section','','panel focus wait');

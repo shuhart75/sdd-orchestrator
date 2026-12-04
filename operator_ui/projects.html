@@ -38,6 +38,19 @@
 <dialog id="picker" aria-label="Выбор папки"><h2>Папка на компьютере контроллера</h2>
 <p id="folderPath"></p><div id="folderNav" class="tools"></div><div id="folders"></div>
 <p id="pickerError" role="alert"></p><div class="tools"><button id="dismissPicker">Отмена</button><button id="chooseFolder" class="primary">Выбрать эту папку</button></div></dialog>
-<dialog id="assignmentPanel" aria-labelledby="assignmentTitle"><div class="row"><h2 id="assignmentTitle"></h2><button id="assignmentClose" type="button">Закрыть</button></div><div id="assignmentContents"></div></dialog>
+<dialog id="assignmentPanel" aria-labelledby="assignmentTitle"><div class="row"><h2 id="assignmentTitle"></h2><div class="tools"><button id="assignmentRefresh" type="button" hidden>Обновить</button><button id="assignmentClose" type="button">Закрыть</button></div></div><div id="assignmentContents"></div></dialog>
+<dialog id="templatePanel" aria-labelledby="templateTitle">
+<form id="templateForm">
+<div class="row"><h2 id="templateTitle"></h2><button id="templateClose" type="button">Закрыть</button></div>
+<label for="templateName">Название</label><input id="templateName" name="title" required maxlength="100">
+<label for="templateDescription">Желаемый результат</label><textarea id="templateDescription" name="description" required maxlength="20000"></textarea>
+<label for="templateCriteria">Критерии готовности</label><textarea id="templateCriteria" name="criteria" maxlength="20000" rows="2"></textarea>
+<label for="templateConstraints">Ограничения</label><textarea id="templateConstraints" name="constraints" maxlength="20000" rows="2"></textarea>
+<label for="templateReferences">Справочные материалы</label><textarea id="templateReferences" name="references" maxlength="20000" rows="2"></textarea>
+<button type="button" id="templateSteps" class="link" hidden>Добавить порядок работы из поручения</button>
+<label for="templateBase" id="templateBaseLabel" hidden>Основа новой работы</label><select id="templateBase" hidden></select>
+<p id="templateError" role="alert"></p>
+<div class="tools"><button class="primary" id="templateSubmit"></button></div>
+</form></dialog>
 <script src="/assignment.js"></script><script src="/projects.js"></script>
 </html>
