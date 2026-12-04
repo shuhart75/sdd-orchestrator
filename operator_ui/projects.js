@@ -74,7 +74,18 @@ async function refresh() {
     }
     model = data;
     const signature = JSON.stringify(data, (k,v) => k === 'projected_at' ? undefined : v);
-    if (signature !== rendered) { render(); rendered = signature; }
+    if (signature !== rendered) {
+      const field = document.activeElement;
+      const answerField = field?.matches('#view textarea') ? field : null;
+      const selection = answerField && [answerField.selectionStart,answerField.selectionEnd];
+      render();
+      rendered = signature;
+      const replacement = answerField && $(answerField.id);
+      if (replacement) {
+        replacement.focus({preventScroll:true});
+        replacement.setSelectionRange(...selection);
+      }
+    }
   } catch(error) {
     if (scope === generation) {
       notice(error.message + ' Данные на экране могли устареть.');
@@ -138,6 +149,8 @@ function question(box, q, operation) {
     const state = questionSubmissions.get(key);
     feedback.textContent = state?.message || '';
     feedback.hidden = !state;
+    choices.hidden = !!state?.saved;
+    if (state?.saved) block.querySelector('h2').textContent = 'Вопрос закрыт';
     for (const control of choices.querySelectorAll('button,textarea')) control.disabled = !!state?.locked;
   }
   async function submit(text,index) {
@@ -151,7 +164,7 @@ function question(box, q, operation) {
       // commands have independent receipts and may already be in flight.
       const result = await api('/api/workspace',{...target,...payload});
       if (result.saved !== true) throw Error('Сервер не подтвердил сохранение ответа.');
-      questionSubmissions.set(key,{locked:true,message:'Ответ сохранён.'});
+      questionSubmissions.set(key,{locked:true,saved:true,message:'Ответ сохранён: '+text});
       if (free) sessionStorage.removeItem(free);
     } catch(error) {
       questionSubmissions.set(key,{locked:false,message:'Не удалось сохранить ответ. ' + error.message});
@@ -168,6 +181,7 @@ function question(box, q, operation) {
   }
   if (free) {
     const field = node('textarea');
+    field.id = free;
     field.setAttribute('aria-label','Ответ на вопрос');
     field.value = sessionStorage.getItem(free) || '';
     field.oninput = () => sessionStorage.setItem(free,field.value);
@@ -502,7 +516,7 @@ function drawProjects() {
   nav.append(button('+ Создать проект',()=>$('creator').showModal()));
 }
 $('projectSearch').oninput = drawProjects;
-$('projectSort').value = localStorage.getItem('sdd-project-sort') || 'name';
+$('projectSort').value = localStorage.getItem('sdd-project-sort') || 'activity';
 $('projectSort').onchange = ()=>{localStorage.setItem('sdd-project-sort',$('projectSort').value); drawProjects();};
 function drawAssignmentRows() {
   if (!model || task || !project) return;
@@ -666,7 +680,7 @@ $('projectForm').onsubmit=async event=>{
 $('entry').value=sessionStorage.getItem(draftKey()) || '';
 updateSource(); refresh();
 setInterval(async()=>{
-  if (document.hidden || busy || polling || document.activeElement?.matches('#view textarea')) return;
+  if (document.hidden || busy || polling) return;
   polling=true;
   try { await refresh(); } finally { polling=false; }
 },4000);
