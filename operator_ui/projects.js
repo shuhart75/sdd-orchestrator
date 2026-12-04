@@ -549,6 +549,9 @@ function drawChat(detail) {
   stream.replaceChildren(...entries.map(item=>item.line));
   if (pinned) stream.scrollTop=stream.scrollHeight;
 }
+function needsAttention(task) {
+  return !task.archived && (task.status === 'waiting' || task.attention?.length > 0);
+}
 function drawProjects() {
   if (!model) return;
   const nav=$('projects');
@@ -563,7 +566,7 @@ function drawProjects() {
     return a.name.localeCompare(b.name,'ru');
   });
   for (const item of projects) {
-    const count=model.tasks.filter(row=>row.project===item.id && (row.attention?.length || row.status==='waiting')).length;
+    const count=model.tasks.filter(row=>row.project===item.id && needsAttention(row)).length;
     const b=button(count ? item.name+' · требуют внимания: '+count : item.name,()=>navigate(item.id)); b.setAttribute('aria-current',String(item.id===project)); nav.append(b);
   }
   if (!projects.length && query) nav.append(node('small','Проекты не найдены'));
@@ -582,7 +585,7 @@ function drawAssignmentRows() {
   const rows = list.filter(t=>{
     if (!!t.archived !== (filter === 'archived')) return false;
     if (![t.name,t.id].some(text=>text.toLocaleLowerCase('ru').includes(query))) return false;
-    if (filter === 'attention') return t.attention.length || t.status === 'waiting';
+    if (filter === 'attention') return needsAttention(t);
     if (filter === 'active') return ['running','queued','initialized','planning','waiting','waiting-user'].includes(t.status);
     if (filter === 'done') return ['complete','succeeded'].includes(t.status);
     if (filter === 'stopped') return ['stopped','interrupted','blocked','failed'].includes(t.status);
@@ -621,7 +624,7 @@ function render() {
       if (window.confirm('Удалить проект «'+p.name+'» из списка? Папка и сохранённые поручения останутся на диске.'))
         await command('delete-project');
     },'link'));
-    const waiting=list.filter(row=>row.status==='waiting' || row.attention?.length);
+    const waiting=list.filter(needsAttention);
     if (waiting.length) {
       const attention=node('section','','panel focus wait');
       attention.append(node('h2','Требует внимания'));
