@@ -346,18 +346,49 @@ function drawDetail(container,d) {
     const op=d.operations.find(op=>op.action==='new');
     if (d.general && op) {
       const panel = node('section','','panel focus');
-      const phases = {execution:'Выполнение поручения',research:'Параллельное исследование',review:'Проверка аудитором'};
-      const names = {execution:'Исполнитель',research:'Исследование',decision:'Аудитор уточнений',review:'Аудитор результата'};
+      const phases = {planning:'Читаю правила и составляю план',execution:'Выполнение поручения',research:'Параллельное исследование',review:'Проверка аудитором'};
+      const names = {planning:'Планировщик',execution:'Исполнитель',research:'Исследование',decision:'Аудитор уточнений',review:'Аудитор результата'};
       const statuses = {running:'работает',finished:'сеанс завершён',succeeded:'результат принят',
         failed:'ошибка',stopped:'остановлен',started:'сеанс запускался'};
       panel.append(node('h2',op.status==='succeeded'?'Результат поручения':
         op.status==='running'?(phases[op.phase] || labels.running):labels[op.status]));
+      const plan = d.general.plan;
+      if (plan?.steps.length) {
+        const progress = plan.steps.filter(s=>s.status==='done').length;
+        panel.append(node('h3','План поручения'),node('p','Принято шагов: '+progress+' из '+plan.steps.length));
+        const stages = node('ol','','general-steps');
+        const states = {pending:'В очереди',running:'Выполняется',review:'Проверка результата',
+          question:'Нужен ответ',external:'Ожидание внешнего события',reconcile:'Проверка после прерывания',done:'Принято'};
+        for (const step of plan.steps) {
+          const row = node('li','',step.status);
+          const working = op.status === 'running' || op.status === 'waiting';
+          const title = !working && step.status === 'running' ? 'Прервано' : states[step.status];
+          row.append(node('strong',step.title),node('small',title+' · '+(
+            ['review','reconcile'].includes(step.status)?'Аудитор':step.mode==='read'?'Исследователь':'Исполнитель')));
+          if (step.updated_at) row.append(node('small',chatDate.format(new Date(step.updated_at*1000))));
+          if (step.wait || step.question) row.append(node('p',step.wait || step.question));
+          const details = node('details');
+          details.append(node('summary','Критерий и результат'),node('p',step.check));
+          if (step.result || step.candidate) details.append(node('p',step.result || step.candidate));
+          row.append(details); stages.append(row);
+        }
+        panel.append(stages);
+        if (plan.sources.length) {
+          const rules = node('details');
+          rules.append(node('summary','Использованные материалы'),node('p',plan.sources.join('\n'),'task-text'));
+          panel.append(rules);
+        }
+      } else if (['queued','running'].includes(op.status)) {
+        panel.append(node('p','Подготовка плана по правилам проекта'));
+      }
+      if (plan && ['failed','stopped'].includes(op.status))
+        panel.append(button('Продолжить с сохранённого шага',()=>command('resume-general')));
       const problem = d.general.failure;
       if (problem) panel.append(node('p',[names[problem.role],problem.message].filter(Boolean).join(' · ')));
       else if (op.error) panel.append(node('p',op.error));
       for (const role of Object.keys(names)) {
         const state = d.general.roles[role];
-        if (state || role === 'review')
+        if ((!plan?.steps.length && state) || (role === 'review' && !plan?.steps.length))
           panel.append(node('p',names[role]+' · '+(statuses[state?.status] || 'ещё не запускался')));
       }
       for (const item of op.answers || []) panel.append(node('p',item.question),node('p','Ваш ответ: '+item.operator,'task-text'));
@@ -609,7 +640,7 @@ function render() {
   $('direct').textContent = t ? 'Передать уточнение' : 'Создать поручение';
   $('direct').value = t ? 'message' : 'new';
   $('direct').disabled = !!t && !d?.revision;
-  $('direct').hidden = p?.kind === 'Общий' && (!t || !d?.revision);
+  $('direct').hidden = p?.kind === 'Общий';
   const bases = p?.kind === 'Общий' ? [] : list.filter(row=>row.ready);
   const previousBase = $('base').value;
   const baseScope = project + '/' + (task || '');
@@ -622,16 +653,18 @@ function render() {
     ? previousBase : defaultBase;
   $('base').dataset.project = baseScope;
   $('advanced').href = d?.run_key ? '/operator?run=' + d.run_key : '/operator';
-  $('entryLabel').textContent = !t && p?.kind === 'Общий' ? 'Поручение агенту' : 'Сообщение агенту';
+  const pendingAnswer = d?.general && d.operations.find(op=>op.status==='waiting' && op.question?.kind==='text');
+  $('entryLabel').textContent = pendingAnswer ? pendingAnswer.question.title :
+    !t && p?.kind === 'Общий' ? 'Поручение агенту' : 'Сообщение агенту';
   const followup = d?.operations?.some(op=>op.id === task && op.general && op.status === 'succeeded');
-  $('entry').placeholder = followup ? 'Продолжите работу с этим результатом' : t ? 'Спросите о ходе работы или уточните задачу' : 'Опишите поручение или задайте вопрос';
+  $('entry').placeholder = pendingAnswer ? 'Введите ответ и нажмите Enter' : followup ? 'Продолжите работу с этим результатом' : t ? 'Спросите о ходе работы или уточните задачу' : 'Опишите поручение или задайте вопрос';
   drawChat(d);
 }
 $('entry').oninput=()=>sessionStorage.setItem(draftKey(),$('entry').value);
 $('entry').onkeydown=event=>{
   if (event.key !== 'Enter' || event.isComposing || event.shiftKey || event.altKey || event.repeat) return;
   const direct = event.ctrlKey || event.metaKey;
-  if (direct && (!task || $('direct').disabled)) return;
+  if (direct && (!task || $('direct').hidden || $('direct').disabled)) return;
   event.preventDefault();
   const submitter = direct ? $('direct') : $('composer').querySelector('button[value="chat"]');
   $('composer').requestSubmit(submitter);
@@ -644,7 +677,10 @@ $('composer').onsubmit=async event=>{
     const generalProject = !task && model.projects.find(item=>item.id===project)?.kind === 'Общий';
     const completed = model.detail?.operations?.some(op=>op.id === task && op.general && op.status === 'succeeded');
     const action = generalProject || completed ? 'new' : event.submitter?.value || 'chat';
-    if (await command(action,{text})) {
+    const pending = model.detail?.general && model.detail.operations.find(op=>op.status==='waiting' && op.question?.kind==='text');
+    const receipt = pending ? await command('reply',{operation:pending.id,question:pending.question.id,value:text})
+                            : await command(action,{text});
+    if (receipt) {
       sessionStorage.removeItem(key);
       if (draftKey()===key && $('entry').value.trim()===text) $('entry').value='';
     }

@@ -32,18 +32,26 @@ class WebUI:
         self.state['messages'] = (self.state['messages'] + [str(message)])[-12:]
         self.write()
 
-    def ask(self, kind, title, options=None):
-        q = {'id': uuid.uuid4().hex, 'kind': kind, 'title': title, 'options': options or [], 'created_at': time.time()}
-        self.write(status='waiting', question=q)
+    def ask(self, kind, title, options=None, *, question_id=None):
+        key = question_id or uuid.uuid4().hex
         while True:
-            if (self.folder/'cancel.json').exists():
-                raise WizardCancelled('Мастер отменён. Работающий запуск не останавливался.')
-            path = self.folder/('reply-' + q['id'] + '.json')
-            if path.is_file():
-                response = read(path)
-                self.write(status='running', question=None)
-                return response['value']
+            answer = self.poll_answer(key, kind, title, options)
+            if answer is not None:
+                return answer
             time.sleep(.2)
+
+    def poll_answer(self, key, kind, title, options=None):
+        if (self.folder/'cancel.json').exists():
+            raise WizardCancelled('Мастер отменён. Работающий запуск не останавливался.')
+        path = self.folder/('reply-' + key + '.json')
+        if path.is_file():
+            response = read(path)
+            self.write(status='running', question=None)
+            return response['value']
+        if (self.state.get('question') or {}).get('id') != key:
+            self.write(status='waiting', question={'id':key, 'kind':kind, 'title':title,
+                                                  'options':options or [], 'created_at':time.time()})
+        return None
 
     def choose(self, title, items):
         if not items:
