@@ -8,7 +8,7 @@ import time
 import bootstrap
 from controller import Interrupted, read, save
 from general_plan import GeneralPlan, PermissionDenied
-from transport import plan_shell_refusal, run_session
+from transport import missing_read_paths_only, plan_shell_refusal, run_session
 
 
 ROLES = ('planning', 'execution', 'research', 'decision', 'review')
@@ -24,10 +24,15 @@ PLAN_READ_RECOVERY = (
     'Не повторяй отклонённую команду или её вызов через другой инструмент.')
 
 
-def failure_message(errors, denied=False):
+def failure_message(errors, denied=False, *, terminal=False, timed_out=False):
     if denied or any('CLI reported denied permissions' in item for item in errors):
         return ('GigaCode отклонил один или несколько вызовов инструментов. '
                 'В фоновой сессии нельзя подтвердить команду интерактивно.')
+    if timed_out:
+        return 'Истекло время ожидания сессии GigaCode.'
+    if terminal:
+        return ('GigaCode завершил сессию с ошибками инструментов или ответа.' if errors
+                else 'GigaCode завершил сессию без ответа.')
     return 'GigaCode не подтвердил завершение сессии.'
 
 
@@ -58,7 +63,8 @@ def describe(operation, folder):
     plan = read(path) if path.is_file() else None
     if plan:
         plan.pop('step_journal', None)
-    return {'status': status, 'roles': roles, 'failure': failure, 'plan': plan}
+    resume_label = 'Продолжить с сохранённого шага' if plan and status in ('failed', 'stopped') else None
+    return {'status': status, 'roles': roles, 'failure': failure, 'plan': plan, 'resume_label': resume_label}
 
 
 class Cancellation:
@@ -110,6 +116,10 @@ def run(ui, brief, binding):
             instruction += ('\nДля изучения проекта используй файловые инструменты чтения, поиска и просмотра каталогов. '
                             'Вызовы shell планируй как последующие шаги. Если нужный факт пока невозможно проверить, '
                             'укажи это в плане или задай конкретный вопрос.')
+        if role == 'research':
+            instruction += ('\nСначала используй файловые инструменты чтения, поиска и просмотра каталогов. '
+                            'Указывай отсутствующие пути и факты, которые из-за этого не удалось подтвердить. '
+                            'Запроси уточнение, если без него нельзя проверить обязательное предусловие.')
         result = run_attempt(role, instruction, mode, retry_plan=mode == 'plan')
         if result is not None:
             return result
@@ -140,17 +150,20 @@ def run(ui, brief, binding):
             if cancel.is_set():
                 outcome = 'stopped'
                 raise Interrupted('Поручение остановлено.')
-            if not result.get('ok') or not result.get('text', '').strip():
-                if retry_plan and plan_shell_refusal(result):
-                    return None
-                message = failure_message(result.get('errors', []), bool(result.get('permission_denials')))
-                with lock:
-                    ui.write(failure={'role': role, 'message': message, 'session': log.name})
-                if result.get('permission_denials') or 'CLI reported denied permissions' in result.get('errors', []):
-                    raise PermissionDenied(message)
-                raise ValueError(message)
-            outcome = 'finished'
-            return result['text']
+            answer = result.get('text', '')
+            if answer.strip() and (result.get('ok') or
+                                   (role == 'research' and mode == 'plan' and missing_read_paths_only(result))):
+                outcome = 'finished'
+                return answer
+            if retry_plan and plan_shell_refusal(result):
+                return None
+            message = failure_message(result.get('errors', []), bool(result.get('permission_denials')),
+                                      terminal=result.get('terminal_result'), timed_out=result.get('timed_out'))
+            with lock:
+                ui.write(failure={'role': role, 'message': message, 'session': log.name})
+            if result.get('permission_denials') or 'CLI reported denied permissions' in result.get('errors', []):
+                raise PermissionDenied(message)
+            raise ValueError(message)
         finally:
             with lock:
                 activity.pop(log.name, None)

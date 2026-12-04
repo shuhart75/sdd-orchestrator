@@ -350,6 +350,60 @@ class ProjectWorkspaceTests(unittest.TestCase):
         self.assertEqual(read(folder/'state.json')['result'], 'Result verified')
         self.assertEqual(read(denied_logs[0]/'session-status.json')['outcome'], 'failed')
 
+    def test_general_research_missing_paths_reaches_independent_step_review(self):
+        from operator_worker import perform
+        from transport import missing_read_paths_only, parse_events
+
+        task = self.new_task()
+        folder = self.root/'control'/task
+        step = dict(id='a', title='Проверить предусловия', mode='read', depends_on=[],
+                    check='Уточнить наличие файлов')
+        save(folder/'general-plan.json', dict(sources=['AGENTS.md'], answers=[],
+                                              steps=[{**step, 'status':'running'}]))
+
+        save(folder/'state.json', dict(status='failed', general=True))
+        detail = self.workspace.view(task, self.project)['detail']['general']
+        self.assertEqual(detail['resume_label'], 'Продолжить с сохранённого шага')
+
+        def session(cli, cwd, prompt, log, *, approval_mode, **kwargs):
+            self.assertEqual(approval_mode, 'plan')
+            if log.name.startswith('research-'):
+                paths = ('.workspace-state/source-import.json', 'documents/.git/MERGE_HEAD')
+                answer = 'Оба файла отсутствуют'
+                rows = [
+                    {'type':'assistant', 'message':{'content':[
+                        {'type':'tool_use','id':path,'name':'read_file','input':{'file_path':path}} for path in paths]}},
+                    {'type':'user', 'message':{'content':[
+                        {'type':'tool_result','tool_use_id':path,'is_error':True,'content':'File not found: '+path}
+                        for path in paths]}},
+                    {'type':'result','subtype':'success','is_error':False,'result':json.dumps({'result':answer})}
+                ]
+                log.mkdir(parents=True)
+                events = log/'stdout.jsonl'
+                events.write_text(''.join(json.dumps(row)+'\n' for row in rows), encoding='utf-8')
+                result = {**parse_events(events), 'returncode':0}
+                self.assertTrue(missing_read_paths_only(result))
+                self.assertFalse(missing_read_paths_only({**result, 'timed_out':True}))
+                self.assertFalse(missing_read_paths_only({**result, 'errors':result['errors']+['unrelated']}))
+                return result
+            self.assertTrue(log.name.startswith('review-'))
+            saved = read(folder/'general-plan.json')['steps'][0]
+            if 'Проверь критерий шага' in prompt:
+                self.assertEqual(saved['status'], 'review')
+                self.assertEqual(saved['candidate'], 'Оба файла отсутствуют')
+                return {'ok':True, 'text':'{"accepted":true}'}
+            self.assertEqual(saved['status'], 'done')
+            return {'ok':True, 'text':'{"result":"Проверка завершена"}'}
+
+        with patch('bootstrap.find_cli', return_value='gigacode'), \
+                patch('general_assignment.run_session', side_effect=session) as invoke:
+            self.assertEqual(perform(folder), 0, read(folder/'state.json'))
+        self.assertEqual(invoke.call_count, 3)
+        self.assertEqual(read(folder/'state.json')['status'], 'succeeded')
+        receipt, = (folder/'sessions').glob('research-*/session-status.json')
+        self.assertEqual(read(receipt)['outcome'], 'finished')
+        self.assertEqual(len(read(receipt)['errors']), 2)
+
     def test_general_failure_exposes_auditor_state_and_downloadable_diagnostics(self):
         import json
         from operator_worker import perform
