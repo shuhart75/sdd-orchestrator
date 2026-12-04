@@ -13,10 +13,11 @@ const labels = {waiting:'Нужен ответ', queued:'В очереди', run
   stopped:'Остановлено', complete:'Завершено', pending:'Ожидает', done:'Принято',
   accepted:'Проверено, ожидает интеграции', succeeded:'Операция завершена'};
 let diagnosticHistoryTask = null;
+const diagnosticTransfers = new Set();
 const questionSubmissions = new Map();
 const expandedMessages = new Set();
 const actionNames = {new:'Создать поручение', message:'Передать уточнение', stop:'Остановить', resume:'Продолжить',
-  diagnostics:'Скачать новую диагностику', export:'Экспортировать результат'};
+  export:'Экспортировать результат'};
 const uuid = () => crypto.randomUUID().replaceAll('-','');
 function node(tag,text,cls) {
   const el = document.createElement(tag);
@@ -61,6 +62,7 @@ function navigate(p,t=null) {
   history.replaceState(null,'','/?' + query);
   $('entry').value = sessionStorage.getItem(draftKey()) || '';
   $('assignments').hidden=true;
+  $('diagnosticControls').hidden = true;
   toggleChat(false); notice(''); $('view').replaceChildren(); $('messages').replaceChildren();
   $('composer').hidden = true;
   document.querySelector('main').scrollTop = 0;
@@ -238,22 +240,49 @@ function monitorSummary(d) {
   panel.append(node('small',summary,'step-count'));
   return panel;
 }
-function diagnosticButton(d, active) {
-  const collecting = active.some(op=>op.action==='diagnostics');
-  const control = button(collecting?'Готовим отчёт…':actionNames.diagnostics, async()=>{
-    const id = uuid();
-    const key = diagnosticDownloadKey();
-    sessionStorage.setItem(key,id);
-    try {
-      if (!await command('diagnostics',{revision:d.revision},id)) sessionStorage.removeItem(key);
-    } catch (error) {
-      sessionStorage.removeItem(key);
-      throw error;
-    }
-  });
-  control.disabled = collecting;
-  return control;
+function updateDiagnosticButton(detail) {
+  $('diagnosticControls').hidden = !detail || !(detail.run || detail.general);
+  const collecting = sessionStorage.getItem(diagnosticDownloadKey()) || detail?.operations.some(
+    operation => operation.action === 'diagnostics' && ['queued', 'running', 'waiting'].includes(operation.status));
+  const control = $('downloadNewDiagnostics');
+  control.disabled = Boolean(collecting);
+  control.textContent = collecting ? 'Готовим отчёт…' : 'Скачать новую диагностику';
 }
+
+$('downloadNewDiagnostics').onclick = async () => {
+  const detail = model?.detail;
+  const control = $('downloadNewDiagnostics');
+  if (!detail || control.disabled) return;
+  const key = diagnosticDownloadKey();
+  const id = uuid();
+  sessionStorage.setItem(key, id);
+  updateDiagnosticButton(detail);
+  try {
+    await api('/api/workspace', {project, task, action:'diagnostics', revision:detail.revision, id});
+    if (key === diagnosticDownloadKey()) await refresh();
+  } catch (error) {
+    if (sessionStorage.getItem(key) === id) sessionStorage.removeItem(key);
+    if (key === diagnosticDownloadKey()) {
+      updateDiagnosticButton(model?.detail);
+      notice(error.message);
+    }
+  }
+};
+
+async function finishDiagnosticDownload(operation, key) {
+  if (diagnosticTransfers.has(operation.id)) return;
+  diagnosticTransfers.add(operation.id);
+  try {
+    await downloadArtifact(operation);
+  } catch (error) {
+    if (key === diagnosticDownloadKey()) notice(error.message);
+  } finally {
+    diagnosticTransfers.delete(operation.id);
+    if (sessionStorage.getItem(key) === operation.id) sessionStorage.removeItem(key);
+    if (key === diagnosticDownloadKey()) updateDiagnosticButton(model?.detail);
+  }
+}
+
 function drawDetail(container,d) {
   const sections = toolsBox();
   sections.append(button('Постановка задачи',()=>openAssignment('brief')));
@@ -329,7 +358,6 @@ function drawDetail(container,d) {
     if (!d.runtime.active && !active.some(op=>['new','resume','restart'].includes(op.action)) && !d.run.ready) actions.push('resume');
     if (d.run.ready) actions.push('export');
     for (const action of actions) controls.append(button(actionNames[action],()=>command(action,{revision:d.revision})));
-    controls.append(diagnosticButton(d, active));
     container.append(controls);
     if (d.run.ready) container.append(node('p','Рабочая копия результата: ' + d.workdir));
     if (d.tasks.length) {
@@ -405,7 +433,6 @@ function drawDetail(container,d) {
         ' · '+Math.floor(item.elapsed)+' с','step-count'));
       if (['queued','running','waiting'].includes(op.status))
         panel.append(button('Остановить поручение',()=>command('cancel',{operation:op.id})));
-      panel.append(diagnosticButton(d, active));
       container.append(panel);
     } else if (op) container.append(node('p',op.messages?.at(-1) || labels[op.status] || op.status));
   }
@@ -413,10 +440,11 @@ function drawDetail(container,d) {
   const reports = artifacts.filter(op=>op.action==='diagnostics');
   const key = diagnosticDownloadKey();
   const requested = d.operations.find(op=>op.id===sessionStorage.getItem(key));
-  if (requested?.status==='succeeded' && requested.artifact) {
+  if (requested?.status === 'succeeded' && requested.artifact) {
+    void finishDiagnosticDownload(requested, key);
+  } else if (requested?.status === 'failed') {
     sessionStorage.removeItem(key);
-    downloadArtifact(requested).catch(error=>notice(error.message));
-  } else if (requested?.status==='failed') sessionStorage.removeItem(key);
+  }
   if (reports.length) {
     const latest = reports[0]; // Operations arrive newest first.
     const downloads = toolsBox();
@@ -454,7 +482,10 @@ async function downloadArtifact(op) {
   const link=node('a');
   link.href=url;
   link.download=op.action==='diagnostics'?'sdd-diagnostics-'+op.id+'.txt':'sdd-result-'+op.id+'.patch';
+  link.hidden = true;
+  document.body.append(link);
   link.click();
+  link.remove();
   setTimeout(()=>URL.revokeObjectURL(url),1000);
 }
 const chatDate = new Intl.DateTimeFormat('ru-RU', {
@@ -632,6 +663,7 @@ function render() {
       view.append(attention);
     }
   } else view.append(button('Создать проект',()=>$('creator').showModal(),'primary'));
+  updateDiagnosticButton(t ? d : null);
   const assignments = $('assignments');
   assignments.hidden = !p || !!t;
   if (!assignments.hidden) {
@@ -746,7 +778,7 @@ $('projectForm').onsubmit=async event=>{
 $('entry').value=sessionStorage.getItem(draftKey()) || '';
 updateSource(); refresh();
 setInterval(async()=>{
-  if (document.hidden || busy || polling) return;
+  if (document.hidden || polling || (busy && !sessionStorage.getItem(diagnosticDownloadKey()))) return;
   polling=true;
   try { await refresh(); } finally { polling=false; }
 },4000);

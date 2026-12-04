@@ -9,6 +9,9 @@
 <aside><button type="button" id="chatToggle" aria-expanded="false" aria-controls="chat">Диалог</button><strong class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>SDD Orchestrator</strong><h2>Проекты</h2><input type="search" id="projectSearch" aria-label="Поиск проектов" placeholder="Найти проект"><select id="projectSort" aria-label="Сортировка проектов"><option value="activity">По активности</option><option value="name">По названию</option><option value="kind">По типу</option></select><nav aria-label="Проекты" id="projects"></nav></aside>
 <main>
 <header><div id="breadcrumb"></div><small><a id="advanced" href="/operator">Подробная панель</a></small></header>
+<div class="tools" id="diagnosticControls" hidden>
+<button type="button" id="downloadNewDiagnostics">Скачать новую диагностику</button>
+</div>
 <div id="view" aria-label="Ход работы"></div>
 <section id="assignments" hidden aria-labelledby="assignmentsTitle">
 <h2 id="assignmentsTitle">Поручения</h2>
