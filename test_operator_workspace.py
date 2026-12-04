@@ -148,6 +148,24 @@ class ProjectWorkspaceTests(unittest.TestCase):
         self.assertEqual(read(folder/'state.json')['result'], 'Источник input')
         self.assertEqual(read(folder/'state.json')['answers'][0]['operator'], 'Вариант Б')
 
+    def test_assignment_archive_is_scoped_durable_and_reversible(self):
+        task = self.new_task()
+        command = dict(task=task, project=self.project, action='archive-task')
+        self.workspace.command(command)
+        self.workspace.command(command)
+        reopened = Workspace(self.workspace.server, self.root/'control')
+        row, = reopened.view(None)['tasks']
+        self.assertTrue(row['archived'])
+        self.assertGreater(row['last_activity'], 0)
+        self.assertEqual(reopened.view(task,self.project)['detail']['brief'], 'Подготовить документ')
+        other = self.root/'other'
+        other.mkdir()
+        foreign = reopened.register(dict(kind='Общий', name='Другой', source_mode='folder', source=str(other)))
+        with self.assertRaises(ValueError):
+            reopened.command({**command, **foreign, 'action':'restore-task'})
+        reopened.command({**command, 'action':'restore-task'})
+        self.assertFalse(reopened.view(None)['tasks'][0]['archived'])
+
     def test_legacy_run_progress_and_ready_base(self):
         config = self.root/'runs'/'old'/'config.json'
         save(config,{'source':str(self.source),'requirements_sha256':'pinned'})

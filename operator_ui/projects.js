@@ -54,6 +54,7 @@ function navigate(p,t=null) {
   if (t) query.set('task',t);
   history.replaceState(null,'','/?' + query);
   $('entry').value = sessionStorage.getItem(draftKey()) || '';
+  $('assignments').hidden=true;
   toggleChat(false); notice(''); $('view').replaceChildren(); $('messages').replaceChildren();
   $('composer').hidden = true; $('clearChat').hidden = true;
   document.querySelector('main').scrollTop = 0;
@@ -407,6 +408,39 @@ function drawProjects() {
 $('projectSearch').oninput = drawProjects;
 $('projectSort').value = localStorage.getItem('sdd-project-sort') || 'name';
 $('projectSort').onchange = ()=>{localStorage.setItem('sdd-project-sort',$('projectSort').value); drawProjects();};
+function drawAssignmentRows() {
+  if (!model || task || !project) return;
+  const query = $('assignmentSearch').value.trim().toLocaleLowerCase('ru');
+  const filter = $('assignmentFilter').value;
+  const target = $('assignmentRows');
+  target.replaceChildren();
+  const list = model.tasks.filter(t=>t.project === project);
+  const rows = list.filter(t=>{
+    if (!!t.archived !== (filter === 'archived')) return false;
+    if (![t.name,t.id].some(text=>text.toLocaleLowerCase('ru').includes(query))) return false;
+    if (filter === 'attention') return t.attention.length || t.status === 'waiting';
+    if (filter === 'active') return ['running','queued','initialized','planning','waiting','waiting-user'].includes(t.status);
+    if (filter === 'done') return ['complete','succeeded'].includes(t.status);
+    if (filter === 'stopped') return ['stopped','interrupted','blocked','failed'].includes(t.status);
+    return true;
+  });
+  rows.sort((a,b)=>($('assignmentSort').value === 'activity' && b.last_activity-a.last_activity) ||
+                    a.name.localeCompare(b.name,'ru') || a.id.localeCompare(b.id));
+  $('assignmentsTitle').textContent = (filter === 'archived' ? 'Архив поручений' : 'Поручения')+' · '+rows.length;
+  for (const t of rows) {
+    const row = node('div','','assignment-row');
+    row.append(taskCard(t),button(t.archived ? 'Восстановить' : 'В архив',
+      ()=>command(t.archived ? 'restore-task' : 'archive-task',{task:t.id}),'link'));
+    target.append(row);
+  }
+  if (!rows.length) target.append(node('p',list.length ? 'Таких поручений нет.' : 'Опишите первое поручение в диалоге проекта.'));
+}
+$('assignmentSearch').oninput = drawAssignmentRows;
+$('assignmentFilter').onchange = $('assignmentSort').onchange = ()=>{
+  sessionStorage.setItem('sdd-assignment-filter:'+project,$('assignmentFilter').value);
+  localStorage.setItem('sdd-assignment-sort',$('assignmentSort').value);
+  drawAssignmentRows();
+};
 function render() {
   const p = model.projects.find(item=>item.id===project), t = model.tasks.find(item=>item.id===task);
   const d = model.detail;
@@ -430,10 +464,18 @@ function render() {
       for (const row of waiting) attention.append(button(row.name,()=>navigate(project,row.id)));
       view.append(attention);
     }
-    view.append(node('h2','Поручения · '+list.length));
-    for (const row of list) view.append(taskCard(row));
-    if (!list.length) view.append(node('p','Опишите первое поручение в диалоге проекта.'));
   } else view.append(button('Создать проект',()=>$('creator').showModal(),'primary'));
+  const assignments = $('assignments');
+  assignments.hidden = !p || !!t;
+  if (!assignments.hidden) {
+    if (assignments.dataset.project !== project) {
+      assignments.dataset.project = project;
+      $('assignmentSearch').value = '';
+      $('assignmentFilter').value = sessionStorage.getItem('sdd-assignment-filter:'+project) || 'current';
+      $('assignmentSort').value = localStorage.getItem('sdd-assignment-sort') || 'activity';
+    }
+    drawAssignmentRows();
+  }
   $('chatTitle').textContent = t ? 'Диалог поручения' : 'Диалог проекта';
   $('chatScope').textContent = t ? p.name+' / '+t.name : p?.name || '';
   $('composer').hidden = !p;

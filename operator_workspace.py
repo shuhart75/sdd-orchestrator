@@ -105,6 +105,7 @@ class Workspace:
     def __init__(self, server, root):
         self.server = server
         self.projects_file = root/'projects.json'
+        self.archive_file = root/'archived-assignments.json'
         from assignment_observer import Monitor
         self.monitor = Monitor(self)
 
@@ -239,7 +240,19 @@ class Workspace:
                 detail['run_key'] = project_key(str(config.resolve()))
                 detail['answers'] = [dict(id=q['id'], title=q['question'], text=q['answer']['text']) for q in
                                      operator_questions.questions(root) if q.get('answer')]
+        archived = read(self.archive_file) if self.archive_file.exists() else {}
         rows = []
+        for item in projects.values():
+            item['last_activity'] = 0
+        activity = {}
+        for op in operations:
+            binding = op.get('workspace') or {}
+            stamp = op.get('updated_at') or op['created_at']
+            if binding.get('project') in projects:
+                owner = projects[binding['project']]
+                owner['last_activity'] = max(owner['last_activity'], stamp)
+                key = (owner['id'], binding.get('task'))
+                activity[key] = max(activity.get(key, 0), stamp)
         for t in tasks.values():
             pending = next((o for o in t['operations'] if o['status'] == 'waiting' and o.get('question')), None)
             root = Path(t['config']).parent if t['config'] else None
@@ -261,21 +274,19 @@ class Workspace:
                                      if op['status'] == 'waiting' and op.get('question'))
             attention = [item['title'] for item in signals if item['status'] == 'attention'
                          and (item['kind'] != 'decision' or item['proof'] in current_decisions)]
-            rows.append(dict(attention=attention,id=t['id'], project=t['project'], name=t['name'], status=status,
+            stamp = max((op.get('updated_at') or op['created_at'] for op in t['operations']), default=0)
+            stamp = max(stamp, activity.get((t['project'], t['id']), 0))
+            if root:
+                stamp = max(stamp, (root/'state.json').stat().st_mtime)
+            owner = projects[t['project']]
+            owner['last_activity'] = max(owner['last_activity'], stamp)
+            rows.append(dict(archived=t['id'] in archived.get(t['project'], {}), last_activity=stamp,
+                             attention=attention,id=t['id'], project=t['project'], name=t['name'], status=status,
                              accepted=accepted, total=len(units), parent=t.get('parent'),
                              ready=self.ready(root,state) if root else False))
-        for item in projects.values():
-            item['last_activity'] = 0
-        for t in tasks.values():
-            item = projects[t['project']]
-            for op in t['operations']:
-                item['last_activity'] = max(item['last_activity'], op.get('updated_at') or op['created_at'])
         chats = []
         for op in operations:
             binding = op.get('workspace') or {}
-            owner = projects.get(binding.get('project'))
-            if owner and op['action'] == 'chat':
-                owner['last_activity'] = max(owner['last_activity'], op.get('updated_at') or op['created_at'])
             if op['action'] == 'chat' and binding.get('project') == project and binding.get('task') == selected:
                 request = read(self.server.actions.path(op['id'])/'request.json')
                 chats.append(dict(id=op['id'], text=request['chat_context']['message'], status=op['status'],
@@ -365,6 +376,16 @@ class Workspace:
         t = tasks[value['task']]
         if t['project'] != p['id']:
             raise ValueError('Выбрано другое поручение.')
+        if action in ('archive-task', 'restore-task'):
+            with FileLock(self.archive_file.with_suffix('.lock')):
+                archived = read(self.archive_file) if self.archive_file.exists() else {}
+                group = archived.setdefault(p['id'], {})
+                if action == 'archive-task':
+                    group[t['id']] = True
+                else:
+                    group.pop(t['id'], None)
+                save(self.archive_file, archived)
+            return {'saved': True}
         if action in ('reply','cancel'):
             if value['operation'] not in {op['id'] for op in t['operations']}:
                 raise ValueError('Вопрос принадлежит другому поручению.')

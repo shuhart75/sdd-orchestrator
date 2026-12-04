@@ -90,3 +90,9 @@ a { color:#235c4d; }
 #assignmentContents pre { white-space:pre-wrap; font:inherit; }
 #assignmentContents .evidence-file { font:14px/1.5 monospace; max-height:50vh; overflow:auto; }
 #assignmentContents img { max-width:100%; height:auto; }
+
+.assignment-controls { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:14px; }
+.assignment-controls > * { flex:1 1 170px; min-width:0; }
+.assignment-row { display:flex; align-items:center; gap:10px; }
+.assignment-row .task { flex:1; min-width:0; overflow-wrap:anywhere; }
+.assignment-row .link { flex:none; }
