@@ -853,8 +853,9 @@ def dashboard(value, include_time=True, include_command=True, include_overview=T
         candidates = [c for t in active_rows for c in t.get('candidates', [])]
         waiting_resource = sum(c.get('status') in ('running', 'pending') and
             (c.get('resource_wait') or {}).get('state') == 'waiting' for c in candidates)
+        question_tasks = {q.get('task') for q in value.get('questions', [])}
         waiting_answer = sum(c.get('status') == 'waiting-user' for t in active_rows
-                             if t['id'] in {q['task'] for q in value.get('questions', [])}
+                             if t['id'] in question_tasks
                              for c in t.get('candidates', []))
         if waiting_resource or waiting_answer:
             if waiting_resource:

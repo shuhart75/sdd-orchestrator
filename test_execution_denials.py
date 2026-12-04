@@ -60,13 +60,20 @@ class ExecutionDenialTests(unittest.TestCase):
         return result
 
     def test_completed_tool_failures_do_not_hide_service_prerequisite(self):
-        from operator_questions import WaitingForOperator
-        with patch.object(self.runner.services, 'prepare', return_value={'identity': 'service-id', 'question_id': 'q'}) as prepare:
-            with self.assertRaises(WaitingForOperator):
-                self.run_task(session=self.service_session)
+        def ensure(identity, stop):
+            self.assertEqual((self.check_count, self.review_count), (0, 0))
+            return {'spec': {'id': 'stand', 'health': {'tcp': True}, 'ports': [8082]}, 'files': {}}
+
+        with patch.object(self.runner.services, 'prepare', return_value={'identity': 'service-id'}) as prepare, \
+                patch.object(self.runner.services, 'ensure', side_effect=ensure) as start:
+            def session(*args, **kwargs):
+                if not start.called:
+                    return self.service_session(*args, **kwargs)
+                return self.denied_session(*args, **kwargs)
+            self.assertEqual(self.run_task(session=session)['status'], 'accepted')
         prepare.assert_called_once()
-        self.assertEqual((self.check_count, self.review_count), (0, 0))
-        self.assertTrue(any(v.get('pending_control', [None])[0] == 'service_request' for v in self.records()))
+        start.assert_called_once()
+        self.assertEqual((self.check_count, self.review_count), (1, 1))
 
     def test_resume_returns_previously_ignored_prerequisite_to_executor(self):
         self.run_task(session=self.denied_session)
@@ -83,12 +90,19 @@ class ExecutionDenialTests(unittest.TestCase):
         value['evidence_files'][str(events)] = digest(events)
         save(path, value)
         previous = (self.check_count, self.review_count)
-        from operator_questions import WaitingForOperator
-        with patch.object(self.runner.services, 'prepare', return_value={'identity': 'service-id', 'question_id': 'q'}) as prepare:
-            with self.assertRaises(WaitingForOperator):
-                self.run_task(session=self.service_session)
+        def ensure(identity, stop):
+            self.assertEqual((self.check_count, self.review_count), previous)
+            return {'spec': {'id': 'stand', 'health': {'tcp': True}, 'ports': [8082]}, 'files': {}}
+
+        with patch.object(self.runner.services, 'prepare', return_value={'identity': 'service-id'}) as prepare, \
+                patch.object(self.runner.services, 'ensure', side_effect=ensure) as start:
+            def session(*args, **kwargs):
+                if not start.called:
+                    return self.service_session(*args, **kwargs)
+                return self.denied_session(*args, **kwargs)
+            self.assertEqual(self.run_task(session=session)['status'], 'accepted')
         prepare.assert_called_once()
-        self.assertEqual((self.check_count, self.review_count), previous)
+        start.assert_called_once()
         self.assertTrue(read(path)['control_recovery'])
 
     def test_transport_failure_cannot_launch_service_or_skip_to_checks(self):

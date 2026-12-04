@@ -67,7 +67,7 @@ class AssignmentObserverTests(unittest.TestCase):
         self.assertEqual(self.scan()[-1]['kind'],'decision')
         self.t['operations']=[]
         self.assertEqual(self.scan()[-1]['status'],'closed')
-        with patch('operator_questions.questions', return_value=[{'id':'q','question':'Нужен выбор'}]), \
+        with patch('operator_questions.questions', return_value=[{'id':'q','task':'planning','topic':'input','question':'Нужен выбор'}]), \
                 patch('operator_questions.question_revision',return_value='rev'):
             self.assertEqual(self.scan()[-1]['detail'],'Нужен выбор')
         self.assertEqual(self.scan()[-1]['status'],'closed')
