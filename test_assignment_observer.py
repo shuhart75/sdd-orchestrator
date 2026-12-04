@@ -111,6 +111,19 @@ class AssignmentObserverTests(unittest.TestCase):
         self.scan()
         self.assertEqual(self.monitor.health(key)['status'],'active')
 
+    def test_development_report_remains_historical_after_controller_exits(self):
+        started = time.time()
+        instance = 'f'*32
+        save(self.root/'controller-runtime.json', {'instance': instance})
+        save(self.root/'controller-instances'/(instance+'.json'),
+             {'instance': instance, 'state': 'exited', 'started_at': started})
+        previous = {'report': {'run': self.root.name, 'at': started-2, 'problem': 'Прежний сбой'}}
+        self.monitor.update(self.t, previous)
+        self.assertNotIn('diagnostics-report', self.monitor.signals(self.t['id']))
+        current = {'report': {'run': self.root.name, 'at': started+2, 'problem': 'Новый сбой'}}
+        self.monitor.update(self.t, current)
+        self.assertEqual(self.monitor.signals(self.t['id'])['diagnostics-report']['status'], 'attention')
+
     def test_background_thread_runs_without_web_request(self):
         self.runtime.return_value = False
         with patch('desktop_notifications.deliver',side_effect=lambda **kwargs:self.monitor.stop.set()):

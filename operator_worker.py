@@ -19,6 +19,11 @@ class WebUI:
     def __init__(self, folder):
         self.folder = Path(folder)
         self.state = {'status': 'running', 'phase': 'preparation', 'messages': []}
+        saved = self.folder/'state.json'
+        if saved.is_file():
+            launched_at = read(saved).get('launched_at')
+            if launched_at is not None:
+                self.state['launched_at'] = launched_at
         self.write()
 
     def write(self, **values):

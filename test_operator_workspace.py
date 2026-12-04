@@ -394,6 +394,48 @@ class ProjectWorkspaceTests(unittest.TestCase):
         self.assertEqual(detail['monitor']['diagnostics']['report']['run'], task)
         self.assertIn('execution', {signal['kind'] for signal in detail['signals']})
 
+    def test_resuming_general_assignment_archives_prior_failure_and_diagnostic(self):
+        import time
+        from operator_worker import WebUI
+
+        task = self.new_task()
+        folder = self.workspace.server.actions.path(task)
+        monitor = self.workspace.monitor
+        old_time = time.time()
+        save(folder/'state.json', dict(status='failed', general=True, error='Прежний сбой', updated_at=old_time))
+        save(folder/'general-plan.json', dict(steps=[]))
+        diagnostic = {'report': dict(run=task, at=old_time, problem='Прежний сбой')}
+        save(monitor.directory/'monitor-status.json',
+             {task: dict(checked_at=old_time, diagnostics=diagnostic)})
+        with patch('desktop_notifications.deliver'):
+            monitor.update(self.workspace.catalog(self.workspace.server.actions.operations())[1][task], diagnostic)
+        before = self.workspace.view(task, self.project)
+        self.assertEqual(len(before['tasks'][0]['attention']), 2)
+
+        binding = read(folder/'request.json')['workspace']
+        self.workspace.server.actions.resume_general(binding, uuid.uuid4().hex)
+        launched_at = read(folder/'state.json')['launched_at']
+        WebUI(folder).write(general=True, phase='planning')
+        self.assertEqual(read(folder/'state.json')['launched_at'], launched_at)
+
+        during = self.workspace.view(task, self.project)
+        self.assertFalse(during['tasks'][0]['attention'])
+        self.assertEqual({item['status'] for item in during['detail']['signals']}, {'closed'})
+        self.assertTrue(during['detail']['monitor']['diagnostics']['report']['historical'])
+        with patch('desktop_notifications.deliver') as notify:
+            current = self.workspace.catalog(self.workspace.server.actions.operations())[1][task]
+            monitor.update(current, diagnostic)
+            self.assertEqual({item['status'] for item in monitor.signals(task).values()}, {'closed'})
+            self.assertEqual(monitor.signals(task)['general-failed']['history'][0]['detail'], 'Прежний сбой')
+            notify.assert_not_called()
+            save(folder/'state.json', dict(status='failed', general=True, launched_at=launched_at,
+                                           error='Новый сбой', updated_at=time.time()))
+            current = self.workspace.catalog(self.workspace.server.actions.operations())[1][task]
+            monitor.update(current, diagnostic)
+            self.assertEqual(monitor.signals(task)['general-failed']['status'], 'attention')
+            self.assertEqual(monitor.signals(task)['diagnostics-report']['status'], 'closed')
+            notify.assert_called_once()
+
     def test_general_questions_are_researched_before_asking_the_operator(self):
         from operator_worker import perform, WebUI
         task = self.new_task()

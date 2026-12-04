@@ -233,7 +233,8 @@ function monitorSummary(d) {
   if (monitor.checked_at) panel.append(node('small','Последняя успешная проверка поручения · '+reportDate({created_at:monitor.checked_at}),'step-count'));
   const diagnostic = monitor.diagnostics || {};
   const report = diagnostic.report;
-  let summary = report ? 'Диагностика от '+reportDate({created_at:report.at})+' · '+(report.problem || 'ошибка в сводке не указана')
+  const reportStatus = report?.historical ? 'предыдущая попытка' : report?.problem || 'ошибка в сводке не указана';
+  let summary = report ? 'Диагностика от '+reportDate({created_at:report.at})+' · '+reportStatus
                        : 'Диагностический отчёт пока не проверен';
   if (['queued','running'].includes(diagnostic.collection)) summary += ' · идёт сбор нового отчёта';
   if (diagnostic.issue) summary += ' · '+diagnostic.issue;
@@ -283,33 +284,43 @@ async function finishDiagnosticDownload(operation, key) {
   }
 }
 
+function standControls(stand, revision, ready) {
+  const block = node('div',null,'assignment-stand');
+  const actions = toolsBox();
+  const links = stand.links.filter(link=>link.available);
+  for (const item of links) {
+    const link = node('a','Открыть стенд ↗','stand-link');
+    link.href = item.url;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.title = item.url;
+    actions.append(link);
+  }
+  if (stand.can_start) actions.append(button('Запустить стенд',()=>command('preview',{revision})));
+  if (stand.can_stop) actions.append(button('Остановить стенд',()=>command('stop',{revision})));
+  if (actions.childElementCount) block.append(actions);
+  let status;
+  if (stand.starting) status = 'Стенд запускается…';
+  else if (!links.length && stand.links.some(link=>link.checking)) status = 'Проверяем доступность стенда…';
+  else if (!links.length && stand.links.some(link=>link.running)) status = 'Стенд недоступен';
+  else if (!actions.childElementCount && !stand.error) status = ready ? 'Веб-стенд для этого поручения не сохранён.'
+    : 'Адрес стенда появится после запуска веб-сервиса.';
+  if (status) block.append(node('small',status));
+  if (stand.error) block.append(node('p',stand.error,'muted'));
+  return block;
+}
+
 function drawDetail(container,d) {
   const sections = toolsBox();
+  sections.classList.add('assignment-actions');
   sections.append(button('Постановка задачи',()=>openAssignment('brief')));
-  if (d.run) sections.append(button('Результат и доказательства',()=>openAssignment('results')));
-  const stand = d.stand;
-  if (stand) {
-    for (const item of stand.links.filter(link => link.available)) {
-      const link = node('a', 'Открыть стенд ↗', 'stand-link');
-      link.href = item.url;
-      link.target = '_blank';
-      link.rel = 'noopener noreferrer';
-      link.title = item.url;
-      sections.append(link);
-    }
-    if (stand.can_start) sections.append(button('Запустить стенд', () => command('preview', {revision:d.revision})));
-    if (stand.can_stop) sections.append(button('Остановить стенд', () => command('stop', {revision:d.revision})));
-    if (stand.starting) sections.append(node('small', 'Стенд запускается…'));
-    else if (stand.links.length && !stand.links.some(link => link.available))
-      sections.append(node('small', stand.links.some(link => link.checking) ? 'Проверяем доступность стенда…' : 'Стенд недоступен'));
-    if (stand.error) sections.append(node('p', stand.error, 'muted'));
-    else if (!stand.links.length && !stand.starting)
-      sections.append(node('small', d.run.ready ? 'Веб-стенд для этого поручения не сохранён.' :
-        'Адрес стенда появится после запуска веб-сервиса.'));
+  if (d.run) {
+    sections.append(button('Результат и доказательства',()=>openAssignment('results')),
+      button('Что изменилось',()=>openAssignment('changes')));
   }
-  if (d.run) sections.append(button('Что изменилось',()=>openAssignment('changes')));
   if (d.run?.ready || d.general?.status === 'succeeded')
     sections.append(button('Сохранить как шаблон',()=>saveAssignmentTemplate()));
+  if (d.stand) container.append(standControls(d.stand,d.revision,d.run.ready));
   container.append(sections,monitorSummary(d));
   const active = d.operations.filter(o=>['waiting','running','queued'].includes(o.status));
   const pendingDecisions = new Set((d.questions || []).map(q=>q.revision));
@@ -322,10 +333,9 @@ function drawDetail(container,d) {
     if (op.question && op.status === 'waiting') question(container,op.question,op.id);
   }
   for (const q of d.questions || []) question(container,q,null);
-  for (const op of d.operations.slice(0,1)) {
-    if ((op.error && op.action === 'diagnostics') || (!d.general && (op.error || op.notice)))
-      container.append(node('p',op.error || op.notice,'panel'));
-  }
+  const latest = d.operations[0];
+  if (!d.general && latest && latest.action !== 'diagnostics' && (latest.error || latest.notice))
+    container.append(node('p',latest.error || latest.notice,'panel'));
   if (d.run) {
     const box = node('section','','panel focus');
     box.append(node('h2', d.run.ready ? 'Результат готов' : (d.runtime.active ? d.summary : 'Контроллер остановлен')));
@@ -472,6 +482,7 @@ function drawDetail(container,d) {
     void finishDiagnosticDownload(requested, key);
   } else if (requested?.status === 'failed') {
     sessionStorage.removeItem(key);
+    notice(requested.error || 'Сбор диагностики завершился ошибкой.');
   }
   if (reports.length) {
     const latest = reports[0]; // Operations arrive newest first.
@@ -786,8 +797,8 @@ function render() {
   $('breadcrumb').replaceChildren(t ? button('‹ '+p.name,()=>navigate(project),'link') : node('span','Рабочее пространство'));
   const view=$('view');
   view.replaceChildren(node('small',p ? (t ? 'Поручение · '+p.name : 'Проект · '+p.kind) : 'Проекты'),
-    node('h1',t?.name || p?.name || 'Ваши проекты'));
-  if (p) view.append(node('p',p.source,'muted'));
+    node('h1',t?.name || p?.name || 'Ваши проекты',t ? 'assignment-title' : null));
+  if (p) view.append(node('p',p.source,t ? 'assignment-source muted' : 'muted'));
   const list=model.tasks.filter(row=>row.project===project);
   if (t && d) drawDetail(view,d);
   else if (p) {

@@ -21,18 +21,21 @@ def active(root):
         return True
 
 
-def status(root):
+def recorded_instance(root):
     from controller import read
     root = Path(root)
-    running = active(root)
     try:
         owner = read(root/'controller-runtime.json')
         instance = owner.get('instance', '')
         value = read(root/'controller-instances'/(instance+'.json')) if isinstance(instance, str) and re.fullmatch(r'[0-9a-f]{32}', instance) else {}
-        if value.get('instance') != instance:
-            value = {}
+        return value if value.get('instance') == instance else {}
     except (OSError, ValueError):
-        value = {}
+        return {}
+
+
+def status(root):
+    running = active(root)
+    value = recorded_instance(root)
     supported = bool(running and value.get('protocol') == 1 and value.get('state') == 'running'
                      and time.time() - value.get('heartbeat', 0) < 10)
     uptime = time.time() - value.get('started_at', 0) if value.get('started_at') else None
