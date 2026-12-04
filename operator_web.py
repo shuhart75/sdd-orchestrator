@@ -195,7 +195,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Cache-Control', 'no-store')
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Referrer-Policy', 'no-referrer')
-        self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+        self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
         self.end_headers()
         self.wfile.write(body)
 
@@ -227,6 +227,16 @@ class Handler(BaseHTTPRequestHandler):
                 selected = parse_qs(urlsplit(self.path).query).get('task', [None])[0]
                 with self.server.state_lock:
                     self.json(200, self.server.workspace.view(selected, parse_qs(urlsplit(self.path).query).get('project', [None])[0]))
+            elif path == '/api/assignment':
+                query = parse_qs(urlsplit(self.path).query)
+                try:
+                    value = self.server.workspace.assignment_section(
+                        query['project'][0], query['task'][0], query['section'][0],
+                        key=query.get('key', [None])[0], path=query.get('path', [None])[0])
+                except (ValueError, UnicodeError) as exc:
+                    self.json(400, {'error': str(exc)})
+                    return
+                self.json(200, value)
             elif path == '/api/folders':
                 from operator_workspace import folders
                 parent = parse_qs(urlsplit(self.path).query).get('parent', [None])[0]
@@ -338,6 +348,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.json(200, {'text': content, 'truncated': size > 65536})
             else:
                 static = {'/': ('projects.html', 'text/html; charset=utf-8'),
+                          '/assignment.js': ('assignment.js', 'text/javascript; charset=utf-8'),
                           '/projects.js': ('projects.js', 'text/javascript; charset=utf-8'),
                           '/projects.css': ('projects.css', 'text/css; charset=utf-8'),
                           '/operator': ('index.html', 'text/html; charset=utf-8'),

@@ -952,6 +952,12 @@ executed test names/counts, not just a successful command or test compilation.
         if name != 'plan-review':
             from acceptance_wait import INSTRUCTIONS
             prompt += INSTRUCTIONS
+        if name == 'integration-review':
+            prompt += ('\nFor the operator of the completed project, add a delivery object with '
+                       'summary (a short Russian description of the verified behavior) and steps '
+                       '(a list of Russian instructions to use or reproduce it, with observable results). '
+                       'Use only entry points, prerequisites and behavior supported by the reviewed files and checks. '
+                       'Omit unknown steps. Keep per-requirement evidence in coverage.')
         repair = Path(root) / '.review-input/output-repair.json'
         if name != 'plan-review' and repair.is_file():
             prompt += ('\nOUTPUT_REPAIR_ONLY: the controller retained a completed review on the same '

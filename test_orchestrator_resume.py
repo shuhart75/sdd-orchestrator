@@ -11,6 +11,7 @@ from workspace import git, snapshot
 import test_controller as fixtures
 import acceptance_revision
 import operator_questions
+import operator_results
 
 
 class OrchestratorResumeTests(unittest.TestCase):
@@ -103,11 +104,21 @@ class OrchestratorResumeTests(unittest.TestCase):
 
     def test_legacy_complete_is_revalidated_before_binding_new_readiness(self):
         self.complete()
+        report = operator_results.assignment(self.runner.root, {}, 'results')
+        self.assertTrue(report['accepted'])
+        self.assertTrue(all(goal['final'] for goal in report['goals']))
+        self.assertEqual(operator_results.material(self.runner.root, 'be', 'backend/value.txt')['text'], '2')
+        with self.assertRaises(ValueError):
+            operator_results.material(self.runner.root, 'be', '../config.json')
         prior=len(self.trace())
         for key in ('operator_revision','instruction_verification','needs_instruction_review'):
             self.runner.state.pop(key,None)
         self.runner.state['integration'].pop('operator_revision',None)
         self.runner.persist()
+        report = operator_results.assignment(self.runner.root, {}, 'results')
+        self.assertFalse(report['accepted'])
+        self.assertTrue(all(not goal['final'] for goal in report['goals']))
+        self.assertTrue(any(goal['contributions'] for goal in report['goals']))
         (self.runner.root/'decision.md').write_text('A clarification with no historical binding.', encoding='utf-8')
         resumed=Runner(self.fx.config)
         with resumed.locked():
@@ -186,6 +197,12 @@ class OrchestratorResumeTests(unittest.TestCase):
         self.assertEqual(operator_questions.questions(root), [])
         self.assertEqual(digest(root / 'input/requirements.md'), original)
         prior = len(self.trace())
+        brief = operator_results.assignment(root, {}, 'brief')
+        self.assertEqual(brief['removed'], ['REQ-FE'])
+        self.assertNotIn('REQ-FE', brief['requirements'])
+        report = operator_results.assignment(root, {}, 'results')
+        self.assertEqual([g['id'] for g in report['goals']], ['REQ-BE'])
+        self.assertFalse(report['accepted'])
         again = Runner(self.fx.config)
         with again.locked():
             again.run()

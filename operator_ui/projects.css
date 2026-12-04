@@ -83,3 +83,10 @@ header { margin-bottom:18px; } .panel,.task { padding:16px; }
 a { color:#235c4d; }
 #folderPath { overflow-wrap:anywhere; }
 .steps { grid-template-columns:repeat(auto-fit,minmax(75px,1fr)); }
+#assignmentPanel { width:min(850px,94vw); max-height:88vh; overflow-wrap:anywhere; }
+#assignmentContents h3 { margin:22px 0 6px; }
+#assignmentContents details { border-top:1px solid #d6ded6; padding:8px 0; }
+#assignmentContents summary { cursor:pointer; }
+#assignmentContents pre { white-space:pre-wrap; font:inherit; }
+#assignmentContents .evidence-file { font:14px/1.5 monospace; max-height:50vh; overflow:auto; }
+#assignmentContents img { max-width:100%; height:auto; }
