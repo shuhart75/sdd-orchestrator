@@ -4,10 +4,47 @@ import json
 from pathlib import Path
 import uuid
 import threading
+import time
 
 import bootstrap
 from controller import Interrupted, parse_json, read, save
 from transport import run_session
+
+
+ROLES = ('execution', 'research', 'decision', 'review')
+
+
+def failure_message(errors, denied=False):
+    if denied or any('CLI reported denied permissions' in item for item in errors):
+        return ('GigaCode отклонил один или несколько вызовов инструментов. '
+                'В фоновой сессии нельзя подтвердить команду интерактивно.')
+    return 'GigaCode не подтвердил завершение сессии.'
+
+
+def describe(operation, folder):
+    """Project auditable roles for new and already saved general assignments."""
+    status = operation.get('status')
+    error = operation.get('error', '')
+    roles = dict(operation.get('roles', {}))
+    if not roles:
+        sessions = folder/'sessions'
+        if sessions.is_dir() and not sessions.is_symlink():
+            for entry in sessions.iterdir():
+                role = entry.name.partition('-')[0]
+                if role in ROLES and entry.is_dir() and not entry.is_symlink():
+                    roles[role] = {'status': 'started'}
+    for item in operation.get('activity', []):
+        roles[item['role']] = {'status': 'running'}
+    if status == 'succeeded':
+        roles['review'] = {'status': 'succeeded'}
+    if status not in ('queued', 'running', 'waiting'):
+        for role, record in roles.items():
+            if record['status'] == 'running':
+                roles[role] = {'status': 'started'}
+    failure = operation.get('failure')
+    if not failure and status == 'failed' and error.startswith('Сессия GigaCode не завершена.'):
+        failure = {'message': failure_message([error])}
+    return {'status': status, 'roles': roles, 'failure': failure}
 
 
 class Cancellation:
@@ -19,6 +56,7 @@ class Cancellation:
 
 
 def run(ui, brief, binding):
+    ui.write(general=True)
     cli = bootstrap.find_cli()
     if not cli:
         raise ValueError('GigaCode CLI не найден.')
@@ -45,30 +83,56 @@ def run(ui, brief, binding):
     lock = threading.Lock()
     activity = {}
     seen = set()
-    ui.write(general=True)
+    roles = {}
+    role_sessions = {}
 
     def session(role, instruction, mode):
         if cancel.is_set():
             raise Interrupted('Поручение остановлено.')
         prompt = prefix + instruction + '\n' + json.dumps(context, ensure_ascii=False)
         log = ui.folder/'sessions'/(role + '-' + uuid.uuid4().hex)
+        with lock:
+            role_sessions[log.name] = 'running'
+            roles[role] = {'status': 'running', 'updated_at': time.time()}
+            ui.write(roles=dict(roles))
+
         def progress(summary):
             with lock:
                 activity[log.name] = dict(role=role, calls=summary['tool_calls'],
                                           results=summary['tool_results'], elapsed=summary['elapsed_seconds'])
                 ui.write(activity=list(activity.values()))
+
+        result = {}
+        outcome = 'failed'
         try:
             result = run_session([cli], cwd, prompt, log, approval_mode=mode, stop_event=cancel,
                                  activity_callback=progress)
+            if cancel.is_set():
+                outcome = 'stopped'
+                raise Interrupted('Поручение остановлено.')
+            if not result.get('ok') or not result.get('text', '').strip():
+                message = failure_message(result.get('errors', []), bool(result.get('permission_denials')))
+                with lock:
+                    ui.write(failure={'role': role, 'message': message, 'session': log.name})
+                raise ValueError(message)
+            outcome = 'finished'
+            return result['text']
         finally:
             with lock:
                 activity.pop(log.name, None)
-                ui.write(activity=list(activity.values()))
-        if cancel.is_set():
-            raise Interrupted('Поручение остановлено.')
-        if not result.get('ok') or not result.get('text', '').strip():
-            raise ValueError('Сессия GigaCode не завершена. ' + '; '.join(result.get('errors', [])))
-        return result['text']
+                role_sessions[log.name] = outcome
+                if any(name.startswith(role + '-') and state == 'running' for name, state in role_sessions.items()):
+                    outcome = 'running'
+                elif any(name.startswith(role + '-') and state == 'failed' for name, state in role_sessions.items()):
+                    outcome = 'failed'
+                roles[role] = {'status': outcome, 'updated_at': time.time()}
+                ui.write(activity=list(activity.values()), roles=dict(roles))
+                if log.is_dir():
+                    save(log/'session-status.json', {
+                        'role': role, 'outcome': role_sessions[log.name], 'returncode': result.get('returncode'),
+                        'timed_out': result.get('timed_out'), 'cancelled': result.get('cancelled'),
+                        'errors': result.get('errors', []), 'permission_denials': result.get('permission_denials', [])})
+
 
     def read_only(job):
         return session('research', 'Изучи отдельный вопрос в режиме чтения. Приведи ответ и источники: ' + job, 'plan')

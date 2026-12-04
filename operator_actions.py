@@ -60,6 +60,18 @@ class Actions:
         ordered = sorted(result, key=lambda x: x['created_at'], reverse=True)
         return [op for i, op in enumerate(ordered) if history or i < 30 or op['status'] in ('queued', 'running', 'waiting')]
 
+    def general_assignment_path(self, workspace):
+        folder = self.path(workspace['task'])
+        path = folder/'request.json'
+        if not path.is_file() or path.is_symlink():
+            raise ValueError('Обычное поручение не найдено.')
+        source = read(path)
+        binding = source.get('workspace') or {}
+        if (source.get('action') != 'new' or source.get('config') or workspace['source_mode'] != 'folder'
+                or any(binding.get(key) != workspace[key] for key in ('project', 'task', 'source_mode'))):
+            raise ValueError('Диагностика относится к другому поручению.')
+        return folder
+
     def submit(self, config, payload, *, workspace=None, chat_context=None):
         if (not isinstance(payload, dict) or set(payload) not in ({'id', 'action', 'revision'}, {'id', 'action', 'revision', 'brief'})
                 or (payload.get('action') not in ACTIONS and not (workspace and payload.get('action') == 'chat'))):
@@ -82,7 +94,9 @@ class Actions:
                 raise ValueError('Выбранный запуск или контроллер изменился. Обновите страницу.')
             action = payload['action']
             current = operator_control.status(config.parent) if config else {'active': False, 'controllable': False}
-            if action not in ('new', 'chat') and config is None:
+            if action == 'diagnostics' and config is None and workspace:
+                self.general_assignment_path(workspace)
+            elif action not in ('new', 'chat') and config is None:
                 raise ValueError('Сначала выберите или создайте запуск.')
             # A stop/diagnostic may run while the lifecycle worker is executing SDD.
             busy = [op for op in self.operations() if op['status'] in ('queued', 'running', 'waiting')

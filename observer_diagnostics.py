@@ -53,32 +53,34 @@ def latest(task, monitor, previous):
         result['collection'] = op['status']
         if op['status'] == 'failed':
             result['issue'] = str(op.get('error') or 'Сбор диагностики завершился ошибкой.')[:600]
+    sources = []
+    run_id = task.get('id')
     if task['config']:
         root = Path(task['config']).parent
+        run_id = root.name
         home = root.parent.parent if root.parent.name == 'runs' else root
         automatic = home/'diagnostics'/'latest-diagnostics.txt'
-        sources = []
         if automatic.is_file():
             sources.append((automatic,None))
-        completed = next((op for op in ops if op['status'] == 'succeeded' and op.get('artifact')),None)
-        if completed:
-            sources.append((Path(completed['artifact']),completed))
-        for path, op in sources:
-            def load(path):
-                if op:
-                    monitor.workspace.server.actions.artifact(op['id'])
-                return report_summary(path)
-            try:
-                summary = monitor.cached(path,load)
-                if summary['run'] == root.name:
-                    candidates.append(summary)
-                elif op:
-                    result['issue'] = 'Собранный отчёт относится к другому запуску.'
-            except (OSError,ValueError,TypeError,KeyError):
-                if op:
-                    result['issue'] = 'Не удалось проверить собранный диагностический отчёт.'
-                # The default automatic file is shared between runs. Unbound
-                # content cannot be attributed to this particular assignment.
+    completed = next((op for op in ops if op['status'] == 'succeeded' and op.get('artifact')),None)
+    if completed:
+        sources.append((Path(completed['artifact']),completed))
+    for path, op in sources:
+        def load(path):
+            if op:
+                monitor.workspace.server.actions.artifact(op['id'])
+            return report_summary(path)
+        try:
+            summary = monitor.cached(path,load)
+            if summary['run'] == run_id:
+                candidates.append(summary)
+            elif op:
+                result['issue'] = 'Собранный отчёт относится к другому запуску.'
+        except (OSError,ValueError,TypeError,KeyError):
+            if op:
+                result['issue'] = 'Не удалось проверить собранный диагностический отчёт.'
+            # The default automatic file is shared between runs. Unbound
+            # content cannot be attributed to this particular assignment.
     if candidates:
         result['report'] = max(candidates,key=lambda report:report['at'])
     return result

@@ -236,14 +236,11 @@ class Export:
         self.add(('run/' if raw else 'compact/') + rel, text if raw else encoded(self.thin(value)))
         return value
 
-    def session(self, folder, include_prompt=False, summary_only=False):
-        if (folder/'transport-result.json').exists():
-            self.json_file(folder/'transport-result.json')
-        if (folder/'activity.json').exists():
-            self.json_file(folder/'activity.json')
-        binding = folder/'recovery-binding.json'
-        if binding.exists():
-            self.json_file(binding)
+    def session(self, folder, include_prompt=False, summary_only=False, *, general=False):
+        if not general:
+            for name in ('transport-result.json', 'activity.json', 'recovery-binding.json'):
+                if (folder/name).exists():
+                    self.json_file(folder/name)
         path = folder / 'stdout.jsonl'
         text = self.read(path) if path.exists() else None
         if text is not None:
@@ -307,13 +304,20 @@ class Export:
             if summary_only:
                 selected = failures if len(failures) <= 12 else failures[:6] + failures[-6:]
                 ids = {item['tool_use_id'] for item in selected if isinstance(item.get('tool_use_id'), str)} | denied_ids
-                self.add('compact/logs/' + folder.name + '/failure-summary.json', encoded({
-                    'source': 'run/logs/' + folder.name + '/stdout.jsonl', 'event_counts': counts,
+                location = folder.relative_to(self.root).as_posix()
+                summary = {
+                    'source': 'run/' + location + '/stdout.jsonl', 'event_counts': counts,
                     'terminal_results': terminals[-2:], 'failed_tools_total': len(failures),
                     'denial_events': denial_events[-12:], 'denial_events_omitted': max(0, len(denial_events)-12),
                     'failures_omitted': max(0, len(failures)-len(selected)), 'failed_tools': selected,
                     'related_calls': [value for key, value in calls.items() if key in ids][:24],
-                    'last_messages': messages[-3:]}))
+                    **({} if general else {'last_messages': messages[-3:]})}
+                output = encoded(summary)
+                if general:
+                    from prior_context import redact
+                    # Redact whole values so credentials split by JSON escaping are covered.
+                    output = encoded(_redact_values(summary, redact))
+                self.add('compact/' + location + '/failure-summary.json', output)
                 return
             if len(rows) > 500:
                 self.skip(str(path), 'event projection shortened to first 30 and last 470 relevant events')
@@ -615,6 +619,11 @@ def collect_compact(config, destination=None, error=None):
                'sources': dict(list(out.sources.items())[:140]), 'runner_sha256': runner,
                'omitted_count': out.omitted_count, 'omitted_examples': out.omitted,
                'note': 'Projection for support, not replayable evidence. Full originals and checkpoints remain local.'}
+    return write_report(out, summary, destination)
+
+
+def write_report(out, summary, destination):
+    destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     report = HEADER + section('summary.json', encoded(summary)) + ''.join(out.parts)
     data = report.encode('utf-8')
     if len(data) > MAX_REPORT_BYTES:
@@ -634,3 +643,45 @@ def collect_compact(config, destination=None, error=None):
         if os.path.exists(temp):
             os.unlink(temp)
     return destination
+
+
+def _redact_values(value, redact):
+    if isinstance(value, str):
+        return redact(value)[0]
+    if isinstance(value, dict):
+        return {key: _redact_values(item, redact) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_redact_values(item, redact) for item in value]
+    return value
+
+
+def collect_general(root, destination):
+    from general_assignment import ROLES, describe
+    from prior_context import redact
+    out = Export(root, None)
+    state = json.loads(out.read(root/'state.json') or '{}')
+    status = describe(state, root)
+    if state.get('status') == 'failed':
+        out.error = clip((status['failure'] or {}).get('message') or
+                         redact(state.get('error', 'Поручение прервано.'))[0])
+    out.add('run/state.json', encoded(_redact_values(
+        {**status, 'phase': state.get('phase'), 'activity': state.get('activity', [])}, redact)))
+    sessions = root/'sessions'
+    if sessions.is_dir() and not sessions.is_symlink():
+        folders = newest([path for path in sessions.iterdir() if not path.is_symlink() and path.is_dir()
+                          and re.fullmatch('(?:' + '|'.join(ROLES) + ')-[a-f0-9]{32}', path.name)])
+        failed = (status['failure'] or {}).get('session')
+        folders.sort(key=lambda path: path.name != failed)
+        for folder in folders[:MAX_SESSIONS]:
+            receipt = out.read(folder/'session-status.json') if (folder/'session-status.json').exists() else None
+            if receipt:
+                out.add('compact/' + folder.relative_to(root).as_posix() + '/session-status.json',
+                        encoded(_redact_values(json.loads(receipt), redact)))
+            out.session(folder, summary_only=True, general=True)
+            stderr = out.tail(folder/'stderr.log', limit=8000)
+            if stderr and stderr['tail']:
+                out.add('compact/' + folder.relative_to(root).as_posix() + '/stderr.log.tail.json',
+                        encoded(_redact_values(stderr, redact)))
+    return write_report(out, {'format': 'compact-v1', 'kind': 'general-assignment',
+        'run': root.name, 'created_at': datetime.now(timezone.utc).isoformat(),
+        'error': out.error, 'omitted_count': out.omitted_count, 'omitted_examples': out.omitted}, destination)

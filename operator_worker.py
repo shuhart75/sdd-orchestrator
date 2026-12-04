@@ -120,7 +120,13 @@ def perform(folder):
         elif action == 'diagnostics':
             import diagnostics
             ui.write(phase='diagnostics')
-            output = diagnostics.collect(config, destination=folder/'diagnostics.txt')
+            if config:
+                output = diagnostics.collect(config, destination=folder/'diagnostics.txt')
+            else:
+                from operator_actions import Actions
+                from compact_diagnostics import collect_general
+                source = Actions(folder.parent).general_assignment_path(command['workspace'])
+                output = collect_general(source, folder/'diagnostics.txt')
             ui.write(status='succeeded', artifact=str(output), phase='finished',
                      notice='Диагностика содержит локальные данные. Перед отправкой другим людям просмотрите файл. '
                             'Во время работы запуска это наблюдения файлов в разные моменты, не атомарный снимок.')

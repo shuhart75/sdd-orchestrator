@@ -137,6 +137,13 @@ class Monitor:
                 facts['wizard-' + q['id']] = signal('decision', ATTENTION, 'Мастер ждёт ответа',
                                                     q['title'], q['id'])
         if not t['config']:
+            from general_assignment import describe
+            op = next((op for op in t['operations'] if op['id'] == t['id'] and op['action'] == 'new'), None)
+            if op and op['status'] == 'failed' and (op.get('workspace') or {}).get('source_mode') == 'folder':
+                state = describe(op, self.workspace.server.actions.path(op['id']))
+                problem = (state['failure'] or {}).get('message') or op.get('error') or 'Исполнитель завершился с ошибкой.'
+                facts['general-failed'] = signal('execution', ATTENTION, 'Поручение остановилось с ошибкой',
+                                                  problem, op.get('updated_at'))
             return facts
         root = Path(t['config']).parent
         state = read(root/'state.json')
