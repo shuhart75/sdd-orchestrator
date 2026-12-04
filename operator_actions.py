@@ -162,9 +162,7 @@ class Actions:
         folder = self.path(key)
         with FileLock(self.folder/'submit.lock'):
             state = read(folder/'state.json')
-            request = read(folder/'request.json')
-            general = (request.get('workspace') or {}).get('source_mode') == 'folder' and request['action'] == 'new' and not state.get('config')
-            if general and state['status'] in ('running', 'queued', 'waiting'):
+            if state.get('general') and state['status'] in ('running', 'waiting'):
                 save(folder/'cancel.json', {'cancel': True})
                 return {'cancelled': True}
             qid = (state.get('question') or {}).get('id', '')
