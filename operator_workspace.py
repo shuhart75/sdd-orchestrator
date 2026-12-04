@@ -14,6 +14,7 @@ from platform_support import FileLock
 import operator_control
 import operator_dialogue
 import operator_questions
+import operator_templates
 import operator_view
 from run_status import snapshot
 
@@ -130,6 +131,7 @@ class Workspace:
         self.server = server
         self.projects_file = root/'projects.json'
         self.archive_file = root/'archived-assignments.json'
+        self.templates_file = root/'assignment-templates.json'
         from assignment_observer import Monitor
         self.monitor = Monitor(self)
 
@@ -215,13 +217,21 @@ class Workspace:
         visible = {key: p for key, p in projects.items() if not p.get('deleted')}
         return visible, {key: t for key, t in tasks.items() if t['project'] in visible}
 
-    def assignment_section(self, project, selected, section, *, key=None, path=None):
+    def assignment_section(self, project, selected, section, *, key=None, path=None, head=None):
         from operator_results import assignment, material
         _, tasks = self.catalog(self.server.actions.operations(history=True))
         task = tasks.get(selected)
         if not task or task['project'] != project:
             raise ValueError('Поручение не найдено в выбранном проекте.')
         root = Path(task['config']).parent if task['config'] else None
+        if section == 'changes':
+            from operator_changes import changes
+            return changes(root, key, path, head)
+        if section == 'journal':
+            from operator_journal import development, general
+            if root:
+                return development(root, key, operator_control.active(root))
+            return general(self.server.actions.path(selected), key, task['status'] in ('running', 'waiting'))
         if section == 'material':
             return material(root, key, path)
         brief = {'title': task['name'], 'description': task['brief']}
@@ -229,6 +239,23 @@ class Workspace:
         if creation:
             request = read(self.server.actions.path(selected)/'request.json')
             brief = request['intent'].get('brief') or brief
+        if section == 'template':
+            if root:
+                if not self.ready(root, read(root/'state.json')):
+                    raise ValueError('Для шаблона выберите принятое поручение.')
+                report = assignment(root, brief, 'brief')
+                brief = report['brief']
+                from task_route import title
+                plan = read(root/'plan.json') if (root/'plan.json').is_file() else {}
+                steps = [title(item) for item in plan.get('tasks', [])]
+            else:
+                if not creation or creation['status'] != 'succeeded':
+                    raise ValueError('Для шаблона выберите завершённое поручение.')
+                plan_file = self.server.actions.path(selected)/'general-plan.json'
+                plan = read(plan_file) if plan_file.is_file() else {}
+                steps = [item['title'] + '. Проверка: ' + item['check'] for item in plan.get('steps', [])]
+            return {'brief': {key: brief.get(key, '') for key in operator_templates.FIELDS},
+                    'steps': steps}
         return assignment(root, brief, section)
 
     def view(self, selected, project=None):
@@ -372,7 +399,9 @@ class Workspace:
                                   response=op.get('response'), error=op.get('error')))
         selected_id = next((t['id'] for t in tasks.values() if self.server.config and
                             t['config'] == str(self.server.config)), None)
-        return {'selected': selected_id, 'projects': list(projects.values()), 'tasks': rows, 'detail': detail, 'chats': chats[::-1]}
+        templates = operator_templates.catalog(self.templates_file, project) if project else {}
+        return {'selected': selected_id, 'projects': list(projects.values()), 'tasks': rows, 'detail': detail,
+                'chats': chats[::-1], 'templates': sorted(templates.values(), key=lambda item:item['title'].casefold())}
 
     @staticmethod
     def ready(root, state):
@@ -404,6 +433,16 @@ class Workspace:
                 stored[p['id']] = {**p, 'deleted': True}
                 save(self.projects_file, stored)
             return {'removed': p['id']}
+        if action in ('save-template', 'delete-template'):
+            template = value.get('template')
+            if action == 'save-template' and not isinstance(template, dict):
+                raise ValueError('Укажите поля шаблона.')
+            version = value.get('version', 0)
+            if type(version) is not int or version < 0:
+                raise ValueError('Недопустимая версия шаблона.')
+            saved = operator_templates.update(self.templates_file, p['id'], value['template_id'],
+                                              template if action == 'save-template' else None, version)
+            return {'saved': saved}
         if action == 'chat':
             selected = value.get('task')
             if selected and tasks[selected]['project'] != p['id']:
@@ -424,6 +463,31 @@ class Workspace:
         if action == 'new':
             description = text(value['text'], 20000)
             key = value['id']
+            template = value.get('template')
+            fields = dict(title=description.splitlines()[0][:100], description=description,
+                          constraints='', criteria='', references='')
+            template_binding = {}
+            if template is not None:
+                if not isinstance(template, dict) or not isinstance(template.get('id'), str):
+                    raise ValueError('Шаблон не выбран.')
+                template_binding = {'template': {'id': template['id'], 'version': template.get('version')}}
+                receipt = self.server.actions.path(key)/'request.json'
+                if receipt.is_file():
+                    previous = read(receipt)
+                    binding = previous.get('workspace') or {}
+                    brief = previous['intent'].get('brief') or {}
+                    if (previous.get('action') != 'new' or binding.get('project') != p['id']
+                            or binding.get('template') != template_binding['template']
+                            or binding.get('requested_base') != value.get('base')
+                            or operator_templates.fields({**template, 'description': description}) !=
+                               {name: brief.get(name) for name in operator_templates.FIELDS}):
+                        raise ValueError('Идентификатор уже относится к другому поручению.')
+                    return {'task': key}
+                saved = operator_templates.catalog(self.templates_file, p['id']).get(template['id'])
+                if not saved or saved['version'] != template.get('version'):
+                    raise ValueError('Шаблон обновился. Откройте его снова.')
+                fields = operator_templates.fields({**template, 'description': description})
+                template_binding['requested_base'] = value.get('base')
             source, mode = p['source'], p['source_mode']
             parent = value.get('base')
             commit = None
@@ -440,8 +504,7 @@ class Workspace:
                 if not isinstance(commit,str) or not re.fullmatch('[a-fA-F0-9]{40,64}',commit):
                     raise ValueError('Не найден сохранённый коммит принятого результата.')
                 source, mode = str(root/'work'/'main'), 'accepted'
-            brief = dict(project=source, title=description.splitlines()[0][:100], description=description,
-                         constraints='', criteria='', references='', attachments=[])
+            brief = dict(project=source, **fields, attachments=[])
             if mode == 'folder' and value.get('task'):
                 previous = tasks[value['task']]
                 if previous['project'] != p['id']:
@@ -450,7 +513,8 @@ class Workspace:
                 if op.get('general') and op.get('status') == 'succeeded':
                     parent = previous['id']
             self.server.actions.submit(None, dict(id=key, revision=revision(None), action='new', brief=brief),
-                                       workspace=dict(project=p['id'], task=key, source_mode=mode,parent=parent,commit=commit))
+                                       workspace=dict(project=p['id'], task=key, source_mode=mode, parent=parent, commit=commit,
+                                                      **template_binding))
             return {'task': key}
         t = tasks[value['task']]
         if t['project'] != p['id']:

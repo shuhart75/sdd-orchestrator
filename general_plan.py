@@ -83,7 +83,14 @@ class GeneralPlan:
         self.persist()
 
     def persist(self):
-        self.state['updated_at'] = time.time()
+        now = time.time()
+        self.state['updated_at'] = now
+        history = self.state.setdefault('step_journal', {})
+        for step in self.state['steps']:
+            journal = history.setdefault(step['id'], [])
+            if not journal or journal[-1]['status'] != step['status']:
+                journal.append(dict(at=now, status=step['status']))
+                del journal[:-80]
         save(self.path, self.state)
 
     def ask_model(self, role, prompt, data, mode='plan'):
@@ -156,6 +163,7 @@ class GeneralPlan:
             if choice == 1:
                 self.state['question'] = 'Что изменить в плане?'
                 self.state['steps'] = []
+                self.state.pop('step_journal', None)
                 self.state['decision'] = uuid.uuid4().hex
             else:
                 del self.state['decision']
@@ -319,7 +327,8 @@ class GeneralPlan:
             self.check_cancel()
             if all(step['status']=='done' for step in self.state['steps']):
                 self.ui.write(phase='review')
-                verdict = self.ask_model('review', FINAL, self.state)
+                plan = {key:value for key, value in self.state.items() if key != 'step_journal'}
+                verdict = self.ask_model('review', FINAL, plan)
                 if set(verdict) == {'result'} and string(verdict['result']):
                     return verdict['result']
                 step = next((s for s in self.state['steps'] if s['id']==verdict.get('step')), None)
