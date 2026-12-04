@@ -16,6 +16,7 @@ aside { background:#183b37; color:#eef7ee; padding:28px 16px; }
 aside h2 { color:#b5ccc1; margin-left:8px; }
 aside button { display:block; width:100%; color:inherit; border:1px solid transparent; background:transparent; margin-bottom:4px; }
 aside button:hover, aside button[aria-current=true] { background:#2b514a; }
+#projectSort { color:#192e30; color-scheme:light; }
 #add { color:#c5ded0; }
 main { width:100%; max-width:1080px; padding:30px clamp(18px,3vw,48px) 60px; margin:0 auto; min-width:0; overflow-wrap:anywhere; }
 header, .row { display:flex; align-items:center; justify-content:space-between; gap:14px; flex-wrap:wrap; }
