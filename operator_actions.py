@@ -169,7 +169,9 @@ class Actions:
                     raise ValueError('Поручение уже выполняется или завершено.')
                 (folder/'cancel.json').unlink(missing_ok=True)
                 # The child acquires the same worker lock after the launcher releases it.
-                state.update(status='queued', launched_at=time.time(), question=None, failure=None, error=None)
+                launched_at = time.time()
+                state.update(status='queued', launched_at=launched_at, updated_at=launched_at,
+                             question=None, failure=None, error=None)
                 save(folder/'state.json', state)
                 save(receipt, {'at':state['launched_at']})
             try:

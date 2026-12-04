@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 
 from compact_diagnostics import MAX_REPORT_BYTES
+from operator_control import recorded_instance
 
 
 def report_summary(path):
@@ -44,6 +45,23 @@ def report_summary(path):
                 problem=str(problem)[:600] if problem else None, run_status=state.get('status'))
 
 
+def attempt_started(task):
+    """Use a recorded launch boundary, independent of recent status updates."""
+    if not task['config']:
+        return next((op.get('launched_at') or op.get('created_at', 0)
+                     for op in task['operations'] if op.get('id') == task['id'] and op['action'] == 'new'), 0)
+    root = Path(task['config']).parent
+    starts = [recorded_instance(root).get('started_at') or 0]
+    starts.extend(op.get('created_at', 0) for op in task['operations']
+                  if op['action'] in ('new', 'resume', 'restart')
+                  and (op['status'] in ('queued', 'waiting', 'running') or op.get('phase') == 'finished'))
+    return max(starts)
+
+
+def current_report(report, started):
+    return (report.get('observed_at') or report['at']) >= started
+
+
 def latest(task, monitor, previous):
     result = {}
     candidates = [previous['report']] if previous.get('report') else []
@@ -51,6 +69,7 @@ def latest(task, monitor, previous):
     if ops:
         op = ops[0]
         result['collection'] = op['status']
+        result['collection_at'] = op.get('created_at')
         if op['status'] == 'failed':
             result['issue'] = str(op.get('error') or 'Сбор диагностики завершился ошибкой.')[:600]
     sources = []
@@ -73,6 +92,8 @@ def latest(task, monitor, previous):
         try:
             summary = monitor.cached(path,load)
             if summary['run'] == run_id:
+                if op and op.get('created_at'):
+                    summary = dict(summary, observed_at=min(op['created_at'], summary['at']))
                 candidates.append(summary)
             elif op:
                 result['issue'] = 'Собранный отчёт относится к другому запуску.'
@@ -82,5 +103,5 @@ def latest(task, monitor, previous):
             # The default automatic file is shared between runs. Unbound
             # content cannot be attributed to this particular assignment.
     if candidates:
-        result['report'] = max(candidates,key=lambda report:report['at'])
+        result['report'] = max(candidates,key=lambda report:(report['at'], 'observed_at' in report))
     return result

@@ -11,6 +11,7 @@ from controller import read, save
 from operator_actions import revision
 from operator_display import render_question
 from platform_support import FileLock
+import observer_diagnostics
 import operator_control
 import operator_dialogue
 import operator_questions
@@ -333,6 +334,8 @@ class Workspace:
                 owner['last_activity'] = max(owner['last_activity'], stamp)
                 key = (owner['id'], binding.get('task'))
                 activity[key] = max(activity.get(key, 0), stamp)
+        from assignment_observer import history_reason, superseded_signal
+        health_records = self.monitor.health_records()
         for t in tasks.values():
             pending = next((o for o in t['operations'] if o['status'] == 'waiting' and o.get('question')), None)
             root = Path(t['config']).parent if t['config'] else None
@@ -349,10 +352,24 @@ class Workspace:
             status = 'waiting' if needs_answer else t['status']
             if root and not needs_answer and status == 'running' and not operator_control.active(root):
                 status = 'interrupted'
-            signals = sorted(self.monitor.signals(t['id']).values(),key=lambda item:item['updated_at'],reverse=True)
+            records = self.monitor.signals(t['id'])
+            monitor = self.monitor.health(t['id'], records=health_records)
+            diagnostic = dict(monitor.get('diagnostics', {}))
+            started = observer_diagnostics.attempt_started(t) if records or diagnostic else 0
+            report = diagnostic.get('report')
+            if report:
+                diagnostic['report'] = {**report, 'historical': not observer_diagnostics.current_report(report, started)}
+            if diagnostic.get('collection_at') and diagnostic['collection_at'] < started:
+                diagnostic.pop('issue', None)
+            signals = []
+            for identity, item in records.items():
+                if item['status'] != 'closed' and superseded_signal(identity, item, diagnostic, started):
+                    item = {**item, 'status': 'closed', 'detail': history_reason(item)}
+                signals.append(item)
+            signals.sort(key=lambda item:item['updated_at'], reverse=True)
             if selected == t['id']:
                 detail['signals'] = signals
-                detail['monitor'] = self.monitor.health(t['id'])
+                detail['monitor'] = {**monitor, 'diagnostics': diagnostic}
             current_decisions = {operator_questions.question_revision(q) for q in questions}
             current_decisions.update(op['question']['id'] for op in t['operations']
                                      if op['status'] == 'waiting' and op.get('question'))

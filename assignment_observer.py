@@ -22,6 +22,28 @@ def signal(kind, status, title, detail, proof):
     return dict(kind=kind, status=status, title=title, detail=detail, proof=proof)
 
 
+def superseded_signal(identity, record, diagnostics, started):
+    if identity == 'general-failed':
+        observed = record.get('proof')
+    elif identity == 'diagnostics-report':
+        report = diagnostics.get('report') or {}
+        if report.get('at') == record.get('proof'):
+            return bool(report) and not observer_diagnostics.current_report(report, started)
+        observed = record.get('proof')
+    elif identity == 'diagnostics-collection':
+        observed = diagnostics.get('collection_at') or record.get('proof')
+    else:
+        return False
+    if not isinstance(observed, (int, float)):
+        observed = record.get('updated_at', 0)
+    return bool(observed and observed < started)
+
+
+def history_reason(record):
+    return ('Сбой относится к предыдущей попытке.' if record['kind'] == 'execution'
+            else 'Диагностика относится к предыдущей попытке.')
+
+
 def check_events(path):
     batch = read(path)
     events = []
@@ -242,9 +264,12 @@ class Monitor:
         path = self.directory/(key+'.json')
         return read(path) if path.is_file() else {}
 
-    def health(self, key):
+    def health_records(self):
         path = self.directory/'monitor-status.json'
-        record = read(path).get(key,{}) if path.is_file() else {}
+        return read(path) if path.is_file() else {}
+
+    def health(self, key, *, records=None):
+        record = (self.health_records() if records is None else records).get(key,{})
         checked = record.get('checked_at')
         if record.get('failed_at'):
             status = 'error'
@@ -261,9 +286,12 @@ class Monitor:
         previous = self.signals(key)
         facts = self.observations(task,previous)
         report = diagnostics.get('report') or {}
+        started = observer_diagnostics.attempt_started(task)
         issue = diagnostics.get('issue')
-        if issue:
-            facts['diagnostics-collection'] = signal('diagnostics',ATTENTION,'Проблема со сбором диагностики',issue,None)
+        collection_at = diagnostics.get('collection_at')
+        if issue and (not collection_at or collection_at >= started):
+            facts['diagnostics-collection'] = signal('diagnostics',ATTENTION,'Проблема со сбором диагностики',
+                                                     issue,collection_at)
         elif diagnostics.get('collection') == 'succeeded':
             facts['diagnostics-collection'] = signal('diagnostics',CLOSED,'Сбор диагностики','Отчёт собран и прочитан.',None)
         if report:
@@ -272,13 +300,18 @@ class Monitor:
             if not task['config']:
                 confirmed_ready = any(op['id'] == task['id'] and op.get('general') and op['status']=='succeeded'
                                       for op in task['operations'])
-            if problem and not confirmed_ready:
+            historical = not observer_diagnostics.current_report(report, started)
+            if problem and not confirmed_ready and not historical:
                 facts['diagnostics-report'] = signal('diagnostics',ATTENTION,'Ошибка в последней диагностике',problem,report['at'])
-            else:
+            elif not historical:
                 reason = 'Результат принят.' if confirmed_ready else 'В более свежем отчёте эта ошибка не указана.'
                 facts['diagnostics-report'] = signal('diagnostics',CLOSED,'Последняя диагностика',reason,report['at'])
         for identity, old in previous.items():
-            if old['kind'] == 'decision' and identity not in facts and old['status'] != CLOSED:
+            if identity in facts or old['status'] == CLOSED:
+                continue
+            if superseded_signal(identity, old, diagnostics, started):
+                facts[identity] = signal(old['kind'], CLOSED, old['title'], history_reason(old), old.get('proof'))
+            elif old['kind'] == 'decision':
                 facts[identity] = signal('decision',CLOSED,old['title'],'Вопрос больше не ожидает ответа.',None)
         records = dict(previous)
         notify = False

@@ -23,6 +23,16 @@ main { width:100%; max-width:1080px; padding:30px clamp(18px,3vw,48px) 60px; mar
 header, .row { display:flex; align-items:center; justify-content:space-between; gap:14px; flex-wrap:wrap; }
 header { border-bottom:1px solid #d6ded6; padding-bottom:16px; margin-bottom:32px; }
 h1 { font-size:clamp(29px, 3.6vw, 48px); line-height:1.12; letter-spacing:-.045em; margin:10px 0 12px; }
+#view { container-type:inline-size; }
+.assignment-title {
+  font-size:1.75rem;
+  font-size:clamp(1.375rem, 4.8cqi, 2rem);
+  line-height:1.2;
+  letter-spacing:-.02em;
+  margin:6px 0 8px;
+  text-wrap:pretty;
+}
+.assignment-source { font-size:.875rem; margin:0 0 14px; }
 h2 { font-size:17px; margin:0 0 12px; }
 p { margin:8px 0; }
 .muted, small { color:#52665d; }
@@ -84,6 +94,16 @@ header { margin-bottom:18px; } .panel,.task { padding:16px; }
 #notice { color:#87361d; }
 .task-text, .question { white-space:pre-wrap; }
 .tools { display:flex; flex-wrap:wrap; gap:8px; margin:10px 0; }
+.assignment-actions, .assignment-stand .tools { align-items:center; }
+.assignment-actions button, .assignment-stand .tools > * {
+  max-width:100%;
+  overflow-wrap:anywhere;
+  padding:7px 12px;
+  font-size:.875rem;
+}
+.assignment-stand { margin:8px 0 14px; }
+.assignment-stand .tools { margin:0; }
+.assignment-stand small { display:block; margin-top:4px; }
 a { color:#235c4d; }
 #folderPath { overflow-wrap:anywhere; }
 .steps { grid-template-columns:repeat(auto-fit,minmax(75px,1fr)); }
