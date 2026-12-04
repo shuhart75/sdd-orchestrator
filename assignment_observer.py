@@ -141,10 +141,7 @@ class Monitor:
         root = Path(t['config']).parent
         state = read(root/'state.json')
         ready = self.workspace.ready(root,state)
-        questions = operator_questions.questions(root,pending_only=True)
-        for q in questions:
-            if operator_questions.service_retry_scheduled(q, state):
-                continue
+        for q in operator_questions.actionable(root, state):
             facts['question-' + q['id']] = signal('decision', ATTENTION,'Нужно ваше решение',
                                                   q['question'],operator_questions.question_revision(q))
         active = operator_control.active(root)

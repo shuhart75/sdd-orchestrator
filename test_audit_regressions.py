@@ -31,19 +31,18 @@ class ServiceSelectionTests(unittest.TestCase):
         save(self.manager.folder / identity / 'service.json', value)
         return value
 
-    def test_legacy_versions_ask_before_any_launch_and_remember_selection(self):
+    def test_restore_selects_latest_verified_legacy_version(self):
         a, b = self.record('a'), self.record('b')
+        # Prefer verified readiness over filename order.
+        a['ready_at'] = 2
+        save(self.manager.folder / a['identity'] / 'service.json', a)
         self.record('c', 'backend', 8082)
         with patch.object(self.manager, 'ensure') as launch:
-            with self.assertRaises(oq.WaitingForOperator):
-                self.manager.restore(threading.Event())
-            launch.assert_not_called()
-            question = oq.questions(self.root, pending_only=True)[0]
-            oq.answer(self.root, question['id'], b['identity'])
             self.manager.restore(threading.Event())
-            self.assertEqual({c.args[0] for c in launch.call_args_list}, {'b' * 64, 'c' * 64})
-        self.assertEqual(self.manager._selection()['frontend'], b['identity'])
-        self.assertEqual(read(self.manager.folder / a['identity'] / 'service.json'), a)
+            self.assertEqual({c.args[0] for c in launch.call_args_list}, {'a' * 64, 'c' * 64})
+        self.assertEqual(self.manager._selection()['frontend'], a['identity'])
+        self.assertEqual(read(self.manager.folder / b['identity'] / 'service.json'), b)
+        self.assertEqual(oq.questions(self.root), [])
 
     def test_selected_port_conflict_blocks_every_launch(self):
         self.record('a')

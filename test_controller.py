@@ -464,7 +464,7 @@ for name in sys.argv[1:]:
                   {'cwd': 'frontend', 'argv': tsc_argv}]
         task = {'id': task_id, 'writes': writes, 'checks': checks}
         record = {'status': 'blocked', 'integration_base': base, 'integration_head': head,
-                  'patch': patch_info, 'integration_check_failure': checks}
+                  'patch': patch_info, 'integration_check_failure': checks, 'error': 'Previous integration failed'}
         calls = []
 
         def run_checks(workspace, batch, name, stop_event):
@@ -490,6 +490,9 @@ for name in sys.argv[1:]:
         self.assertEqual(record['status'], 'done')
         self.assertEqual(record['integrated_head'], head)
         self.assertNotIn('integration_check_failure', record)
+        self.assertNotIn('error', record)
+        self.assertEqual(record['resolved_errors'], [
+            {'message': 'Previous integration failed', 'resolved_at': record['integrated_at']}])
 
     def test_init_preserves_source_and_rejects_changed_packet(self):
         self.assertEqual(snapshot(self.source), self.before)

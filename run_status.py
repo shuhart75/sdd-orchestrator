@@ -85,6 +85,16 @@ def candidate(runner, task, value):
         'updated_at': time.time()})
 
 
+def task_outcome(record):
+    resolved = list(record.get('resolved_errors', []))
+    error = record.get('error')
+    if record.get('status') == 'done' and error:
+        # Old completed runs kept the prior failure in the active error field.
+        resolved.append({'message': error, 'resolved_at': record.get('integrated_at')})
+        error = None
+    return {'error': error, 'resolved_errors': resolved, 'integrated_at': record.get('integrated_at')}
+
+
 def snapshot(root, state=None):
     from controller import read
     root = Path(root)
@@ -105,14 +115,13 @@ def snapshot(root, state=None):
         rows.append({'id': task['id'], 'title': task_route.title(task), 'depends_on': task['depends_on'], 'status': rec.get('status', 'pending'),
             'goal': task.get('acceptance', {}).get('deliverables') or [],
             'waiting_for': [d for d in task['depends_on'] if state.get('tasks', {}).get(d, {}).get('status') != 'done'],
-            'error': rec.get('error'), 'result': rec.get('workspace'),
+            **task_outcome(rec), 'result': rec.get('workspace'),
             'deferred_evidence': rec.get('review', {}).get('deferred_evidence', []),
             'candidates': [next((p for p in progress if p['task'] == task['id'] and p['model'] == model),
                  {'model': model, 'status': 'not-observed', 'stage': 'unknown'}) for model in models]})
     pending = oq.questions(root, pending_only=True)
     service_retries = [q for q in pending if oq.service_retry_scheduled(q, state)]
-    retry_ids = {q['id'] for q in service_retries}
-    questions = [q for q in pending if q['id'] not in retry_ids]
+    questions = [q for q in pending if oq.needs_operator(q, state)]
     from browser_workflow import obligations
     browser_checks = obligations(root)
     services = []
@@ -844,7 +853,10 @@ def dashboard(value, include_time=True, include_command=True, include_overview=T
         candidates = [c for t in active_rows for c in t.get('candidates', [])]
         waiting_resource = sum(c.get('status') in ('running', 'pending') and
             (c.get('resource_wait') or {}).get('state') == 'waiting' for c in candidates)
-        waiting_answer = sum(c.get('status') == 'waiting-user' for c in candidates)
+        question_tasks = {q.get('task') for q in value.get('questions', [])}
+        waiting_answer = sum(c.get('status') == 'waiting-user' for t in active_rows
+                             if t['id'] in question_tasks
+                             for c in t.get('candidates', []))
         if waiting_resource or waiting_answer:
             if waiting_resource:
                 noun = solution_variants(waiting_resource)

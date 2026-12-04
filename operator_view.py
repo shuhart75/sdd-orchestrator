@@ -18,13 +18,14 @@ def project(value, *, observed_at=None):
     questions = [{key: q.get(key) for key in ('id', 'task', 'topic', 'question', 'options')}
                  for q in value.get('questions', [])]
     question_tasks = {q['task'] for q in questions}
+    from run_status import health_summary, recovery_rows, task_outcome
     tasks = []
     for task in value.get('tasks', []):
         status = task.get('status')
         tasks.append({
             'id': task['id'], 'title': task.get('title', task['id']), 'status': status,
             'accepted': status == 'done', 'depends_on': list(task.get('depends_on', [])),
-            'waiting_for': list(task.get('waiting_for', [])), 'error': task.get('error'),
+            'waiting_for': list(task.get('waiting_for', [])), **task_outcome(task),
             'attention': project_attention({
                 'pending_input': task['id'] in question_tasks,
                 'pending_guidance': status == 'blocked' and task['id'] not in question_tasks,
@@ -34,7 +35,6 @@ def project(value, *, observed_at=None):
                                                        'check_progress', 'acceptance_wait')}
                            for c in task.get('candidates', [])],
         })
-    from run_status import health_summary, recovery_rows
     from operator_stages import stages
     stage_rows = stages(value)
     integration = next(p['status'] for p in stage_rows if p['id'] == 'integration')

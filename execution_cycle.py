@@ -1118,7 +1118,7 @@ def _execute_task_once(runner, task, record):
             persist()
         if value.get('status') == 'waiting-user':
             reply = questions.response(runner.root, value['question_id'])
-            if not reply and not (value.get('service_pending') and value.get('service_retry')):
+            if not reply and not value.get('service_pending'):
                 raise CandidateStalled(value['model'] + ': waiting for operator')
             value['operator_answers'] = questions.replies(runner.root, task['id'])
             value['answer_generation'] = questions.fingerprint(value['operator_answers'])
@@ -1194,29 +1194,6 @@ def _execute_task_once(runner, task, record):
             recovery_incidents.pending(runner.root, value, running=True)
             persist()
             try:
-                if value.get('service_pending'):
-                    pending_service = value['service_pending']
-                    answer = questions.response(runner.root, value['question_id'])
-                    if value.get('service_retry'):
-                        feedback = runner.services.recovery(pending_service, task['id'])
-                        questions.resolve_service_recovery(runner.root, value['question_id'])
-                    elif answer and answer['text'] == questions.SERVICE_START_OPTIONS[0]:
-                        try:
-                            service = runner.services.ensure(pending_service, stop)
-                        except (RuntimeError, OSError, ValueError) as exc:
-                            feedback = runner.services.recovery(pending_service, task['id'], exc)
-                            runner.progress(task['id'] + ': результат запуска сервиса передан исполнителю')
-                        else:
-                            feedback = {'service': service['spec']['id'], 'status': 'ready',
-                                        'health': service['spec']['health'], 'ports': service['spec']['ports']}
-                    else:
-                        feedback = {'service': pending_service, 'status': 'declined'}
-                    value['feedback'] = {**feedback, 'operator_answer': answer,
-                                         'rule': 'Use ready controller services; never bypass a refusal.'}
-                    value.pop('service_pending', None)
-                    value.pop('service_retry', None)
-                    value.pop('question_id', None)
-                    persist()
                 def resource_state(state):
                     value['resource_wait'] = {**state, 'resources': task['resources'], 'stage': value['stage']}
                     persist()
@@ -1226,6 +1203,29 @@ def _execute_task_once(runner, task, record):
                             + '; место ' + str(state['position']))
                 lease = lane.enter(stop, value['model'], resource_state) if lane and value['stage'] in ('execute', 'checks') else nullcontext()
                 with lease:
+                    if pending_service := value.get('service_pending'):
+                        question = value.get('question_id')
+                        answer = questions.response(runner.root, question) if question else None
+                        if value.get('service_retry'):
+                            feedback = runner.services.recovery(pending_service, task['id'])
+                            questions.resolve_service_recovery(runner.root, question)
+                        else:
+                            try:
+                                service = runner.services.ensure(pending_service, stop)
+                            except (RuntimeError, OSError, ValueError) as exc:
+                                if stop.is_set():
+                                    interrupted()
+                                feedback = runner.services.recovery(pending_service, task['id'], exc)
+                            else:
+                                feedback = {'service': service['spec']['id'], 'status': 'ready',
+                                            'health': service['spec']['health'], 'ports': service['spec']['ports'],
+                                            'artifacts_sha256': service['files']}
+                        value['feedback'] = feedback
+                        if answer:
+                            feedback['operator_answer'] = answer
+                        for key in ('service_pending', 'service_retry', 'question_id'):
+                            value.pop(key, None)
+                        persist()
                     if value['stage'] == 'execute':
                         value.pop('review_draft', None)
                         from execution_inputs import missing_prerequisites, PREPARE, prompt_value
@@ -1392,10 +1392,12 @@ def _execute_task_once(runner, task, record):
 
                                     service = runner.services.prepare(request, work, task['id'])
                                     if service['identity'] in value.get('requested_services', []):
-                                        raise ValueError('This service request was already answered. Use its result or propose a different permitted solution')
+                                        raise ValueError('This service request was already processed. Use its result or correct the launch')
                                     value.setdefault('requested_services', []).append(service['identity'])
                                     value['service_pending'] = service['identity']
-                                    value['question_id'] = service['question_id']
+                                    value['handled_question_result'] = fingerprint([result.get('events_path'), result.get('text')])
+                                    persist()
+                                    continue
                                 else:
                                     value['question_id'] = questions.register(runner, base_task, value, control)
                             except (ValueError, KeyError, TypeError) as exc:
@@ -1416,7 +1418,6 @@ def _execute_task_once(runner, task, record):
                             value['handled_question_result'] = fingerprint([result.get('events_path'), result.get('text')])
                             value['status'] = 'waiting-user'
                             persist()
-                            runner.progress(task['id'] + ': нужен ответ. В другом окне выполните:\n' + questions.command(runner.root))
                             raise CandidateStalled('Waiting for operator answer')
                         disposition = session_outcome(result, 'execute')
                         if disposition['action'] == 'stop-cleanup':

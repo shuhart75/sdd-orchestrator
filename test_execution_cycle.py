@@ -684,6 +684,26 @@ class ExecutionPortfolioTests(unittest.TestCase):
         self.assertEqual(first['failures'], 6)
         self.assertEqual(first['status'], 'stalled')
 
+    def test_service_request_continues_without_operator(self):
+        import operator_questions as mailbox
+        self.primary_only = True
+        request = {'id': 'preview', 'cwd': 'backend', 'argv': ['python3', 'server.py'], 'ports': [8099],
+                   'health': {'tcp': True}, 'artifacts': ['backend/value.txt'], 'reason': 'preview'}
+
+        def session(root, *args, **kwargs):
+            result = self.session(root, *args, **kwargs)
+            if len(self.calls) == 1:
+                result['text'] = json.dumps({'service_request': request})
+            return result
+
+        with patch.object(self.runner.services, 'ensure',
+                          return_value={'spec': request, 'files': {'backend/value.txt': 'fixture'}}) as ensure:
+            self.assertEqual(self.run_task(session=session)['status'], 'accepted')
+        ensure.assert_called_once()
+        self.assertEqual(len(self.calls), 2)
+        self.assertIn('"service": "preview"', self.calls[-1][2])
+        self.assertEqual(mailbox.questions(self.runner.root), [])
+
     def test_malformed_artifact_request_reaches_executor(self):
         self.primary_only = True
         request = {'id': 'preview', 'cwd': 'backend', 'argv': ['python3', 'server.py'], 'ports': [8099],

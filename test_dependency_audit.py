@@ -137,25 +137,30 @@ class ControllerAuditTests(unittest.TestCase):
 
     def test_static_fixture_does_not_hide_service_request(self):
         from unittest.mock import patch
-        from operator_questions import WaitingForOperator
         from controller import Runner
         case = self.case
         case.primary_only = True
         case.task['writes'].append('backend/data')
+
         def session(root, *args, **kwargs):
             result = case.session(root, *args, **kwargs)
-            path = Path(root) / 'backend/data/negative/.npmrc'
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text('registry=http://127.0.0.1:43211')
-            result['text'] = json.dumps({'service_request': {'id': 'stand'}})
+            if len(case.calls) == 1:
+                path = Path(root) / 'backend/data/negative/.npmrc'
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('registry=http://127.0.0.1:43211')
+                result['text'] = json.dumps({'service_request': {'id': 'stand'}})
             return result
+
+        def ensure(identity, stop):
+            self.assertEqual(case.check_count, 0)
+            return {'spec': {'id': 'stand', 'health': {'tcp': True}, 'ports': [8082]}, 'files': {}}
+
         with patch.object(case.runner, 'audit', side_effect=lambda root, **kw: Runner.audit(case.runner, root, **kw)), \
-             patch.object(case.runner.services, 'prepare', return_value={'identity': 'service-id', 'question_id': 'q'}) as prepare:
-            with self.assertRaises(WaitingForOperator):
-                case.run_task(session=session)
+                patch.object(case.runner.services, 'prepare', return_value={'identity': 'service-id'}) as prepare, \
+                patch.object(case.runner.services, 'ensure', side_effect=ensure) as start:
+            record = case.run_task(session=session)
         prepare.assert_called_once()
-        record = next(v for v in case.records() if v.get('pending_control'))
-        self.assertEqual(record['pending_control'][0], 'service_request')
+        start.assert_called_once()
         self.assertTrue(record['preserved_test_inputs'])
         self.assertTrue(Path(record['preserved_test_inputs'][0]['preserved']).is_file())
 

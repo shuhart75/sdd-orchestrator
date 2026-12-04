@@ -515,8 +515,9 @@ def collect_compact(config, destination=None, error=None):
             out.json_file(path)
     tasks = state.get('tasks', {})
     if isinstance(tasks, dict):
+        from run_status import task_outcome
         out.add('compact/task-status.json', encoded({key: {
-            'status': value.get('status'), 'error': value.get('error')}
+            'status': value.get('status'), **task_outcome(value)}
             for key, value in tasks.items() if isinstance(value, dict)}))
     current_sessions = current_candidates(out, tasks if isinstance(tasks, dict) else {})
     logs = root/'logs'

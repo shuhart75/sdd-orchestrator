@@ -151,8 +151,15 @@ function renderRoute(value) {
     item.append(node('span','route-symbol',task.accepted?'✓':task.status==='running'?'▶':task.status==='blocked'?'!':'○'));
     const body=node('div');body.append(node('div','route-title',task.title));
     const dependencies=task.waiting_for.map(id=>value.tasks.find(t=>t.id===id)?.title||id);
-    body.append(node('div','route-caption',label(task.status)+(dependencies.length?' · После: '+dependencies.join(', '):'')));
+    const acceptedAt=task.integrated_at?' · '+new Date(task.integrated_at*1000).toLocaleString('ru-RU'):'';
+    body.append(node('div','route-caption',label(task.status)+acceptedAt+(dependencies.length?' · После: '+dependencies.join(', '):'')));
     if(task.error){const details=node('details');details.append(node('summary','route-caption','Причина остановки'),node('p','context',task.error));body.append(details);}
+    if(task.resolved_errors?.length){
+      const history=node('details');
+      history.append(node('summary','route-caption','Устранённые ошибки'));
+      for(const entry of task.resolved_errors)history.append(node('p','context',entry.message));
+      body.append(history);
+    }
     for(const c of task.candidates||[]){
       if(task.accepted || c.status==='not-observed') continue;
       const wait=c.resource_wait;

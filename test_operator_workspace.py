@@ -83,12 +83,46 @@ class ProjectWorkspaceTests(unittest.TestCase):
             approval = mailbox.request(root, 'stand', 'service:app', 'Разрешить запуск?',
                                        options=list(mailbox.SERVICE_START_OPTIONS))
         current = self.workspace.view(key, self.project)
-        self.assertEqual([q['id'] for q in current['detail']['questions']], [approval])
-        self.assertEqual(current['tasks'][0]['status'], 'waiting')
+        self.assertEqual(current['detail']['questions'], [])
+        self.assertNotEqual(current['tasks'][0]['status'], 'waiting')
+        self.assertIsNone(mailbox.response(root, approval))
         record['status'] = 'waiting-user'
         save(root/'state.json', state)
         self.assertEqual({q['id'] for q in self.workspace.view(key, self.project)['detail']['questions']},
-                         {old, approval})
+                         {old})
+
+    def test_candidate_question_is_visible_and_notified_only_when_task_waits(self):
+        import operator_questions as mailbox
+        from run_status import snapshot
+        root = self.root/'runs'/'comparison'
+        save(root/'config.json', {'requirements_sha256': 'pinned'})
+        save(root/'plan.json', {'tasks': [{'id': 'stand', 'depends_on': []}]})
+        record = {'status': 'running'}
+        state = {'status': 'running', 'tasks': {'stand': record}}
+        save(root/'state.json', state)
+        with patch('desktop_notifications.notify_question') as notify:
+            key = mailbox.request(root, 'stand', 'input', 'Which fixture?', model='candidate-A')
+            notify.assert_not_called()
+            self.assertEqual(snapshot(root, state)['questions'], [])
+            self.assertEqual([q['id'] for q in mailbox.questions(root)], [key])
+            question = mailbox.questions(root)[0]
+            with self.assertRaisesRegex(ValueError, 'пока не требует ответа'):
+                mailbox.answer(root, key, 'Fixture A', expected_revision=mailbox.question_revision(question))
+
+            record.update(status='waiting-user', question_ids=[key])
+            save(root/'state.json', state)
+            mailbox.notify_actionable(root, state, [key])
+            notify.assert_called_once_with(root, key)
+            self.assertEqual([q['id'] for q in snapshot(root, state)['questions']], [key])
+
+            record.update(status='done', error='Previous integration error')
+            save(root/'state.json', state)
+            mailbox.resolve_task(root, 'stand')
+            self.assertEqual(snapshot(root, state)['questions'], [])
+            self.assertTrue(mailbox.questions(root)[0]['resolved'])
+            task, = snapshot(root, state)['tasks']
+            self.assertIsNone(task['error'])
+            self.assertEqual(task['resolved_errors'][0]['message'], 'Previous integration error')
 
     def test_general_task_uses_selected_folder_and_independent_review(self):
         from operator_worker import perform

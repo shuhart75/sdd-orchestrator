@@ -312,9 +312,7 @@ class ManagedServicesTests(unittest.TestCase):
 
     def prepared(self, spec):
         with patch.object(self.runner, 'audit'):
-            value = self.runner.services.prepare(spec, self.runner.main, 'be')
-        oq.answer(self.runner.root, value['question_id'], 'Разрешить этот запуск')
-        return value
+            return self.runner.services.prepare(spec, self.runner.main, 'be')
 
     def owned_inventory(self):
         return {'complete': True, 'services': [{'pid': proc.pid, 'started': 'test-instance',
@@ -386,6 +384,8 @@ class ManagedServicesTests(unittest.TestCase):
         started = self.runner.services.ensure(value['identity'], self.runner.stop)
         self.assertEqual(started['status'], 'ready')
         self.assertEqual(self.runner.services.ensure(value['identity'], self.runner.stop)['pid'], started['pid'])
+        shared = self.prepared({**spec, 'reason': 'Same artifacts for the second executor'})
+        self.assertEqual(shared['identity'], started['identity'])
         restarted = self.runner.services.restart('preview', self.runner.stop)
         self.assertEqual(restarted['files'], started['files'])
         self.runner.services.close()
@@ -396,47 +396,29 @@ class ManagedServicesTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'artifacts changed'):
             self.runner.services.ensure(value['identity'], self.runner.stop)
 
-    def test_integration_service_approval_survives_acceptance_revision(self):
+    def test_saved_service_waiting_for_approval_starts_without_an_answer(self):
         spec = self.spec()
+        value = self.prepared(spec)
         root = self.runner.root
-        with patch.object(self.runner, 'audit'):
-            value = self.runner.services.prepare(spec, self.runner.main, 'integration')
-        key = value['question_id']
-        answer = oq.answer(root, key, oq.SERVICE_START_OPTIONS[0])
-        old_question = oq.request(root, 'integration', 'acceptance', 'Unchanged acceptance?')
+        key = oq.request(root, 'be', 'service:preview', 'Launch preview?',
+                         options=list(oq.SERVICE_START_OPTIONS))
+        value.update(question_id=key, status='awaiting-approval')
+        save(self.runner.services.folder/value['identity']/'service.json', value)
         self.addCleanup(self.runner.services.close)
         with patch('managed_services.inspect_services', side_effect=self.owned_inventory):
-            self.runner.services.ensure(value['identity'], self.runner.stop)
+            started = self.runner.services.ensure(value['identity'], self.runner.stop)
+            self.assertEqual(started['status'], 'ready')
+            self.assertIsNone(oq.response(root, key))
+            self.assertEqual(oq.actionable(root), [])
             self.runner.services.close()
-            self.runner.state['acceptance_revision'] = {'id': 'a' * 64}
-            self.runner.persist()
-            self.assertIsNone(oq.response(root, old_question))
-            self.assertEqual(oq.response(root, key), answer)
             self.runner.services.restore(self.runner.stop)
             self.assertTrue(ms.healthy(spec))
 
-    def test_service_question_created_by_old_revision_uses_same_approval(self):
-        root = self.runner.root
-        self.runner.state['acceptance_revision'] = {'id': 'a' * 64}
-        self.runner.persist()
-        # Simulate the controller that bound all untyped integration questions
-        # to the current acceptance revision.
-        with patch('operator_questions._service_approval', return_value=False), patch.object(self.runner, 'audit'):
-            value = self.runner.services.prepare(self.spec(), self.runner.main, 'integration')
-        key = value['question_id']
-        answer = oq.answer(root, key, oq.SERVICE_START_OPTIONS[0])
-        self.assertEqual(answer['binding']['acceptance_revision'], 'a' * 64)
-        self.runner.state['acceptance_revision'] = {'id': 'b' * 64}
-        self.runner.persist()
-        self.assertEqual(oq.response(root, key), answer)
-
-    def test_no_launch_without_approval_and_no_takeover_of_busy_port(self):
+    def test_busy_port_is_preserved_during_automatic_launch(self):
         spec = self.spec()
-        with patch.object(self.runner, 'audit'):
-            value = self.runner.services.prepare(spec, self.runner.main, 'be')
-        with self.assertRaises(oq.WaitingForOperator):
-            self.runner.services.ensure(value['identity'], self.runner.stop)
-        oq.answer(self.runner.root, value['question_id'], 'Разрешить этот запуск')
+        value = self.prepared(spec)
+        self.assertEqual(value['status'], 'prepared')
+        self.assertEqual(oq.questions(self.runner.root), [])
         with socket.socket() as server:
             server.bind(('127.0.0.1', spec['ports'][0]))
             server.listen()
@@ -458,7 +440,7 @@ class ManagedServicesTests(unittest.TestCase):
         self.assertIn('readiness_probe', failed)
         self.assertFalse(ms.port_open(spec['ports'][0]))
 
-    def test_changed_launch_command_cannot_reuse_approval(self):
+    def test_changed_launch_command_cannot_run(self):
         value = self.prepared(self.spec())
         path = self.runner.services.folder / value['identity'] / 'service.json'
         value['spec']['argv'].append('--different')

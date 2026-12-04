@@ -1,4 +1,4 @@
-"""Controller-owned local services, frozen launch inputs and explicit first approval."""
+"""Controller-owned local services, frozen launch inputs and verified readiness."""
 from __future__ import annotations
 import hashlib
 import json
@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shutil
 import socket
+import stat
 import threading
 import time
 import urllib.request
@@ -16,6 +17,21 @@ import operator_questions as oq
 from platform_support import launch_process, process_scope_pids, stop_process_scope
 from service_inventory import inspect_services
 from workspace import clone_snapshot
+
+
+def discard_service_copy(path):
+    def remove_readonly_file(remove, name, error):
+        # Git can mark pack files read-only on Windows, even in a private clone.
+        if (os.name != 'nt' or remove is not os.unlink or not isinstance(error[1], PermissionError)
+                or Path(name).is_symlink()):
+            raise error[1]
+        mode = os.stat(name).st_mode
+        if mode & stat.S_IWRITE:
+            raise error[1]
+        os.chmod(name, mode | stat.S_IWRITE)
+        remove(name)
+
+    shutil.rmtree(path, onerror=remove_readonly_file)
 
 
 def port_open(port):
@@ -199,8 +215,7 @@ class Manager:
             if (frozen.is_symlink() or not frozen.resolve().is_relative_to(path.parent.resolve())
                     or manifest(frozen, spec['artifacts']) != value['files']):
                 return None
-            answer = oq.response(self.runner.root, value['question_id'])
-            if not answer or answer['text'] != oq.SERVICE_START_OPTIONS[0] or not healthy(spec):
+            if not healthy(spec):
                 return None
             inventory = inspect_services()
             listeners = {(p['pid'], p.get('started'), port) for p in inventory.get('services', [])
@@ -221,12 +236,12 @@ class Manager:
             spec = value['spec']
             if value['task'] != task:
                 raise ValueError('Pending service belongs to another task')
-            ready = self.ready_service(spec['id'], task, spec['ports'])
+            ready = self.ready_service(spec['id'], ports=spec['ports'])
             if ready:
                 return {'service': ready['spec']['id'], 'status': 'ready',
                         'health': ready['spec']['health'], 'ports': ready['spec']['ports'],
                         'artifacts_sha256': ready['files'],
-                        'instruction': 'Reuse this approved service. Verify it serves the required artifact before collecting evidence.'}
+                        'instruction': 'Reuse this running service if it serves the required artifacts. Compare the hashes before collecting evidence.'}
             result = {'service': spec['id'], 'status': 'failed', 'health': spec['health'],
                       'reason': redact(str(error or value.get('error', 'unknown')))[0],
                       'readiness': value.get('readiness_probe')}
@@ -346,6 +361,12 @@ class Manager:
             # NOW calculate manifest from dereferenced frozen workspace
             files = manifest(frozen, spec['artifacts'])
             identity = oq.fingerprint({'spec': spec, 'files': files})
+            running = self.ready_service(spec['id'], ports=spec['ports'])
+            launch = {k: v for k, v in spec.items() if k != 'reason'}
+            if (running and running['files'] == files
+                    and {k: v for k, v in running['spec'].items() if k != 'reason'} == launch):
+                discard_service_copy(frozen)
+                return running
 
             # Check if identity changed after dereferencing
             if identity != identity_temp:
@@ -357,7 +378,7 @@ class Manager:
                         value = read(record)
                         if value['identity'] != identity:
                             raise ValueError('Service identity mismatch')
-                        shutil.rmtree(frozen)
+                        discard_service_copy(frozen)
                         return value
                 correct_slot.mkdir(parents=True, exist_ok=True)
                 target = correct_slot / ('work-' + str(time.time_ns()))
@@ -373,19 +394,13 @@ class Manager:
 
             if manifest(frozen, spec['artifacts']) != files:
                 raise ValueError('Artifacts changed while freezing service inputs')
-            key = oq.request(self.runner.root, task, 'service:' + spec['id'],
-                'Разрешить запуск локального сервиса ' + spec['id'] + ' для этого прогона?',
-                options=list(oq.SERVICE_START_OPTIONS),
-                details={'command': spec['argv'], 'cwd': str(frozen / spec['cwd']),
-                         'ports': spec['ports'], 'health': spec['health'],
-                         'purpose': spec['reason'], 'artifacts_sha256': files}, generation=identity)
             value = {'identity': identity, 'spec': spec, 'files': files, 'workspace': str(frozen),
-                     'question_id': key, 'status': 'awaiting-approval', 'task': task}
+                     'status': 'prepared', 'task': task}
             save(record, value)
             return value
 
     def ensure(self, identity, stop):
-        from controller import read, save
+        from controller import Interrupted, read, save
         if not isinstance(identity, str) or not re.fullmatch(r'[a-f0-9]{64}', identity):
             raise ValueError('Invalid service identity')
         with self.lock:
@@ -399,18 +414,20 @@ class Manager:
                     or frozen.is_symlink() or not frozen.resolve().is_relative_to(path.parent.resolve())):
                 raise ValueError('Approved service definition or workspace changed')
             validate(spec, frozen)
-            reply = oq.response(self.runner.root, value['question_id'])
-            if not reply or reply['text'] != 'Разрешить этот запуск':
-                raise oq.WaitingForOperator('Сервис ожидает разрешения: ' + spec['id'])
             if manifest(Path(value['workspace']), spec['artifacts']) != value['files']:
-                raise ValueError('Frozen service artifacts changed; a new launch approval is required')
+                raise ValueError('Frozen service artifacts changed; submit a new service request')
             if identity in self.active:
                 proc = self.active[identity]
                 if proc.poll() is not None or not healthy(spec):
                     raise RuntimeError('Managed service lost readiness: ' + spec['id'])
                 return value
 
-            # Rules cannot alter an approved frozen workspace or signal processes.
+            if value['status'] == 'ready':
+                ready = self.ready_service(spec['id'], ports=spec['ports'])
+                if ready and ready['identity'] == identity:
+                    return ready
+
+            # Rules cannot alter a frozen workspace or signal processes.
             if hasattr(self.runner, 'rule_integration') and self.runner.rule_integration:
                 rule_result = self.runner.rule_integration.apply_before_service_start(
                         task=value.get('task', 'unknown'),
@@ -419,13 +436,15 @@ class Manager:
                 if rule_result.get('blocked'):
                     raise RuntimeError(f"Service startup blocked by rule: {rule_result.get('block_reason')}")
                 if manifest(frozen, spec['artifacts']) != value['files']:
-                    raise ValueError('Rule changed approved artifacts; new approval required')
+                    raise ValueError('Rule changed frozen service artifacts')
 
             # A persisted PID/port/cwd is not authority to terminate a process.
             occupied_ports = [p for p in spec['ports'] if port_open(p)]
             if occupied_ports:
                 raise RuntimeError('Service port is occupied; existing listener preserved: ' + str(occupied_ports))
 
+            if stop.is_set():
+                raise Interrupted('Managed service startup cancelled')
             log = path.parent / ('launch-' + str(time.time_ns()) + '.log')
             env = self.launch_environment(value)
             value.update(status='starting', log=str(log))
@@ -539,17 +558,11 @@ class Manager:
                 candidates = [v for v in values if v['status'] in ('ready', 'stopped', 'starting')]
                 if not candidates:
                     continue
-                if len(candidates) > 1:
-                    options = [v['identity'] for v in candidates]
-                    key = oq.request(self.runner.root, 'service-restore', 'version:' + name,
-                        'Выберите ранее одобренную версию сервиса ' + name + ' для продолжения. История сохранится.',
-                        options=options, details={'versions': candidates}, generation=oq.fingerprint(options))
-                    answer = oq.response(self.runner.root, key)
-                    if not answer or answer['text'] not in options:
-                        raise oq.WaitingForOperator('Нужно выбрать версию сервиса: ' + name)
-                    value = next(v for v in candidates if v['identity'] == answer['text'])
-                else:
-                    value = candidates[0]
+                # Older runs may lack a selection. Prefer the last version
+                # that passed readiness, with a stable fallback for older records.
+                value = max(candidates, key=lambda v: (
+                    bool(v.get('ready_at')), v.get('ready_at', 0),
+                    v.get('stopped_at', 0), v['identity']))
                 selected[name] = value['identity']
             if value['status'] in ('ready', 'stopped', 'starting') or (include_released and value['status'] == 'released'):
                 result.append(value)
@@ -567,7 +580,7 @@ class Manager:
         with self.lock:
             matches = [v for v in self._selected_records(include_released=True) if v['spec']['id'] == name]
             if len(matches) != 1:
-                raise ValueError('Restart requires one previously approved service')
+                raise ValueError('Restart requires one previously selected service')
             value = matches[0]
             path = self.folder / value['identity'] / 'service.json'
             identity = value['identity']
@@ -582,7 +595,7 @@ class Manager:
             return self.ensure(identity, stop)
 
     def release(self, name):
-        """Explicitly release our service before an approved replacement launch."""
+        """Explicitly release our service before a replacement launch."""
         from controller import read, save
         with self.lock:
             matches = [(identity, proc) for identity, proc in self.active.items()
@@ -623,9 +636,6 @@ class Manager:
                                 or frozen.is_symlink() or not frozen.resolve().is_relative_to(path.parent.resolve())):
                             raise ValueError('Approved service definition or workspace changed')
                         validate(value['spec'], frozen)
-                        reply = oq.response(self.runner.root, value['question_id'])
-                        if not reply or reply['text'] != 'Разрешить этот запуск':
-                            raise oq.WaitingForOperator('Сервис ожидает разрешения: ' + value['spec']['id'])
                         if manifest(frozen, value['spec']['artifacts']) != value['files']:
                             raise ValueError('Frozen service artifacts changed; preserved process cannot be reused')
                         # A restored observation is not a process handle. Keep

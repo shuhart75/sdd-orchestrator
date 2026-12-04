@@ -67,14 +67,15 @@ def _acceptance_binding(root, bound):
 SERVICE_START_OPTIONS = ('Разрешить этот запуск', 'Не запускать')
 
 
-def _service_approval(question):
+def legacy_service_approval(question):
     return (question.get('topic', '').startswith('service:')
             and question.get('options') == list(SERVICE_START_OPTIONS)
-            and not question.get('manual_check'))
+            and not question.get('manual_check') and not question.get('action')
+            and not any(request.get('model') for request in question.get('requests', [])))
 
 
 def _scoped_binding(question, bound, acceptance):
-    if (not question.get('action') and not _service_approval(question)
+    if (not question.get('action') and not legacy_service_approval(question)
             and (question['task'] == 'integration' or question.get('manual_check'))):
         return acceptance
     return bound
@@ -82,7 +83,7 @@ def _scoped_binding(question, bound, acceptance):
 
 def _binding_matches(question, bound, acceptance, *, historical=False):
     recorded = question.get('binding', {})
-    if historical or _service_approval(question):
+    if historical or legacy_service_approval(question):
         # Service identity and its frozen artifacts are verified on launch.
         # Older controllers could put these same approvals in a review revision.
         return {k: v for k, v in recorded.items() if k != 'acceptance_revision'} == bound
@@ -137,7 +138,7 @@ def validate_manual_check(value):
 
 
 def request(root, task, topic, question, *, options=None, details=None, generation='', model=None, action=None, manual_check=None):
-    from controller import save
+    from controller import read, save
     if not all(isinstance(v, str) and v.strip() for v in (task, topic, question)):
         raise ValueError('Question needs a task, topic and readable question')
     if len(question) > 16000 or len(topic) > 200:
@@ -176,7 +177,9 @@ def request(root, task, topic, question, *, options=None, details=None, generati
         return key
     # Delivery is best effort; the durable mailbox remains the source of truth.
     from desktop_notifications import notify_question
-    notify_question(root, key)
+    state_path = Path(root) / 'state.json'
+    if not state_path.is_file() or needs_operator(value, read(state_path)):
+        notify_question(root, key)
     return key
 
 
@@ -215,6 +218,39 @@ def service_retry_scheduled(question, state):
             and question['id'] in task.get('question_ids', []))
 
 
+def needs_operator(question, state):
+    """Candidate questions become actionable once their task actually waits."""
+    if (legacy_service_approval(question) or service_retry_scheduled(question, state)
+            or (question['task'] == 'service-restore' and question['topic'].startswith('version:'))):
+        return False
+    task_id = question['task']
+    record = state.get('integration') if task_id == 'integration' else state.get('tasks', {}).get(task_id)
+    if record is None:
+        # Planning, service handoff and other run-level decisions have no task record.
+        return True
+    requests = question.get('requests', [])
+    if not requests or any(not request.get('model') for request in requests):
+        return True
+    if record.get('status') == 'done':
+        return is_verification(question)
+    return record.get('status') == 'waiting-user' and question['id'] in record.get('question_ids', [])
+
+
+def actionable(root, state=None):
+    from controller import read
+    if state is None:
+        path = Path(root) / 'state.json'
+        state = read(path) if path.is_file() else {}
+    return [q for q in questions(root, pending_only=True) if needs_operator(q, state)]
+
+
+def notify_actionable(root, state, ids=None):
+    from desktop_notifications import notify_question
+    for question in actionable(root, state):
+        if ids is None or question['id'] in ids:
+            notify_question(root, question['id'])
+
+
 def question_revision(question):
     """Bind browser answers to the exact decision and context displayed."""
     return fingerprint({k: question.get(k) for k in (
@@ -222,7 +258,7 @@ def question_revision(question):
 
 
 def answer(root, question_id, text, explanation='', *, idempotent=False, expected_revision=None):
-    from controller import save
+    from controller import read, save
     if not isinstance(text, str) or not text.strip() or len(text) > 32000:
         raise ValueError('Answer must be nonempty and at most 32000 characters')
     if not isinstance(explanation, str) or len(explanation) > 32000:
@@ -248,10 +284,13 @@ def answer(root, question_id, text, explanation='', *, idempotent=False, expecte
                 return previous
         if path.exists() or (folder / (question_id + '-resolved.json')).exists():
             raise ValueError('Question already answered/resolved; previous decision preserved')
-        if expected_revision and question.get('topic') == 'service-recovery':
-            from controller import read
-            if service_retry_scheduled(question, read(Path(root) / 'state.json')):
+        state_path = Path(root) / 'state.json'
+        if expected_revision and state_path.is_file():
+            state = read(state_path)
+            if service_retry_scheduled(question, state):
                 raise ValueError('Контроллер повторно проверит стенд. Ответ на прежний вопрос уже не требуется.')
+            if not needs_operator(question, state):
+                raise ValueError('Контроллер продолжает задачу. Этот вопрос пока не требует ответа.')
         value = {'question': question_id, 'binding': question['binding'],
                  'text': text.strip(), 'explanation': explanation.strip(), 'answered_at': time.time()}
         if question.get('action') is not None:
@@ -309,7 +348,7 @@ def resolve_service_recovery(root, key):
 
 def interact(config, ui):
     root = Path(config).resolve().parent
-    pending = questions(root, pending_only=True)
+    pending = actionable(root)
     if not pending:
         ui.notify('Вопросов без ответа нет. Работающий контроллер не запускается повторно.')
         return
@@ -491,7 +530,7 @@ For a necessary persistent local service, do NOT start it from an agent shell. R
 "argv":["installed-executable","argument"],"ports":[8082],
 "health":{"url":"http://127.0.0.1:8082/health","status":200},
 "artifacts":["path/to/built-artifact"],"reason":"purpose and data scope"}}.
-The controller shows the exact launch to the operator once, owns the process and reuses healthy services.
+The controller starts the local service, owns the process and reuses healthy services with matching inputs.
 Return this request as soon as a service is the next prerequisite; you do not have to finish the task first.
 For a Spring Java application using a controller-managed PostgreSQL instance, add "postgresql":
 "approved-postgres-service-id" and pass one absolute Spring properties file in
@@ -505,9 +544,9 @@ but do not stop/restart it or overwrite the artifacts it serves. Request operato
 Use foreground processes only, never daemonize. List artifacts from the repository root using canonical paths without "..".
 The command runs in cwd. For cwd="frontend", argv may reference "../backend/tools/server.py",
 but list that artifact as "backend/tools/server.py". The controller freezes these files before launch. Include scripts/config needed for launch in artifacts.
-To restart a previously approved service with the SAME frozen artifacts, return
+To restart a controller-managed service with the SAME frozen artifacts, return
 {"service_action":{"id":"service-name","action":"restart","reason":"required experiment step"}}.
-Use action="stop" to release an owned service before requesting an approved replacement; its files remain.
+Use action="stop" to release an owned service before requesting a replacement; its files remain.
 Never replace frozen artifacts inside a pinned no-rebuild experiment.
 Do not repeat a completed action without new work/evidence. No rebuild occurs during restart.
 Use only approved local tooling and isolated test data. Never propose disabling managed browser/security
