@@ -12,7 +12,7 @@ from controller import digest, read, save
 from platform_support import FileLock
 import operator_control
 
-ACTIONS = {'resume', 'new', 'stop', 'restart', 'diagnostics', 'export'}
+ACTIONS = {'resume', 'new', 'stop', 'restart', 'diagnostics', 'export', 'preview'}
 ID = re.compile(r'[0-9a-f]{32}')
 
 
@@ -104,11 +104,11 @@ class Actions:
                 raise ValueError('Сначала выберите или создайте запуск.')
             # A stop/diagnostic may run while the lifecycle worker is executing SDD.
             busy = [op for op in self.operations() if op['status'] in ('queued', 'running', 'waiting')
-                    and op['action'] in ('new', 'resume', 'restart', 'export')]
+                    and op['action'] in ('new', 'resume', 'restart', 'export', 'preview')]
             if workspace:
                 busy = [op for op in busy if (op.get('workspace') or {}).get('task') == workspace['task']
                         or (config and op.get('config') == str(config))]
-            if action in ('new', 'resume', 'export') and (current['active'] or busy):
+            if action in ('new', 'resume', 'export', 'preview') and (current['active'] or busy):
                 raise ValueError('Уже выполняется запуск или мастер. Завершите текущую операцию.')
             if action == 'restart' and (not current['controllable'] or any(op.get('phase') != 'execution' for op in busy)):
                 raise ValueError('Перезапуск сейчас недоступен: нужна управляемая работающая сессия.')

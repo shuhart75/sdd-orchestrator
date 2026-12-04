@@ -466,6 +466,46 @@ class ManagedServicesTests(unittest.TestCase):
             self.assertTrue(ms.port_open(spec['ports'][0]))
             self.assertEqual((Path(value['workspace'])/'backend/value.txt').read_text(), '0')
 
+    def test_completed_assignment_can_reopen_and_stop_a_saved_stand(self):
+        import threading
+        import time
+        from operator_worker import perform
+        from operator_project import reachable
+        spec = self.spec()
+        spec['argv'] = [sys.executable, '-u', '-c', NUMERIC_HTTP_SERVER, str(spec['ports'][0])]
+        runner = self.runner
+        value = self.prepared(spec)
+        self.addCleanup(runner.services.close)
+        with patch('managed_services.inspect_services', side_effect=self.owned_inventory):
+            runner.services.ensure(value['identity'], runner.stop)
+            runner.services.release('preview')
+            runner.state.update(status='complete', tasks={'be': {
+                'status': 'done', 'requested_services': [value['identity']]}})
+            runner.persist()
+            save(runner.root/'readiness.json', {'required_complete': True})
+            folder = self.root/'preview-op'
+            save(folder/'request.json', {'action': 'preview', 'config': str(self.config),
+                                         'config_sha256': digest(self.config)})
+            outcomes = []
+            with patch('operator_worker.Runner', return_value=runner):
+                thread = threading.Thread(target=lambda: outcomes.append(perform(folder)))
+                thread.start()
+                try:
+                    deadline = time.monotonic() + 12
+                    status = folder/'state.json'
+                    while thread.is_alive() and time.monotonic() < deadline:
+                        if status.is_file() and read(status).get('phase') == 'preview-ready':
+                            break
+                        time.sleep(.025)
+                    self.assertEqual(read(status).get('phase'), 'preview-ready', read(status))
+                    self.assertTrue(reachable(spec['health']['url']))
+                    self.assertEqual(read(runner.root/'state.json')['status'], 'complete')
+                finally:
+                    runner.stop.set()
+                    thread.join(15)
+            self.assertEqual(outcomes, [0])
+            self.assertFalse(ms.port_open(spec['ports'][0]))
+
     def test_health_cannot_reach_external_host_or_undeclared_port(self):
         spec = self.spec()
         for url in ('http://example.com:8080', 'http://127.0.0.1:1', 'file:///etc/passwd'):
