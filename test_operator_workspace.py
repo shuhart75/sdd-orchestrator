@@ -297,14 +297,22 @@ class ProjectWorkspaceTests(unittest.TestCase):
         self.assertTrue((folder/'general-plan.json').is_file())
 
     def test_general_read_only_planning_recovers_from_classification_refusal(self):
+        for denial in (
+            'Plan mode could not determine whether this shell command is read-only, and no approval '
+            'surface is available. The command was not run; Plan mode remains active.',
+            'Plan mode blocked this shell command because it was classified as state-modifying. '
+            'Do not retry it through wrappers or obfuscation; continue read-only investigation and include the action in the plan.',
+        ):
+            with self.subTest(denial=denial):
+                self.check_general_plan_retry(denial)
+
+    def check_general_plan_retry(self, denial):
         import json
         from operator_worker import perform
         from transport import parse_events
 
         task = self.new_task()
         folder = self.root/'control'/task
-        denial = ('Plan mode could not determine whether this shell command is read-only, and no approval '
-                  'surface is available. The command was not run; Plan mode remains active.')
         replies = iter([
             {'sources': ['AGENTS.md'], 'steps': [{'id': 'a', 'title': 'Read source', 'mode': 'read',
                 'depends_on': [], 'check': 'Find source'}]},
