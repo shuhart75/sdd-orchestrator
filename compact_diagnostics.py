@@ -457,13 +457,13 @@ def startup_records(out, config, home):
             out.add(prefix + 'worker.log.tail.json', encoded(value))
 
 
-def final_check_logs(out):
+def integration_check_logs(out):
     logs = out.root / 'logs'
     if logs.is_symlink():
         return
-    # The integration record can outgrow the state export limit. Its check
-    # output uses a dedicated log prefix and has no model event stream.
-    paths = [path for path in logs.glob('integration-integration-*/output.log') if out.safe(path)]
+    # Integration check output has no model event stream and must survive
+    # even when the state file is too large to include.
+    paths = [path for path in logs.glob('integration-*/output.log') if out.safe(path)]
     for path in newest(paths)[:MAX_SESSIONS]:
         value = out.tail(path, limit=8192)
         if value is not None:
@@ -485,7 +485,7 @@ def collect_compact(config, destination=None, error=None):
     state = state if isinstance(state, dict) else {}
     out.failure_sessions(state)
     out.failure_sessions({'error': str(error)})
-    final_check_logs(out)
+    integration_check_logs(out)
     startup_records(out, config, home)
     for name in ('metrics.json', 'browser-automation.json', 'progress.json', 'console-status.json', 'service-stop.json', 'dynamic-scopes.json', 'observer/latest.json', 'observer/health.json', 'observer/findings.json'):
         if (root/name).is_file():

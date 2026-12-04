@@ -405,6 +405,49 @@ for name in sys.argv[1:]:
         fe_start = next(e['time'] for e in trace if e['kind']=='start' and e['task']=='fe')
         self.assertTrue(all(t < fe_start for t in be_reviews))
 
+    def test_saved_integration_failure_repairs_committed_candidate_before_acceptance(self):
+        self.plan['tasks'][1]['depends_on'] = ['be']
+        self.plan['tasks'][0]['writes'].append('backend/integration-repair.txt')
+        self.update_fixture_plan()
+        self.prepare()
+        fake = self.fake.read_text(encoding='utf-8').replace(
+            "        attack=os.environ.get('FAKE_ATTACK')",
+            """        if 'committed-tree proof missing' in task['prompt']:
+            (root/'backend/integration-repair.txt').write_text('verified')
+            dest.write_text('2')
+        attack=os.environ.get('FAKE_ATTACK')""", 1)
+        self.fake.write_text(fake, encoding='utf-8')
+        checks = self.runner.checks
+
+        def fail_without_repair(root, operations, name, **kwargs):
+            if name != 'integration-be' or (root/'backend/integration-repair.txt').exists():
+                return checks(root, operations, name, **kwargs)
+            folder = self.runner.logdir(name)
+            folder.mkdir(parents=True)
+            log = folder/'output.log'
+            log.write_text('committed-tree proof missing', encoding='utf-8')
+            return [dict(check=operations[0], ok=False, returncode=2, timed_out=False, log=str(log))]
+
+        with patch.object(self.runner, 'checks', side_effect=fail_without_repair), \
+                patch.object(self.runner, 'queue_integration_repair', return_value=False):
+            with self.runner.locked(), self.assertRaises(Blocked):
+                self.runner.run()
+        failed = self.runner.state['tasks']['be']
+        head = failed['integration_head']
+        self.assertEqual(self.runner.state['tasks']['fe']['status'], 'pending')
+        self.assertEqual(git(self.runner.main, 'rev-parse', 'HEAD'), head)
+
+        with patch.object(self.runner, 'checks', side_effect=fail_without_repair):
+            with self.runner.locked():
+                self.runner.run(retry_blocked=True)
+        repaired = self.runner.state['tasks']['be']
+        self.assertEqual(self.runner.state['status'], 'complete')
+        self.assertEqual(git(self.runner.main, 'rev-parse', repaired['integrated_head']+'^'), head)
+        self.assertEqual(repaired['integration_repair']['previous']['patch'], failed['patch'])
+        self.assertTrue(all(item['ok'] for item in repaired['integration_checks']))
+        self.assertEqual((self.runner.main/'backend/integration-repair.txt').read_text(), 'verified')
+        self.assertEqual(snapshot(self.source), self.before)
+
     def test_hook_failure_after_apply_resumes_exact_patch_without_rerunning_executor(self):
         self.plan['tasks'][1]['depends_on'] = ['be']
         self.update_fixture_plan()
