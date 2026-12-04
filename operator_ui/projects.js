@@ -453,8 +453,8 @@ function drawDetail(container,d) {
       } else if (['queued','running'].includes(op.status)) {
         panel.append(node('p','Подготовка плана по правилам проекта'));
       }
-      if (plan && ['failed','stopped'].includes(op.status))
-        panel.append(button('Продолжить с сохранённого шага',()=>command('resume-general')));
+      if (d.general.resume_label)
+        panel.append(button(d.general.resume_label,()=>command('resume-general')));
       const problem = d.general.failure;
       if (problem) panel.append(node('p',[names[problem.role],problem.message].filter(Boolean).join(' · ')));
       else if (op.error) panel.append(node('p',op.error));

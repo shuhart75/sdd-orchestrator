@@ -316,6 +316,16 @@ def plan_shell_refusal(result):
     return errors is not None and evidence['permission_denials'] == result['permission_denials']
 
 
+def missing_read_paths_only(result):
+    """Recognize a complete response with only missing-path errors from file tools."""
+    missing = set(result.get('missing_path_errors', []))
+    if (not missing or result.get('permission_denials') or missing != set(result.get('errors', []))
+            or not execution_result_usable(result)):
+        return False
+    evidence = parse_events(Path(result['events_path']))
+    return missing == set(evidence['missing_path_errors']) == set(evidence['errors'])
+
+
 def review_feedback_usable(result):
     """Read/search failures may inform rejection, never successful acceptance."""
     return (result.get('returncode') == 0 and result.get('terminal_result')
