@@ -381,9 +381,19 @@ async function downloadArtifact(op) {
   link.click();
   setTimeout(()=>URL.revokeObjectURL(url),1000);
 }
-function message(who,text) {
+const chatDate = new Intl.DateTimeFormat('ru-RU', {
+  day:'2-digit', month:'2-digit', year:'numeric', hour:'2-digit', minute:'2-digit',
+});
+function message(who,text,stamp) {
   const line=node('div','','message' + (who==='Вы'?' mine':''));
-  line.append(node('small',who),node('span',text)); $('messages').append(line);
+  const header = node('small',who);
+  const date = Number.isFinite(stamp) ? new Date(stamp*1000) : null;
+  if (date && Number.isFinite(date.getTime())) {
+    const time = node('time',chatDate.format(date));
+    time.dateTime = date.toISOString();
+    header.append(' · ',time);
+  }
+  line.append(header,node('span',text)); $('messages').append(line);
 }
 function drawProjects() {
   if (!model) return;
@@ -508,19 +518,19 @@ function render() {
     entries.push(id);
     return !hidden.has(id);
   }
-  if (d?.brief && visible('brief')) message('Постановка',d.brief);
+  if (d?.brief && visible('brief')) message('Постановка',d.brief,d.brief_at);
   for (const item of d?.dialogue || []) {
-    if (visible('input:' + item.id)) message('Вводная',item.text);
+    if (visible('input:' + item.id)) message('Вводная',item.text,item.created_at);
   }
   for (const q of d?.answers || []) {
-    if (visible('answer:' + q.id)) message('Сохранённый ответ',q.title+'\n'+q.text);
+    if (visible('answer:' + q.id)) message('Сохранённый ответ',q.title+'\n'+q.text,q.answered_at);
   }
   for (const turn of model.chats) {
-    if (visible('user:' + turn.id)) message('Вы',turn.text);
+    if (visible('user:' + turn.id)) message('Вы',turn.text,turn.sent_at);
     const result=turn.response;
     const prefix = result || turn.error ? 'reply:' : 'pending:';
     if (!visible(prefix + turn.id)) continue;
-    message('Агент',result?.reply || turn.error || 'Готовлю ответ…');
+    message('Агент',result?.reply || turn.error || 'Готовлю ответ…',turn.replied_at);
     if (result && actionNames[result.action]) {
       const extra = ['new','message'].includes(result.action) ? {text:result.text || turn.text} : {revision:d?.revision};
       if (extra.text) stream.append(node('p',extra.text,'task-text'));

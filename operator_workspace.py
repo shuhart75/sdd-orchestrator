@@ -217,7 +217,9 @@ class Workspace:
             t = tasks[selected]
             if project and t['project'] != project:
                 raise ValueError('Поручение принадлежит другому проекту.')
-            detail = {'operations': t['operations'], 'brief': t['brief']}
+            detail = {'operations': t['operations'], 'brief': t['brief'],
+                      'brief_at': next((op['created_at'] for op in t['operations']
+                                        if op['action'] == 'new' and op['id'] == t['id']), None)}
             if t['config']:
                 config = Path(t['config'])
                 root = config.parent
@@ -238,7 +240,8 @@ class Workspace:
                     detail['run']['ready'] = False
                     detail['summary'] = 'Вводные ждут применения'
                 detail['run_key'] = project_key(str(config.resolve()))
-                detail['answers'] = [dict(id=q['id'], title=q['question'], text=q['answer']['text']) for q in
+                detail['answers'] = [dict(id=q['id'], title=q['question'], text=q['answer']['text'],
+                                         answered_at=q['answer'].get('answered_at')) for q in
                                      operator_questions.questions(root) if q.get('answer')]
         archived = read(self.archive_file) if self.archive_file.exists() else {}
         rows = []
@@ -290,6 +293,8 @@ class Workspace:
             if op['action'] == 'chat' and binding.get('project') == project and binding.get('task') == selected:
                 request = read(self.server.actions.path(op['id'])/'request.json')
                 chats.append(dict(id=op['id'], text=request['chat_context']['message'], status=op['status'],
+                                  sent_at=request['created_at'], replied_at=op.get('updated_at') if
+                                  (op.get('response') or op.get('error')) else None,
                                   response=op.get('response'), error=op.get('error')))
         selected_id = next((t['id'] for t in tasks.values() if self.server.config and
                             t['config'] == str(self.server.config)), None)

@@ -196,7 +196,11 @@ class ProjectWorkspaceTests(unittest.TestCase):
                 return_value=dict(ok=True,text='{"reply":"Готовлю","action":"stop"}')):
             reply = agent_reply(folder,context)
         self.assertEqual(reply['action'],'none')
-        save(folder/'state.json',dict(status='succeeded',response=reply))
-        self.assertEqual(self.workspace.view(None,self.project)['chats'][0]['response'],reply)
+        sent = read(folder/'request.json')['created_at']
+        self.assertIsNone(self.workspace.view(None,self.project)['chats'][0]['replied_at'])
+        save(folder/'state.json',dict(status='succeeded',response=reply,updated_at=sent+15))
+        turn = self.workspace.view(None,self.project)['chats'][0]
+        self.assertEqual(turn['response'],reply)
+        self.assertEqual((turn['sent_at'], turn['replied_at']), (sent, sent+15))
         with self.assertRaises(ValueError):
             self.workspace.command({**payload,'text':'Иное поручение'})
