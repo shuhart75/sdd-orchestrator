@@ -94,7 +94,7 @@ class Manager:
                     result['prompt'] += instruction
             return result
 
-    def try_start(self, task):
+    def try_start(self, task, *, priority=False):
         from controller import overlaps
         with self.lock:
             effective = self.effective(task)
@@ -102,7 +102,7 @@ class Manager:
                 return False
             mine = self.data['tasks'].get(task['id'], {}).get('ticket', float('inf'))
             for key, entry in self.data['tasks'].items():
-                if (key == task['id'] or not entry.get('queued') or entry['ticket'] >= mine
+                if (priority or key == task['id'] or not entry.get('queued') or entry['ticket'] >= mine
                         or self.runner.state['tasks'].get(key, {}).get('status') in ('done', 'blocked')):
                     continue
                 other = self.tasks.get(key)

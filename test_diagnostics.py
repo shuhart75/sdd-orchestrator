@@ -28,13 +28,13 @@ def read_sections(path):
 
 
 class BundleTests(unittest.TestCase):
-    def test_final_check_output_survives_large_state_and_unrelated_sessions(self):
+    def test_integration_check_output_survives_large_state_and_unrelated_sessions(self):
         import os
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             fixtures.save(root/'config.json', {})
             fixtures.save(root/'state.json', {'history': 'x' * 100000})
-            log = root/'logs/integration-integration-012345abcdef/output.log'
+            log = root/'logs/integration-ui-012345abcdef/output.log'
             log.parent.mkdir(parents=True)
             log.write_text('previous output\n' * 1000 + 'dependency entry is missing\n')
             os.utime(log, (1, 1))
