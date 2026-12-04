@@ -73,7 +73,8 @@ function showResults(box, report, target) {
   box.append(node('h3',report.accepted ? 'Итоговая приёмка пройдена' : 'Итоговая приёмка не подтверждена'));
   if (goals.length) box.append(node('p','Подтверждено итоговой приёмкой: '+confirmed+' из '+goals.length));
   else box.append(node('p','В сохранённой постановке нет перечня идентификаторов требований.'));
-  if (report.accepted) {
+  if (report.summary) assignmentText(box,'Что сделано',report.summary);
+  else if (report.accepted) {
     const summary = node('ul');
     for (const goal of goals) {
       if (goal.final) summary.append(node('li',goal.final.text));
@@ -96,7 +97,7 @@ function showResults(box, report, target) {
     if (!goal.final && !goal.contributions.length) detail.append(node('p','Вывод ревью по этой цели пока не сохранён.'));
   }
   if (report.removed?.length) assignmentText(box,'Исключены из приёмки',report.removed.join(', '));
-  box.append(node('h3','Что сделано'));
+  box.append(node('h3','Принятые задачи'));
   if (!report.tasks.length) box.append(node('p','Принятых задач пока нет.'));
   for (const task of report.tasks) {
     const detail = assignmentDetails(box,task.title);
@@ -110,6 +111,11 @@ function showResults(box, report, target) {
     for (const path of report.final_paths) materialButton(files,target,'integration',path,path);
   }
   box.append(node('h3','Как пользоваться и проверить'));
+  if (report.steps?.length) {
+    const instructions = node('ol');
+    for (const step of report.steps) instructions.append(node('li',step));
+    box.append(instructions);
+  }
   const docs = new Map();
   for (const task of [...report.tasks,{id:'integration',paths:report.final_paths || []}])
     for (const path of task.paths) if (/\.(md|rst|adoc)$/i.test(path)) docs.set(path,task.id);
@@ -127,7 +133,7 @@ function showResults(box, report, target) {
     detail.append(steps);
     assignmentText(detail,'Сохранённый ответ',answer);
   }
-  if (!docs.size && !report.scenarios.length)
+  if (!report.steps?.length && !docs.size && !report.scenarios.length)
     box.append(node('p','В материалах запуска пока нет документации или сценария с шагами проверки.'));
   for (const item of report.findings || []) assignmentText(box,'Необязательное улучшение',item.text);
 }

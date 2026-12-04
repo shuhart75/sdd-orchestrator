@@ -122,7 +122,12 @@ def assignment(root, brief, section):
         manual = question.get('manual_check')
         if manual and set(manual.get('requirements', [])) & set(ids):
             scenarios.append(dict(check=manual, answer=(question.get('answer') or {}).get('text')))
-    return dict(accepted=accepted, head=head if accepted else None, goals=goals, tasks=tasks,
+    delivery = final_review.get('delivery')
+    delivery = delivery if isinstance(delivery, dict) else {}
+    steps = delivery.get('steps')
+    return dict(summary=delivery.get('summary') if isinstance(delivery.get('summary'), str) else None,
+                steps=[s for s in steps if isinstance(s, str) and s.strip()] if isinstance(steps, list) else [],
+                accepted=accepted, head=head if accepted else None, goals=goals, tasks=tasks,
                 final_paths=(final.get('patch') or {}).get('paths', []) if accepted else [],
                 workdir=str(root/'work'/'main'), scenarios=scenarios, removed=scope.get('removed', []),
                 checks=checks(final) if final.get('acceptance_revision') == pointer.get('id') else [],
