@@ -14,7 +14,7 @@ const labels = {waiting:'Нужен ответ', queued:'В очереди', run
   accepted:'Проверено, ожидает интеграции', succeeded:'Операция завершена'};
 let diagnosticHistoryTask = null;
 const questionSubmissions = new Map();
-let lastAnswer = null;
+const expandedMessages = new Set();
 const actionNames = {new:'Создать поручение', message:'Передать уточнение', stop:'Остановить', resume:'Продолжить',
   diagnostics:'Скачать диагностику', export:'Экспортировать результат'};
 const uuid = () => crypto.randomUUID().replaceAll('-','');
@@ -56,7 +56,7 @@ function navigate(p,t=null) {
   $('entry').value = sessionStorage.getItem(draftKey()) || '';
   $('assignments').hidden=true;
   toggleChat(false); notice(''); $('view').replaceChildren(); $('messages').replaceChildren();
-  $('composer').hidden = true; $('clearChat').hidden = true;
+  $('composer').hidden = true;
   document.querySelector('main').scrollTop = 0;
   return refresh();
 }
@@ -74,7 +74,18 @@ async function refresh() {
     }
     model = data;
     const signature = JSON.stringify(data, (k,v) => k === 'projected_at' ? undefined : v);
-    if (signature !== rendered) { render(); rendered = signature; }
+    if (signature !== rendered) {
+      const field = document.activeElement;
+      const answerField = field?.matches('#view textarea') ? field : null;
+      const selection = answerField && [answerField.selectionStart,answerField.selectionEnd];
+      render();
+      rendered = signature;
+      const replacement = answerField && $(answerField.id);
+      if (replacement) {
+        replacement.focus({preventScroll:true});
+        replacement.setSelectionRange(...selection);
+      }
+    }
   } catch(error) {
     if (scope === generation) {
       notice(error.message + ' Данные на экране могли устареть.');
@@ -90,7 +101,7 @@ async function command(action, extra={}, id) {
   if (action === 'new' && !$('baseChoice').hidden) payload.base = $('base').value || null;
   const signature = JSON.stringify(payload);
   let pending = JSON.parse(sessionStorage.getItem('workspace-command') || 'null');
-  if (!pending || pending.signature !== signature) {
+  if (!pending || pending.signature !== signature || (id && id !== pending.id)) {
     pending = {id:id || uuid(),signature};
     sessionStorage.setItem('workspace-command',JSON.stringify(pending));
   }
@@ -128,6 +139,8 @@ function question(box, q, operation) {
   const free = wizard ? (['folder','file','text'].includes(q.kind) ? 'wizard:' + q.id : null)
                       : 'answer:' + task + q.id + q.revision;
   const block = node('section','','panel focus wait');
+  block.id = 'question-' + q.id;
+  block.tabIndex = -1;
   block.append(node('h2','Нужен ваш ответ'),node('p',q.title,'question'));
   const choices = toolsBox();
   const feedback = node('p');
@@ -136,6 +149,8 @@ function question(box, q, operation) {
     const state = questionSubmissions.get(key);
     feedback.textContent = state?.message || '';
     feedback.hidden = !state;
+    choices.hidden = !!state?.saved;
+    if (state?.saved) block.querySelector('h2').textContent = 'Вопрос закрыт';
     for (const control of choices.querySelectorAll('button,textarea')) control.disabled = !!state?.locked;
   }
   async function submit(text,index) {
@@ -149,8 +164,7 @@ function question(box, q, operation) {
       // commands have independent receipts and may already be in flight.
       const result = await api('/api/workspace',{...target,...payload});
       if (result.saved !== true) throw Error('Сервер не подтвердил сохранение ответа.');
-      lastAnswer = {...target,text};
-      questionSubmissions.set(key,{locked:true,message:'Ответ сохранён.'});
+      questionSubmissions.set(key,{locked:true,saved:true,message:'Ответ сохранён: '+text});
       if (free) sessionStorage.removeItem(free);
     } catch(error) {
       questionSubmissions.set(key,{locked:false,message:'Не удалось сохранить ответ. ' + error.message});
@@ -167,6 +181,7 @@ function question(box, q, operation) {
   }
   if (free) {
     const field = node('textarea');
+    field.id = free;
     field.setAttribute('aria-label','Ответ на вопрос');
     field.value = sessionStorage.getItem(free) || '';
     field.oninput = () => sessionStorage.setItem(free,field.value);
@@ -245,10 +260,6 @@ function drawDetail(container,d) {
   }
   drawSignals(container,(d.signals || []).filter(signal=>signal.kind !== 'decision' ||
     signal.status === 'closed' || pendingDecisions.has(signal.proof)));
-  if (lastAnswer?.task === task && lastAnswer.project === project) {
-    const receipt=node('p','Ответ сохранён: '+lastAnswer.text,'panel');
-    receipt.setAttribute('role','status'); container.append(receipt);
-  }
   for (const op of active) {
     if (op.question && op.status === 'waiting') question(container,op.question,op.id);
   }
@@ -412,7 +423,7 @@ async function downloadArtifact(op) {
 const chatDate = new Intl.DateTimeFormat('ru-RU', {
   day:'2-digit', month:'2-digit', year:'numeric', hour:'2-digit', minute:'2-digit',
 });
-function message(who,text,stamp) {
+function message(who,text,stamp,key) {
   const line=node('div','','message' + (who==='Вы'?' mine':''));
   const header = node('small',who);
   const date = Number.isFinite(stamp) ? new Date(stamp*1000) : null;
@@ -420,8 +431,86 @@ function message(who,text,stamp) {
     const time = node('time',chatDate.format(date));
     time.dateTime = date.toISOString();
     header.append(' · ',time);
+  } else {
+    header.append(' · время не сохранено');
   }
-  line.append(header,node('span',text)); $('messages').append(line);
+  line.append(header);
+  const preview = text.split('\n').slice(0,4).join('\n').slice(0,320);
+  const body = node('span',text);
+  line.append(body);
+  if (preview.length < text.length) {
+    const id = JSON.stringify([project,task,key]);
+    const toggle = button('',()=>{
+      if (expandedMessages.has(id)) expandedMessages.delete(id);
+      else expandedMessages.add(id);
+      display();
+    },'link chat-disclosure');
+    function display() {
+      const open = expandedMessages.has(id);
+      body.textContent = open ? text : preview.trimEnd() + '…';
+      toggle.textContent = open ? 'Свернуть' : 'Показать полностью';
+      toggle.setAttribute('aria-expanded',String(open));
+    }
+    display();
+    line.append(toggle);
+  }
+  return line;
+}
+
+function drawChat(detail) {
+  const stream=$('messages');
+  const pinned=stream.scrollHeight-stream.scrollTop-stream.clientHeight<12;
+  const entries = [];
+  function add(who,text,stamp,key) {
+    const line = message(who,text,stamp,key);
+    entries.push({line, stamp:stamp ?? 0});
+    return line;
+  }
+  if (detail?.brief) add('Постановка',detail.brief,detail.brief_at,'brief');
+  for (const item of detail?.dialogue || []) add('Вводная',item.text,item.created_at,item.id);
+  for (const q of detail?.answers || []) {
+    const answered = q.text != null;
+    const line = add(answered ? 'Вопрос закрыт · ответ сохранён' : 'Вопрос закрыт контроллером',
+      q.title,q.asked_at,'question:'+q.id);
+    if (answered) {
+      const text = [q.text,q.explanation].filter(Boolean).join('\n');
+      line.append(message('Сохранённый ответ',text,q.answered_at,'answer:'+q.id));
+    }
+  }
+  const pending = [...(detail?.questions || [])];
+  for (const op of detail?.operations || []) {
+    if (op.status === 'waiting' && op.question) {
+      pending.push({...op.question,created_at:op.question.created_at ?? op.updated_at});
+    }
+  }
+  for (const q of pending) {
+    const line = add('Нужен ваш ответ',q.title,q.created_at,'question:'+q.id);
+    line.append(button('Перейти к ответу',()=>{
+      toggleChat(false);
+      $('question-'+q.id)?.focus();
+    },'link'));
+  }
+  for (const turn of model.chats) {
+    const user = add('Вы',turn.text,turn.sent_at,turn.id);
+    const result=turn.response;
+    if (!result && !turn.error) {
+      user.append(node('small','Готовлю ответ…'));
+      continue;
+    }
+    const reply = add('Агент',result?.reply || turn.error || '',turn.replied_at,'reply:'+turn.id);
+    if (!result || !actionNames[result.action]) continue;
+    if (turn.outcome) {
+      reply.append(node('small',turn.outcome));
+      continue;
+    }
+    const extra = ['new','message'].includes(result.action) ? {text:result.text || turn.text} : {revision:detail?.revision};
+    if (extra.text && extra.text !== result.reply && extra.text !== turn.text)
+      reply.append(message('Предложенный текст',extra.text,turn.replied_at,'proposal:'+turn.id));
+    reply.append(button(actionNames[result.action],()=>command(result.action,extra,turn.action_id)));
+  }
+  entries.sort((a,b)=>a.stamp-b.stamp);
+  stream.replaceChildren(...entries.map(item=>item.line));
+  if (pinned) stream.scrollTop=stream.scrollHeight;
 }
 function drawProjects() {
   if (!model) return;
@@ -444,7 +533,7 @@ function drawProjects() {
   nav.append(button('+ Создать проект',()=>$('creator').showModal()));
 }
 $('projectSearch').oninput = drawProjects;
-$('projectSort').value = localStorage.getItem('sdd-project-sort') || 'name';
+$('projectSort').value = localStorage.getItem('sdd-project-sort') || 'activity';
 $('projectSort').onchange = ()=>{localStorage.setItem('sdd-project-sort',$('projectSort').value); drawProjects();};
 function drawAssignmentRows() {
   if (!model || task || !project) return;
@@ -536,53 +625,8 @@ function render() {
   $('entryLabel').textContent = !t && p?.kind === 'Общий' ? 'Поручение агенту' : 'Сообщение агенту';
   const followup = d?.operations?.some(op=>op.id === task && op.general && op.status === 'succeeded');
   $('entry').placeholder = followup ? 'Продолжите работу с этим результатом' : t ? 'Спросите о ходе работы или уточните задачу' : 'Опишите поручение или задайте вопрос';
-  const stream=$('messages');
-  const pinned=stream.scrollHeight-stream.scrollTop-stream.clientHeight<12;
-  stream.replaceChildren();
-  const storageKey = 'sdd-hidden-chat:' + JSON.stringify([project,task]);
-  const hidden = new Set(JSON.parse(localStorage.getItem(storageKey) || '[]'));
-  const entries = [];
-  function visible(id) {
-    entries.push(id);
-    return !hidden.has(id);
-  }
-  if (d?.brief && visible('brief')) message('Постановка',d.brief,d.brief_at);
-  for (const item of d?.dialogue || []) {
-    if (visible('input:' + item.id)) message('Вводная',item.text,item.created_at);
-  }
-  for (const q of d?.answers || []) {
-    if (visible('answer:' + q.id)) message('Сохранённый ответ',q.title+'\n'+q.text,q.answered_at);
-  }
-  for (const turn of model.chats) {
-    if (visible('user:' + turn.id)) message('Вы',turn.text,turn.sent_at);
-    const result=turn.response;
-    const prefix = result || turn.error ? 'reply:' : 'pending:';
-    if (!visible(prefix + turn.id)) continue;
-    message('Агент',result?.reply || turn.error || 'Готовлю ответ…',turn.replied_at);
-    if (result && actionNames[result.action]) {
-      const extra = ['new','message'].includes(result.action) ? {text:result.text || turn.text} : {revision:d?.revision};
-      if (extra.text) stream.append(node('p',extra.text,'task-text'));
-      const id=turn.id.slice(0,31)+(turn.id.endsWith('0')?'1':'0');
-      stream.append(button(actionNames[result.action],()=>command(result.action,extra,id)));
-    }
-  }
-  const clear = $('clearChat');
-  clear.hidden = !stream.childElementCount;
-  clear.onclick = () => {
-    try {
-      localStorage.setItem(storageKey, JSON.stringify(entries));
-      stream.replaceChildren();
-      clear.hidden = true;
-      $('entry').focus();
-    } catch {
-      notice('Браузер не сохранил очистку чата.');
-    }
-  };
-  if (pinned) stream.scrollTop=stream.scrollHeight;
+  drawChat(d);
 }
-window.addEventListener('storage',event=>{
-  if (model && event.key === 'sdd-hidden-chat:' + JSON.stringify([project,task])) render();
-});
 $('entry').oninput=()=>sessionStorage.setItem(draftKey(),$('entry').value);
 $('entry').onkeydown=event=>{
   if (event.key !== 'Enter' || event.isComposing || event.shiftKey || event.altKey || event.repeat) return;
@@ -653,7 +697,7 @@ $('projectForm').onsubmit=async event=>{
 $('entry').value=sessionStorage.getItem(draftKey()) || '';
 updateSource(); refresh();
 setInterval(async()=>{
-  if (document.hidden || busy || polling || document.activeElement?.matches('#view textarea')) return;
+  if (document.hidden || busy || polling) return;
   polling=true;
   try { await refresh(); } finally { polling=false; }
 },4000);

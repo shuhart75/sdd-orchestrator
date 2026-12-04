@@ -34,15 +34,20 @@ class ProjectWorkspaceTests(unittest.TestCase):
         self.assertEqual(self.workspace.server.actions.scope.launch.call_count, 2)
         folder = self.root/'control'/first
         qid = uuid.uuid4().hex
-        save(folder/'state.json',dict(status='waiting',question={'id':qid,'kind':'confirm','options':['Да','Нет']}))
+        save(folder/'state.json',dict(status='waiting',question={'id':qid,'kind':'confirm','title':'Продолжить?',
+                                                                'created_at': 100, 'options':['Да','Нет']}))
         command = dict(action='reply',task=second,project=self.project,operation=first,question=qid,value=0)
         with self.assertRaises(ValueError):
             self.workspace.command(command)
         command['task'] = first
         self.assertEqual(self.workspace.command(command), {'saved':True})
         self.assertEqual(self.workspace.command(command), {'saved':True})
-        self.assertEqual(self.workspace.view(first,self.project)['detail']['operations'][0]['id'], first)
         restarted = Workspace(self.workspace.server, self.root/'control')
+        detail = restarted.view(first,self.project)['detail']
+        self.assertIsNone(detail['operations'][0]['question'])
+        answer, = detail['answers']
+        self.assertEqual((answer['title'], answer['text'], answer['asked_at']), ('Продолжить?', 'Да', 100))
+        self.assertGreater(answer['answered_at'], answer['asked_at'])
         self.assertEqual(len(restarted.view(None)['tasks']),2)
 
     def test_resumed_stand_question_tracks_its_task_and_real_decisions_remain_visible(self):
@@ -288,5 +293,9 @@ class ProjectWorkspaceTests(unittest.TestCase):
         turn = self.workspace.view(None,self.project)['chats'][0]
         self.assertEqual(turn['response'],reply)
         self.assertEqual((turn['sent_at'], turn['replied_at']), (sent, sent+15))
+        save(folder/'state.json',dict(status='succeeded',response={'action':'new','reply':'Создать?'},updated_at=sent+15))
+        self.workspace.command(dict(action='new', project=self.project, text='Новое поручение', id=turn['action_id']))
+        handled = self.workspace.view(None,self.project)['chats'][0]
+        self.assertEqual(handled['outcome'], 'Поручение создано')
         with self.assertRaises(ValueError):
             self.workspace.command({**payload,'text':'Иное поручение'})
