@@ -189,6 +189,52 @@ class ProjectWorkspaceTests(unittest.TestCase):
         self.assertEqual(read(folder/'state.json')['status'], 'queued')
         self.assertTrue((folder/'general-plan.json').is_file())
 
+    def test_general_read_only_planning_recovers_from_classification_refusal(self):
+        import json
+        from operator_worker import perform
+        from transport import parse_events
+
+        task = self.new_task()
+        folder = self.root/'control'/task
+        denial = ('Plan mode could not determine whether this shell command is read-only, and no approval '
+                  'surface is available. The command was not run; Plan mode remains active.')
+        replies = iter([
+            {'sources': ['AGENTS.md'], 'steps': [{'id': 'a', 'title': 'Read source', 'mode': 'read',
+                'depends_on': [], 'check': 'Find source'}]},
+            {'result': 'Found source'}, {'accepted': True}, {'result': 'Result verified'},
+        ])
+        denied_logs = []
+
+        def session(cli, cwd, prompt, log, *, approval_mode, **kwargs):
+            self.assertEqual(approval_mode, 'plan')
+            if not denied_logs:
+                denied_logs.append(log)
+                log.mkdir(parents=True)
+                rows = [
+                    {'type': 'assistant', 'message': {'content': [
+                        {'type': 'tool_use', 'id': 'shell', 'name': 'run_shell_command'},
+                        {'type': 'tool_use', 'id': 'read', 'name': 'read_file'}]}},
+                    {'type': 'user', 'message': {'content': [
+                        {'type': 'tool_result', 'tool_use_id': 'shell', 'is_error': True, 'content': denial},
+                        {'type': 'tool_result', 'tool_use_id': 'read', 'is_error': True,
+                         'content': 'File not found: .workspace-state/source-import.json'}]}},
+                    {'type': 'result', 'subtype': 'success', 'result': '{"result":"unverified"}',
+                     'permission_denials': [{'tool_use_id': 'shell', 'tool_name': 'run_shell_command'}]},
+                ]
+                events = log/'stdout.jsonl'
+                events.write_text(''.join(json.dumps(row) + '\n' for row in rows), encoding='utf-8')
+                return {**parse_events(events), 'returncode': 0}
+            if log.name.startswith('planning-'):
+                self.assertIn('Не повторяй отклонённую команду', prompt)
+            return {'ok': True, 'text': json.dumps(next(replies))}
+
+        with patch('bootstrap.find_cli', return_value='gigacode'), \
+                patch('general_assignment.run_session', side_effect=session) as invoke:
+            self.assertEqual(perform(folder), 0)
+        self.assertEqual(invoke.call_count, 5)
+        self.assertEqual(read(folder/'state.json')['result'], 'Result verified')
+        self.assertEqual(read(denied_logs[0]/'session-status.json')['outcome'], 'failed')
+
     def test_general_failure_exposes_auditor_state_and_downloadable_diagnostics(self):
         import json
         from operator_worker import perform
