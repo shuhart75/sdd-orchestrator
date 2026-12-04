@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shutil
 import socket
+import stat
 import threading
 import time
 import urllib.request
@@ -16,6 +17,21 @@ import operator_questions as oq
 from platform_support import launch_process, process_scope_pids, stop_process_scope
 from service_inventory import inspect_services
 from workspace import clone_snapshot
+
+
+def discard_service_copy(path):
+    def remove_readonly_file(remove, name, error):
+        # Git can mark pack files read-only on Windows, even in a private clone.
+        if (os.name != 'nt' or remove is not os.unlink or not isinstance(error[1], PermissionError)
+                or Path(name).is_symlink()):
+            raise error[1]
+        mode = os.stat(name).st_mode
+        if mode & stat.S_IWRITE:
+            raise error[1]
+        os.chmod(name, mode | stat.S_IWRITE)
+        remove(name)
+
+    shutil.rmtree(path, onerror=remove_readonly_file)
 
 
 def port_open(port):
@@ -349,7 +365,7 @@ class Manager:
             launch = {k: v for k, v in spec.items() if k != 'reason'}
             if (running and running['files'] == files
                     and {k: v for k, v in running['spec'].items() if k != 'reason'} == launch):
-                shutil.rmtree(frozen)
+                discard_service_copy(frozen)
                 return running
 
             # Check if identity changed after dereferencing
@@ -362,7 +378,7 @@ class Manager:
                         value = read(record)
                         if value['identity'] != identity:
                             raise ValueError('Service identity mismatch')
-                        shutil.rmtree(frozen)
+                        discard_service_copy(frozen)
                         return value
                 correct_slot.mkdir(parents=True, exist_ok=True)
                 target = correct_slot / ('work-' + str(time.time_ns()))
