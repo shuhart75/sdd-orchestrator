@@ -217,6 +217,22 @@ function monitorSummary(d) {
   panel.append(node('small',summary,'step-count'));
   return panel;
 }
+function diagnosticButton(d, active) {
+  const collecting = active.some(op=>op.action==='diagnostics');
+  const control = button(collecting?'Готовим отчёт…':actionNames.diagnostics, async()=>{
+    const id = uuid();
+    const key = diagnosticDownloadKey();
+    sessionStorage.setItem(key,id);
+    try {
+      if (!await command('diagnostics',{revision:d.revision},id)) sessionStorage.removeItem(key);
+    } catch (error) {
+      sessionStorage.removeItem(key);
+      throw error;
+    }
+  });
+  control.disabled = collecting;
+  return control;
+}
 function drawDetail(container,d) {
   const sections = toolsBox();
   sections.append(button('Постановка задачи',()=>openAssignment('brief')));
@@ -238,7 +254,8 @@ function drawDetail(container,d) {
   }
   for (const q of d.questions || []) question(container,q,null);
   for (const op of d.operations.slice(0,1)) {
-    if (op.error || op.notice) container.append(node('p',op.error || op.notice,'panel'));
+    if ((op.error && op.action === 'diagnostics') || (!d.general && (op.error || op.notice)))
+      container.append(node('p',op.error || op.notice,'panel'));
   }
   if (d.run) {
     const box = node('section','','panel focus');
@@ -295,20 +312,7 @@ function drawDetail(container,d) {
     if (!d.runtime.active && !active.some(op=>['new','resume','restart'].includes(op.action)) && !d.run.ready) actions.push('resume');
     if (d.run.ready) actions.push('export');
     for (const action of actions) controls.append(button(actionNames[action],()=>command(action,{revision:d.revision})));
-    const collecting = active.some(op=>op.action==='diagnostics');
-    const diagnosticButton = button(collecting?'Готовим отчёт…':actionNames.diagnostics, async()=>{
-      const id = uuid();
-      const key = diagnosticDownloadKey();
-      sessionStorage.setItem(key,id);
-      try {
-        if (!await command('diagnostics',{revision:d.revision},id)) sessionStorage.removeItem(key);
-      } catch (error) {
-        sessionStorage.removeItem(key);
-        throw error;
-      }
-    });
-    diagnosticButton.disabled = collecting;
-    controls.append(diagnosticButton);
+    controls.append(diagnosticButton(d, active));
     container.append(controls);
     if (d.run.ready) container.append(node('p','Рабочая копия результата: ' + d.workdir));
     if (d.tasks.length) {
@@ -328,19 +332,32 @@ function drawDetail(container,d) {
       container.append(node('h2','План поручения'),list);
     }
   } else {
-    const op=d.operations[0];
-    if (op?.general) {
+    const op=d.operations.find(op=>op.action==='new');
+    if (d.general && op) {
       const panel = node('section','','panel focus');
       const phases = {execution:'Выполнение поручения',research:'Параллельное исследование',review:'Проверка аудитором'};
-      panel.append(node('h2', op.status === 'succeeded' ? 'Результат поручения' :
-        op.status === 'waiting' ? 'Ожидается ваш ответ' : phases[op.phase] || labels[op.status]));
+      const names = {execution:'Исполнитель',research:'Исследование',decision:'Аудитор уточнений',review:'Аудитор результата'};
+      const statuses = {running:'работает',finished:'сеанс завершён',succeeded:'результат принят',
+        failed:'ошибка',stopped:'остановлен',started:'сеанс запускался'};
+      panel.append(node('h2',op.status==='succeeded'?'Результат поручения':
+        op.status==='running'?(phases[op.phase] || labels.running):labels[op.status]));
+      const problem = d.general.failure;
+      if (problem) panel.append(node('p',[names[problem.role],problem.message].filter(Boolean).join(' · ')));
+      else if (op.error) panel.append(node('p',op.error));
+      for (const role of Object.keys(names)) {
+        const state = d.general.roles[role];
+        if (state || role === 'review')
+          panel.append(node('p',names[role]+' · '+(statuses[state?.status] || 'ещё не запускался')));
+      }
       for (const item of op.answers || []) panel.append(node('p',item.question),node('p','Ваш ответ: '+item.operator,'task-text'));
       if (op.result) panel.append(node('p',op.result,'task-text'));
-      else if (op.messages?.length) panel.append(node('p',op.messages.at(-1)));
+      else if (!problem && !op.error && op.messages?.length) panel.append(node('p',op.messages.at(-1)));
       for (const item of op.activity || []) panel.append(node('small',
-        'Ответов инструментов: '+item.results+' из '+item.calls+' · '+Math.floor(item.elapsed)+' с','step-count'));
+        (names[item.role] || item.role)+' · ответов инструментов '+item.results+' из '+item.calls+
+        ' · '+Math.floor(item.elapsed)+' с','step-count'));
       if (['queued','running','waiting'].includes(op.status))
         panel.append(button('Остановить поручение',()=>command('cancel',{operation:op.id})));
+      panel.append(diagnosticButton(d, active));
       container.append(panel);
     } else if (op) container.append(node('p',op.messages?.at(-1) || labels[op.status] || op.status));
   }

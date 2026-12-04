@@ -165,6 +165,58 @@ class ProjectWorkspaceTests(unittest.TestCase):
         self.assertEqual(restored['project'], self.project)
         self.assertEqual(self.workspace.view(task, self.project)['detail']['operations'][0]['result'], 'готово')
 
+    def test_general_failure_exposes_auditor_state_and_downloadable_diagnostics(self):
+        import json
+        from operator_worker import perform
+        from operator_actions import revision
+        from test_diagnostics import read_sections
+
+        task = self.new_task()
+        folder = self.root/'control'/task
+
+        def denied(cli, cwd, prompt, log, **kwargs):
+            log.mkdir(parents=True)
+            (log/'prompt.txt').write_text('PRIVATE PROMPT')
+            tool = {'type': 'tool_use', 'id': 'call-1', 'name': 'run_shell_command',
+                    'input': {'command': 'git status'}}
+            failure = {'type': 'tool_result', 'tool_use_id': 'call-1', 'is_error': True,
+                       'content': 'Command requires approval. token=fixture-secret'}
+            (log/'stdout.jsonl').write_text(''.join(
+                json.dumps({'type': kind, 'message': {'content': [item]}}) + '\n'
+                for kind, item in [('assistant', tool), ('user', failure)]), encoding='utf-8')
+            return {'ok': False, 'errors': ['CLI reported denied permissions'],
+                    'permission_denials': [{'tool_use_id': 'call-1', 'tool_name': 'run_shell_command'}]}
+
+        with patch('bootstrap.find_cli', return_value='gigacode'), \
+                patch('general_assignment.run_session', side_effect=denied) as session:
+            self.assertEqual(perform(folder), 2)
+        session.assert_called_once()
+        status = self.workspace.view(task, self.project)['detail']['general']
+        self.assertEqual(status['roles']['execution']['status'], 'failed')
+        self.assertNotIn('review', status['roles'])
+        self.assertIn('отклонил', status['failure']['message'])
+
+        # The same report can be collected after upgrading an existing failed job.
+        old = read(folder/'state.json')
+        old.pop('failure')
+        old.pop('roles')
+        old['error'] = 'Сессия GigaCode не завершена. CLI reported denied permissions'
+        save(folder/'state.json', old)
+        key = uuid.uuid4().hex
+        self.workspace.command(dict(action='diagnostics',task=task,project=self.project,id=key,revision=revision(None)))
+        self.assertEqual(perform(folder.parent/key), 0)
+        report = self.workspace.server.actions.artifact(key)
+        sections = read_sections(report)
+        self.assertEqual(json.loads(sections['summary.json'])['run'], task)
+        self.assertIn('git status', report.read_text(encoding='utf-8'))
+        self.assertNotIn('fixture-secret', report.read_text(encoding='utf-8'))
+        self.assertNotIn('PRIVATE PROMPT', report.read_text(encoding='utf-8'))
+        with patch('desktop_notifications.deliver'):
+            self.workspace.monitor.scan()
+        detail = self.workspace.view(task, self.project)['detail']
+        self.assertEqual(detail['monitor']['diagnostics']['report']['run'], task)
+        self.assertIn('execution', {signal['kind'] for signal in detail['signals']})
+
     def test_general_questions_are_researched_before_asking_the_operator(self):
         from operator_worker import perform, WebUI
         from unittest.mock import call

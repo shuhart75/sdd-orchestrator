@@ -220,6 +220,10 @@ class Workspace:
             detail = {'operations': t['operations'], 'brief': t['brief'],
                       'brief_at': next((op['created_at'] for op in t['operations']
                                         if op['action'] == 'new' and op['id'] == t['id']), None)}
+            if not t['config'] and projects[t['project']]['source_mode'] == 'folder':
+                from general_assignment import describe
+                creation = next(op for op in t['operations'] if op['id'] == t['id'])
+                detail.update(general=describe(creation, self.server.actions.path(t['id'])), revision=revision(None))
             if t['config']:
                 config = Path(t['config'])
                 root = config.parent
@@ -336,7 +340,7 @@ class Workspace:
             snapshot = self.view(selected,p['id'])
             detail = snapshot['detail'] or {}
             available = ['none','new']
-            if detail.get('revision'):
+            if detail.get('run'):
                 available += ['message', 'stop' if detail['runtime']['controllable'] else 'resume']
             message = text(value['text'],20000)
             context = dict(project=p['name'], message=message, available=available,
@@ -396,6 +400,9 @@ class Workspace:
             if action == 'cancel':
                 return self.server.actions.cancel(value['operation'])
             return self.server.actions.reply({k:value[k] for k in ('operation','question','value')})
+        if action == 'diagnostics' and not t['config'] and p['source_mode'] == 'folder':
+            return self.server.actions.submit(None, {k:value[k] for k in ('id','revision','action')},
+                        workspace=dict(project=p['id'],task=t['id'],source_mode='folder'))
         if not t['config']:
             raise ValueError('Контроллер ещё готовит запуск.')
         config = Path(t['config'])
