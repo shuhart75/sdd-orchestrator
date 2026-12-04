@@ -180,8 +180,9 @@ class Workspace:
                 if not brief:
                     continue
                 key = binding['project'] if binding else project_key(brief['project'])
-                projects.setdefault(key, dict(id=key, name=Path(brief['project']).name, kind='Разработка',
-                                              source_mode='git', source=brief['project']))
+                project_record = (binding or {}).get('project_record')
+                projects.setdefault(key, project_record or dict(id=key, name=Path(brief['project']).name,
+                                    kind='Разработка', source_mode='git', source=brief['project']))
                 tasks[op['id']] = dict(id=op['id'], project=key, name=brief['title'], brief=brief['description'],
                                        config=op.get('config'), status=op['status'], parent=(binding or {}).get('parent'))
                 if op.get('config'):
@@ -512,9 +513,16 @@ class Workspace:
                 op = next((op for op in previous['operations'] if op['id'] == previous['id']), {})
                 if op.get('general') and op.get('status') == 'succeeded':
                     parent = previous['id']
+            # Legacy runs may have a catalog entry without projects.json. A
+            # follow-up based on their accepted work must retain that project.
+            binding = dict(project=p['id'], task=key, source_mode=mode, parent=parent, commit=commit,
+                           **template_binding)
+            previous_request = self.server.actions.path(key)/'request.json'
+            if mode == 'accepted' and (not previous_request.is_file() or
+                                       (read(previous_request).get('workspace') or {}).get('project_record')):
+                binding['project_record'] = {name: p[name] for name in ('id', 'name', 'kind', 'source', 'source_mode')}
             self.server.actions.submit(None, dict(id=key, revision=revision(None), action='new', brief=brief),
-                                       workspace=dict(project=p['id'], task=key, source_mode=mode, parent=parent, commit=commit,
-                                                      **template_binding))
+                                       workspace=binding)
             return {'task': key}
         t = tasks[value['task']]
         if t['project'] != p['id']:

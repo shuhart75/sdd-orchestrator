@@ -97,6 +97,26 @@ class ProjectWorkspaceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'другому|не найдено'):
             self.workspace.assignment_section('other', key, 'changes')
 
+    def test_template_followup_preserves_inferred_development_project(self):
+        source = self.root/'legacy-source'
+        config = self.root/'runs'/'legacy'/'config.json'
+        save(config, {'source': str(source)})
+        save(config.parent/'state.json', {'status': 'complete', 'main_head': 'a'*40})
+        save(config.parent/'readiness.json', {'required_complete': True})
+        run_key, project = project_key(str(config)), project_key(str(source))
+        self.workspace.server.runs.return_value = [dict(key=run_key, name='legacy', source=str(source),
+                                                       config=str(config), status='complete')]
+        identity = uuid.uuid4().hex
+        item = dict(title='Проверить проект', description='Проверить изменения')
+        template = self.workspace.command(dict(project=project, action='save-template', template_id=identity,
+                                               version=0, template=item))['saved']
+        task = self.workspace.command(dict(project=project, action='new', id=uuid.uuid4().hex,
+                                          text=item['description'], base=run_key, template=template))['task']
+        view = self.workspace.view(task, project)
+        record = next(p for p in view['projects'] if p['id'] == project)
+        self.assertEqual((record['name'], record['source']), ('legacy-source', str(source)))
+        self.assertEqual(view['templates'], [template])
+
     def test_journal_reports_recorded_candidates_and_fresh_operation_separately(self):
         from operator_journal import development
         import time
