@@ -661,6 +661,11 @@ def collect_general(root, destination):
     out = Export(root, None)
     state = json.loads(out.read(root/'state.json') or '{}')
     status = describe(state, root)
+    plan = status.pop('plan', None)
+    if plan:
+        status['steps'] = [{'status':step['status'], 'mode':step['mode'], 'at':step.get('updated_at')}
+                           for step in plan['steps']]
+        status['recovery_attempted'] = bool(plan.get('recovery'))
     if state.get('status') == 'failed':
         out.error = clip((status['failure'] or {}).get('message') or
                          redact(state.get('error', 'Поручение прервано.'))[0])

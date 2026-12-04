@@ -1,4 +1,4 @@
-"""Passive assignment monitoring. Only controller receipts can prove progress."""
+"""Assignment monitoring and recovery of checkpointed general workers."""
 from collections import defaultdict
 import logging
 from pathlib import Path
@@ -139,8 +139,32 @@ class Monitor:
         if not t['config']:
             from general_assignment import describe
             op = next((op for op in t['operations'] if op['id'] == t['id'] and op['action'] == 'new'), None)
+            if op and (op.get('workspace') or {}).get('source_mode') == 'folder':
+                folder = self.workspace.server.actions.path(op['id'])
+                plan_path = folder/'general-plan.json'
+                if plan_path.is_file():
+                    plan = read(plan_path)
+                    for step in plan['steps']:
+                        key = 'external-' + step['id']
+                        if step['status'] == 'external' and op['status'] in ('running','waiting'):
+                            facts[key] = signal('external', ATTENTION, 'Ожидается внешнее действие',
+                                                step['wait'], step['id'])
+                        elif key in previous:
+                            facts[key] = signal('external', CLOSED, 'Ожидание завершено', step['title'], None)
+                    if op['status'] == 'succeeded':
+                        for key in ('general-failed','general-recovered'):
+                            if key in previous:
+                                facts[key] = signal('execution', CLOSED, 'Поручение завершено',
+                                                    'Аудитор подтвердил результат.', None)
             if op and op['status'] == 'failed' and (op.get('workspace') or {}).get('source_mode') == 'folder':
                 state = describe(op, self.workspace.server.actions.path(op['id']))
+                if op.get('worker_missing') and state['plan']:
+                    # One automatic relaunch. A repeated process loss remains visible for manual recovery.
+                    result = self.workspace.server.actions.resume_general(op['workspace'], '0'*32, automatic=True)
+                    if result['saved']:
+                        facts['general-recovered'] = signal('execution', WATCHING, 'Возобновляем поручение',
+                            'Исполнитель проверит результаты по сохранённому плану.', op.get('updated_at'))
+                        return facts
                 problem = (state['failure'] or {}).get('message') or op.get('error') or 'Исполнитель завершился с ошибкой.'
                 facts['general-failed'] = signal('execution', ATTENTION, 'Поручение остановилось с ошибкой',
                                                   problem, op.get('updated_at'))
@@ -245,6 +269,9 @@ class Monitor:
         if report:
             problem = report.get('problem')
             confirmed_ready = task['config'] and self.workspace.ready(Path(task['config']).parent,read(Path(task['config']).parent/'state.json'))
+            if not task['config']:
+                confirmed_ready = any(op['id'] == task['id'] and op.get('general') and op['status']=='succeeded'
+                                      for op in task['operations'])
             if problem and not confirmed_ready:
                 facts['diagnostics-report'] = signal('diagnostics',ATTENTION,'Ошибка в последней диагностике',problem,report['at'])
             else:

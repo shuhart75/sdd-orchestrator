@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -143,15 +144,19 @@ class ProjectWorkspaceTests(unittest.TestCase):
             self.assertIn('AGENTS.md', prompt)
             self.assertTrue(log.is_relative_to(folder))
             role = log.name.split('-')[0]
-            if role == 'execution' and 'local evidence' not in prompt:
-                answer = '{"research":["inspect A","inspect B"]}'
+            if role == 'planning':
+                self.assertIn('Local rules', prompt)
+                answer = json.dumps({'sources':['AGENTS.md'], 'steps':[
+                    dict(id=k,title=k,mode='read',depends_on=[],check='find evidence') for k in ('A','B')
+                ]+[dict(id='C',title='prepare',mode='write',depends_on=['A','B'],check='document exists')]})
             elif role == 'research':
-                answer = 'local evidence'
+                answer = '{"result":"local evidence"}'
             elif role == 'execution':
+                self.assertIn('local evidence', prompt)
                 answer = '{"result":"готово"}'
             else:
                 self.assertEqual(role, 'review')
-                answer = '{"accepted":true}'
+                answer = '{"result":"готово"}' if 'всех шагов' in prompt else '{"accepted":true}'
             self.assertEqual(approval_mode, 'auto-edit' if role == 'execution' else 'plan')
             return dict(ok=True, text=answer)
         with patch('bootstrap.find_cli', return_value='gigacode'), patch('general_assignment.run_session', side_effect=session):
@@ -169,6 +174,20 @@ class ProjectWorkspaceTests(unittest.TestCase):
                                                 source_mode='folder', source=str(self.source)))
         self.assertEqual(restored['project'], self.project)
         self.assertEqual(self.workspace.view(task, self.project)['detail']['operations'][0]['result'], 'готово')
+
+    def test_resume_general_relaunches_same_task_and_deduplicates_the_request(self):
+        task = self.new_task()
+        folder = self.root/'control'/task
+        save(folder/'general-plan.json', dict(steps=[], answers=[], sources=[]))
+        save(folder/'state.json', dict(status='stopped',general=True))
+        save(folder/'cancel.json', dict(cancel=True))
+        payload = dict(action='resume-general', task=task, project=self.project, id=uuid.uuid4().hex)
+        self.assertEqual(self.workspace.command(payload), {'saved':True})
+        self.assertEqual(self.workspace.command(payload), {'saved':True})
+        self.assertEqual(self.workspace.server.actions.scope.launch.call_count, 2)
+        self.assertFalse((folder/'cancel.json').exists())
+        self.assertEqual(read(folder/'state.json')['status'], 'queued')
+        self.assertTrue((folder/'general-plan.json').is_file())
 
     def test_general_failure_exposes_auditor_state_and_downloadable_diagnostics(self):
         import json
@@ -197,7 +216,7 @@ class ProjectWorkspaceTests(unittest.TestCase):
             self.assertEqual(perform(folder), 2)
         session.assert_called_once()
         status = self.workspace.view(task, self.project)['detail']['general']
-        self.assertEqual(status['roles']['execution']['status'], 'failed')
+        self.assertEqual(status['roles']['planning']['status'], 'failed')
         self.assertNotIn('review', status['roles'])
         self.assertIn('отклонил', status['failure']['message'])
 
@@ -224,18 +243,19 @@ class ProjectWorkspaceTests(unittest.TestCase):
 
     def test_general_questions_are_researched_before_asking_the_operator(self):
         from operator_worker import perform, WebUI
-        from unittest.mock import call
         task = self.new_task()
         folder = self.root/'control'/task
         responses = ['{"question":"Где данные?"}', '{"answer":"В папке input"}',
                      '{"question":"Какой выбор утверждён?"}', '{"needs_user":true}',
+                     '{"sources":[],"steps":[{"id":"a","mode":"read","depends_on":[],"title":"Отчёт","check":"указан источник"}]}',
                      '{"result":"Готово"}', '{"correction":"Укажите источник"}',
-                     '{"result":"Источник input"}', '{"accepted":true}']
+                     '{"result":"Источник input"}', '{"accepted":true}', '{"result":"Источник input"}']
         with patch('bootstrap.find_cli', return_value='gigacode'), patch(
                 'general_assignment.run_session', side_effect=[dict(ok=True, text=s) for s in responses]), patch.object(
                 WebUI, 'ask', return_value='Вариант Б') as ask:
             self.assertEqual(perform(folder), 0)
-        self.assertEqual(ask.call_args_list, [call('text', 'Какой выбор утверждён?')])
+        self.assertEqual(ask.call_count, 1)
+        self.assertEqual(ask.call_args.args, ('text', 'Какой выбор утверждён?'))
         self.assertEqual(read(folder/'state.json')['result'], 'Источник input')
         self.assertEqual(read(folder/'state.json')['answers'][0]['operator'], 'Вариант Б')
 

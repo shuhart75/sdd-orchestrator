@@ -98,3 +98,11 @@ a { color:#235c4d; }
 .assignment-row { display:flex; align-items:center; gap:10px; }
 .assignment-row .task { flex:1; min-width:0; overflow-wrap:anywhere; }
 .assignment-row .link { flex:none; }
+
+.general-steps { padding-left:1.6em; }
+.general-steps li { padding:0 0 .7em .6em; border-left:3px solid #ccd6cf; }
+.general-steps .running, .general-steps .review, .general-steps .reconcile { border-color:#397f91; }
+.general-steps .done { border-color:#568564; }
+.general-steps .external, .general-steps .question { border-color:#b18038; }
+.general-steps small { display:block; }
+.general-steps summary { cursor:pointer; }

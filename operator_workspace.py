@@ -296,7 +296,12 @@ class Workspace:
             root = Path(t['config']).parent if t['config'] else None
             state = read(root/'state.json') if root else {}
             units = state.get('tasks', {})
-            accepted = sum(unit.get('status') == 'done' for unit in units.values())
+            progress = list(units.values())
+            if not root and projects[t['project']]['source_mode'] == 'folder':
+                plan_path = self.server.actions.path(t['id'])/'general-plan.json'
+                if plan_path.is_file():
+                    progress = read(plan_path)['steps']
+            accepted = sum(unit.get('status') == 'done' for unit in progress)
             questions = operator_questions.actionable(root, state) if root else []
             needs_answer = pending or questions
             status = 'waiting' if needs_answer else t['status']
@@ -319,7 +324,7 @@ class Workspace:
             owner['last_activity'] = max(owner['last_activity'], stamp)
             rows.append(dict(archived=t['id'] in archived.get(t['project'], {}), last_activity=stamp,
                              attention=attention,id=t['id'], project=t['project'], name=t['name'], status=status,
-                             accepted=accepted, total=len(units), parent=t.get('parent'),
+                             accepted=accepted, total=len(progress), parent=t.get('parent'),
                              ready=self.ready(root,state) if root else False))
         chats = []
         receipts = {op['id']: op for op in operations}
@@ -452,6 +457,8 @@ class Workspace:
             if action == 'cancel':
                 return self.server.actions.cancel(value['operation'])
             return self.server.actions.reply({k:value[k] for k in ('operation','question','value')})
+        if action == 'resume-general' and not t['config'] and p['source_mode'] == 'folder':
+            return self.server.actions.resume_general(dict(project=p['id'],task=t['id'],source_mode='folder'), value['id'])
         if action == 'diagnostics' and not t['config'] and p['source_mode'] == 'folder':
             return self.server.actions.submit(None, {k:value[k] for k in ('id','revision','action')},
                         workspace=dict(project=p['id'],task=t['id'],source_mode='folder'))

@@ -50,10 +50,10 @@ class Actions:
                 if (state['status'] == 'waiting' and ID.fullmatch(question.get('id', ''))
                         and (folder/('reply-' + question['id'] + '.json')).is_file()):
                     state = {**state, 'status': 'running', 'question': None}
-                if state['status'] in ('queued', 'running', 'waiting') and time.time()-request['created_at'] > 30:
+                if state['status'] in ('queued', 'running', 'waiting') and time.time()-state.get('launched_at', request['created_at']) > 30:
                     try:
                         with FileLock(folder/'worker.lock'):
-                            state = {**state, 'status': 'failed', 'question': None,
+                            state = {**state, 'status': 'failed', 'question': None, 'worker_missing': True,
                                      'error': 'Процесс операции завершился без квитанции. Проверьте состояние запуска перед повтором.'}
                     except BlockingIOError:
                         pass
@@ -136,17 +136,49 @@ class Actions:
             else:
                 save(folder/'state.json', {'status': 'queued'})
                 try:
-                    with (folder/'worker.log').open('ab') as log:
-                        from platform_support import launch_process
-                        launch = self.scope.launch if self.scope else launch_process
-                        child = launch([sys.executable, str(Path(__file__).with_name('operator_worker.py')),
-                            '--operation', str(folder)], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                            env={**os.environ, 'PYTHONUTF8': '1'})
-                    self.children.append(child)
+                    self.launch_worker(folder)
                 except OSError as exc:
                     save(folder/'state.json', {'status': 'failed', 'error': str(exc)})
                     raise
         return {'id': folder.name, 'accepted': True}
+
+    def launch_worker(self, folder):
+        with (folder/'worker.log').open('ab') as log:
+            from platform_support import launch_process
+            launch = self.scope.launch if self.scope else launch_process
+            child = launch([sys.executable, str(Path(__file__).with_name('operator_worker.py')),
+                '--operation', str(folder)], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                env={**os.environ, 'PYTHONUTF8': '1'})
+        self.children.append(child)
+
+    def resume_general(self, workspace, key, *, automatic=False):
+        folder = self.general_assignment_path(workspace)
+        if not ID.fullmatch(key) or not (folder/'general-plan.json').is_file():
+            raise ValueError('Нет сохранённого плана для продолжения.')
+        receipt = folder/('resume-' + key + '.json')
+        with FileLock(self.folder/'submit.lock'):
+            if receipt.exists():
+                return {'saved': not automatic}
+            with FileLock(folder/'worker.lock'):
+                state = read(folder/'state.json')
+                abandoned = (state['status'] in ('running','waiting','queued') and
+                             time.time()-state.get('launched_at', read(folder/'request.json')['created_at']) > 30)
+                if automatic and (not abandoned or (folder/'cancel.json').exists()):
+                    return {'saved': False}
+                if state['status'] not in ('stopped','failed') and not abandoned:
+                    raise ValueError('Поручение уже выполняется или завершено.')
+                (folder/'cancel.json').unlink(missing_ok=True)
+                # The child acquires the same worker lock after the launcher releases it.
+                state.update(status='queued', launched_at=time.time(), question=None, failure=None, error=None)
+                save(folder/'state.json', state)
+                save(receipt, {'at':state['launched_at']})
+            try:
+                self.launch_worker(folder)
+            except OSError as exc:
+                save(folder/'state.json', {**state,'status':'failed','error':str(exc)})
+                receipt.unlink(missing_ok=True)
+                raise
+        return {'saved': True}
 
     def reply(self, payload):
         if not isinstance(payload, dict) or set(payload) != {'operation', 'question', 'value'}:
