@@ -81,6 +81,10 @@ def perform(folder):
         config = Path(command['config']) if command.get('config') else None
         if config and digest(config) != command['config_sha256']:
             raise Blocked('Конфигурация изменилась после выбора действия.')
+        if action == 'new' and (command.get('workspace') or {}).get('source_mode') == 'folder':
+            import general_assignment
+            general_assignment.run(ui, command['intent']['brief'], command['workspace'])
+            return 0
         if action == 'restart':
             ui.write(phase='stopping')
             operator_control.request_stop(config.parent, command['instance'], folder.name)
