@@ -567,13 +567,17 @@ class Manager:
             if value['status'] in ('ready', 'stopped', 'starting') or (include_released and value['status'] == 'released'):
                 result.append(value)
         save(self.folder / 'selected.json', selected)
-        ports = {}
-        for value in result:
+        self._require_distinct_ports(result)
+        return result
+
+    @staticmethod
+    def _require_distinct_ports(records):
+        ports = set()
+        for value in records:
             for port in value['spec']['ports']:
                 if port in ports:
                     raise ValueError('Selected services conflict on port ' + str(port))
-                ports[port] = value['identity']
-        return result
+                ports.add(port)
 
     def restart(self, name, stop):
         from controller import read, save
@@ -614,18 +618,30 @@ class Manager:
             self.runner.progress('Стенд: ' + name + ' остановлен; файлы и журнал сохранены')
             return value
 
-    def restore(self, stop):
+    def restore(self, stop, *, preview=()):
         from controller import read
         import service_handoff
         if not self.folder.exists():
             return
         inventory = None
         records = self._selected_records()
+        if preview:
+            chosen = {value['spec']['id']: value for value in records}
+            for identity in preview:
+                if not re.fullmatch(r'[a-f0-9]{64}', identity):
+                    raise ValueError('Invalid saved preview service')
+                path = self.folder / identity / 'service.json'
+                if path.is_symlink() or path.parent.is_symlink():
+                    raise ValueError('Service registry must not contain symlinks')
+                value = read(path)
+                chosen[value['spec']['id']] = value
+            records = list(chosen.values())
+            self._require_distinct_ports(records)
         # PostgreSQL has no service dependencies, so restore its listener first.
         for value in sorted(records, key=lambda item: self.postgresql_dependency(item['spec']) is not None):
             path = self.folder / value['identity'] / 'service.json'
-            if value['status'] in ('ready', 'stopped', 'starting'):
-                if value.get('pid') and value['status'] != 'stopped':
+            if value['status'] in ('ready', 'stopped', 'starting') or value['identity'] in preview:
+                if value.get('pid') and value['status'] in ('ready', 'starting'):
                     inventory = inventory if inventory is not None else inspect_services()
                     listener = next((item for item in inventory.get('services', [])
                                      if item.get('pid') == value['pid']), None)

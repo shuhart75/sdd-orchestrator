@@ -257,6 +257,20 @@ class Workspace:
                 data = snapshot(root, state=state)
                 detail.update(operator_view.project(data), revision=revision(config), runtime=operator_control.status(root),
                               dialogue=operator_dialogue.view(root, state), workdir=str(root/'work'/'main'))
+                from operator_project import stand_sources
+                stand = next((op for op in t['operations'] if op['action'] == 'preview'), {})
+                active_preview = stand.get('status') in ('queued', 'running')
+                ready = self.ready(root, state)
+                sources = stand_sources(root, operator_questions.questions(root), state,
+                                        completed=ready and not active_preview)
+                detail['stand'] = {
+                    'links': self.server.project_links.stands(str(config.resolve()), sources) if sources else [],
+                    'can_start': ready and not detail['runtime']['active']
+                                 and not active_preview and any(item['restartable'] for item in sources),
+                    'can_stop': active_preview and detail['runtime']['controllable'],
+                    'starting': active_preview and stand.get('phase') != 'preview-ready',
+                    'error': stand.get('error') if stand.get('status') == 'failed' else None,
+                }
                 approval = state.get('web_plan_approval')
                 if approval:
                     detail['stages'].insert(2, dict(id='approval',title='Утверждение плана',
@@ -475,7 +489,7 @@ class Workspace:
                 raise ValueError('Неизвестная редакция вопроса.')
             operator_questions.answer(config.parent,qid,value['text'],idempotent=True,expected_revision=value['revision'])
             return {'saved':True}
-        if action in ('stop','resume','diagnostics','export'):
+        if action in ('stop','resume','diagnostics','export','preview'):
             return self.server.actions.submit(config, {k:value[k] for k in ('id','revision','action')},
                         workspace=dict(project=p['id'],task=t['id'],source_mode=p['source_mode']))
         raise ValueError('Неизвестная команда.')

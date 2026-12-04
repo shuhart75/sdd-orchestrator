@@ -138,6 +138,24 @@ def perform(folder):
             ui.write(status='succeeded', artifact=str(output), phase='finished',
                      notice='Диагностика содержит локальные данные. Перед отправкой другим людям просмотрите файл. '
                             'Во время работы запуска это наблюдения файлов в разные моменты, не атомарный снимок.')
+        elif action == 'preview':
+            from operator_project import stand_sources
+            from operator_workspace import Workspace
+            import operator_questions as questions
+            ui.write(phase='preview-start')
+            runner = Runner(config)
+            with runner.locked():
+                if not Workspace.ready(runner.root, runner.state):
+                    raise Blocked('Стенд для просмотра можно запустить после завершения поручения.')
+                sources = stand_sources(runner.root, questions.questions(runner.root), runner.state, completed=True)
+                services = [item['service'] for item in sources if item['restartable']]
+                if not services:
+                    raise Blocked('Для этого поручения нет сохранённого веб-стенда.')
+                runner.services.restore(runner.stop, preview=services)
+                ui.write(phase='preview-ready')
+                while not runner.stop.wait(.5):
+                    pass
+            ui.write(status='stopped', phase='finished')
         elif action == 'export':
             directory = ui.folder('Выберите папку для результата. Введите полный путь на этом компьютере.')
             output = directory/('sdd-result-' + folder.name + '.patch')

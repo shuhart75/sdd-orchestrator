@@ -17,7 +17,7 @@ const diagnosticTransfers = new Set();
 const questionSubmissions = new Map();
 const expandedMessages = new Set();
 const actionNames = {new:'Создать поручение', message:'Передать уточнение', stop:'Остановить', resume:'Продолжить',
-  export:'Экспортировать результат'};
+  preview:'Запустить стенд', export:'Экспортировать результат'};
 const uuid = () => crypto.randomUUID().replaceAll('-','');
 function node(tag,text,cls) {
   const el = document.createElement(tag);
@@ -287,6 +287,26 @@ function drawDetail(container,d) {
   const sections = toolsBox();
   sections.append(button('Постановка задачи',()=>openAssignment('brief')));
   if (d.run) sections.append(button('Результат и доказательства',()=>openAssignment('results')));
+  const stand = d.stand;
+  if (stand) {
+    for (const item of stand.links.filter(link => link.available)) {
+      const link = node('a', 'Открыть стенд ↗', 'stand-link');
+      link.href = item.url;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.title = item.url;
+      sections.append(link);
+    }
+    if (stand.can_start) sections.append(button('Запустить стенд', () => command('preview', {revision:d.revision})));
+    if (stand.can_stop) sections.append(button('Остановить стенд', () => command('stop', {revision:d.revision})));
+    if (stand.starting) sections.append(node('small', 'Стенд запускается…'));
+    else if (stand.links.length && !stand.links.some(link => link.available))
+      sections.append(node('small', stand.links.some(link => link.checking) ? 'Проверяем доступность стенда…' : 'Стенд недоступен'));
+    if (stand.error) sections.append(node('p', stand.error, 'muted'));
+    else if (!stand.links.length && !stand.starting)
+      sections.append(node('small', d.run.ready ? 'Веб-стенд для этого поручения не сохранён.' :
+        'Адрес стенда появится после запуска веб-сервиса.'));
+  }
   container.append(sections,monitorSummary(d));
   const active = d.operations.filter(o=>['waiting','running','queued'].includes(o.status));
   const pendingDecisions = new Set((d.questions || []).map(q=>q.revision));
@@ -354,7 +374,7 @@ function drawDetail(container,d) {
     container.append(box);
     const controls = toolsBox();
     const actions = [];
-    if (d.runtime.controllable) actions.push('stop');
+    if (d.runtime.controllable && !stand?.can_stop) actions.push('stop');
     if (!d.runtime.active && !active.some(op=>['new','resume','restart'].includes(op.action)) && !d.run.ready) actions.push('resume');
     if (d.run.ready) actions.push('export');
     for (const action of actions) controls.append(button(actionNames[action],()=>command(action,{revision:d.revision})));
