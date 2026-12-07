@@ -26,14 +26,16 @@ STEP = """Выполни только указанный шаг, проверь 
 Учитывай сохранённые ответы и уже выполненные действия. Если нужен человек, верни {"question":"выбор и причина"}.
 Если продолжение зависит от внешнего события, например принятия PR, верни
 {"wait":"какое действие требуется, ссылка или номер и как проверить наступление события"}.
-Не объявляй ожидание успешным результатом."""
+Не объявляй ожидание успешным результатом. Верни ровно один из этих исходов одним JSON-объектом.
+Доказательства и оговорки включай в его строковое значение."""
 DECISION = """Найди ответ в инструкциях, материалах и исходном запросе. Верни {"answer":"ответ с источником"}
 или {"needs_user":true}, если необходимы выбор, сведения или разрешение самого пользователя.
 Явную просьбу согласовать план обязан выполнить человек."""
 RECONCILE = """Предыдущая попытка записи могла выполниться частично. Проверь фактическое состояние
 только чтением. Верни {"result":"доказанный готовый результат"}, {"retry":"что именно осталось безопасно
 выполнить, на основании какой проверки"} или {"question":"что нельзя установить и какое решение требуется"}.
-Если результат зависит от внешнего события, верни {"wait":"что ожидается и как проверить"}."""
+Если результат зависит от внешнего события, верни {"wait":"что ожидается и как проверить"}.
+Верни ровно один из этих исходов одним JSON-объектом."""
 FINAL = """Независимо проверь исходную постановку, правила проекта и доказательства всех шагов.
 Верни {"result":"итог для пользователя, что сделано и чем подтверждено"} только при достижении цели.
 Иначе верни {"step":"id шага, нуждающегося в доработке","correction":"что исправить и почему"}."""
@@ -183,23 +185,39 @@ class GeneralPlan:
                 step['status'] = 'reconcile' if step['mode'] == 'write' else 'pending'
                 step['correction'] = reason
                 step.pop('candidate', None)
+                step.pop('response_details', None)
                 step.pop('wait', None)
                 step.pop('question', None)
                 step.pop('decision', None)
         self.persist()
 
     def accept_output(self, step, output):
-        if 'retry' in output and step['status'] != 'reconcile':
-            raise ValueError('Повтор записи требует проверки результата предыдущей попытки.')
-        if len(output) != 1:
-            raise ValueError('Неоднозначный ответ исполнителя шага.')
-        for field, status in [('result','review'), ('question','question'), ('wait','external'), ('retry','pending')]:
-            if string(output.get(field)):
-                key = {'result':'candidate','retry':'remaining'}.get(field,field)
-                step.update({key:output[field], 'status':status, 'updated_at':time.time()})
-                self.persist()
-                return
-        raise ValueError('Нет результата шага или причины ожидания.')
+        transitions = {
+            'result': ('candidate', 'review'),
+            'question': ('question', 'question'),
+            'wait': ('wait', 'external'),
+            'retry': ('remaining', 'pending'),
+        }
+        # Null placeholders are common in otherwise usable structured replies.
+        actions = [field for field in transitions if field in output and output[field] is not None]
+        if len(actions) != 1:
+            fields = ', '.join(actions) if actions else 'нет допустимого исхода'
+            raise ValueError('Неоднозначный ответ исполнителя шага. Исходы: ' + fields)
+        action, = actions
+        value = output[action]
+        if not string(value):
+            raise ValueError('Ожидается непустое строковое значение поля ' + action + '.')
+        details = {key: item for key, item in output.items() if key != action and item is not None}
+        if action == 'retry' and (step['status'] != 'reconcile' or details):
+            raise ValueError('Повтор записи требует однозначного результата сверки предыдущей попытки.')
+        if details:
+            # Keep qualifications available for review and follow-up decisions.
+            step['response_details'] = details
+        else:
+            step.pop('response_details', None)
+        key, status = transitions[action]
+        step.update({key:value, 'status':status, 'updated_at':time.time()})
+        self.persist()
 
     def read_batch(self, steps):
         for step in steps:
@@ -241,6 +259,7 @@ class GeneralPlan:
         for step in eligible:
             if step['status'] == 'review':
                 verdict = self.ask_model('review','Проверь критерий шага и результат по фактам. '
+                    'Учитывай все факты и оговорки из response_details, если это поле есть. '
                     'Верни {"accepted":true} или {"correction":"конкретное замечание"}.', self.data(step))
                 if verdict == {'accepted':True}:
                     step.update(status='done',result=step.pop('candidate'),updated_at=time.time())

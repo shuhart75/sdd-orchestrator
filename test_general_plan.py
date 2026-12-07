@@ -76,6 +76,34 @@ class GeneralPlanTests(unittest.TestCase):
             return '{"result":"done"}' if prompt.startswith(FINAL) else '{"accepted":true}'
         self.assertEqual(self.controller(session).run(),'done')
 
+    def test_step_result_with_additional_fields_is_reviewed_without_rerun(self):
+        calls = []
+
+        def session(role, prompt, mode):
+            calls.append(role)
+            if role == 'planning':
+                return json.dumps(proposal('read'))
+            if role == 'research':
+                return json.dumps({'result':'Сверка выполнена', 'question':None, 'evidence':['Отчёт sync']})
+            if prompt.startswith(FINAL):
+                return '{"result":"Проверено"}'
+            data = json.loads(prompt.rsplit('\n', 1)[1])
+            self.assertEqual(data['step']['candidate'], 'Сверка выполнена')
+            self.assertEqual(data['step']['response_details'], {'evidence':['Отчёт sync']})
+            return '{"accepted":true}'
+
+        self.assertEqual(self.controller(session).run(), 'Проверено')
+        self.assertEqual(calls, ['planning', 'research', 'review', 'review'])
+
+    def test_conflicting_answer_and_qualified_write_retry_cannot_advance(self):
+        controller = self.controller(Mock())
+        step = {'status':'reconcile'}
+        with self.assertRaisesRegex(ValueError, 'result, wait'):
+            controller.accept_output(step, {'result':'Сверка выполнена', 'wait':'Дождаться PR'})
+        with self.assertRaisesRegex(ValueError, 'Повтор записи'):
+            controller.accept_output(step, {'retry':'Запустить команду', 'blocker':'Не подтверждён результат'})
+        self.assertEqual(step, {'status':'reconcile'})
+
     def test_cyclic_or_missing_dependencies_cannot_start(self):
         plan = proposal()
         for dependency in ('work','missing'):
