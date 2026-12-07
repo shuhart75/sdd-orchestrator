@@ -120,6 +120,10 @@ def run(ui, brief, binding):
             instruction += ('\nСначала используй файловые инструменты чтения, поиска и просмотра каталогов. '
                             'Указывай отсутствующие пути и факты, которые из-за этого не удалось подтвердить. '
                             'Запроси уточнение, если без него нельзя проверить обязательное предусловие.')
+        if role == 'review':
+            instruction += ('\nИспользуй файловые инструменты чтения, поиска и просмотра каталогов. '
+                            'Учитывай отсутствие файлов в вердикте. Если обязательный факт остался '
+                            'неподтверждённым, сообщи об этом в предусмотренном формате ответа.')
         result = run_attempt(role, instruction, mode, retry_plan=mode == 'plan')
         if result is not None:
             return result
@@ -152,7 +156,7 @@ def run(ui, brief, binding):
                 raise Interrupted('Поручение остановлено.')
             answer = result.get('text', '')
             if answer.strip() and (result.get('ok') or
-                                   (role == 'research' and mode == 'plan' and missing_read_paths_only(result))):
+                                   (mode == 'plan' and missing_read_paths_only(result))):
                 outcome = 'finished'
                 return answer
             if retry_plan and plan_shell_refusal(result):
