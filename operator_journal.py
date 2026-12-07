@@ -81,6 +81,9 @@ def general(folder, key, active):
     status = 'interrupted' if not active and step['status'] == 'running' else step['status']
     return dict(title=step['title'], status=status, description=safe_text(step['check']),
                 updated_at=step.get('updated_at'), result=safe_text(step.get('result') or step.get('candidate')),
-                timeline=plan.get('step_journal', {}).get(key, []), error=safe_text(step.get('wait') or step.get('correction')),
+                timeline=plan.get('step_journal', {}).get(key, []),
+                recoveries=[{'at':event['at'], 'detail':safe_text(event['detail'])}
+                            for event in step.get('recovery_history', [])],
+                error=safe_text(step.get('recovery_note') or step.get('wait') or step.get('correction')),
                 questions=[dict(title=safe_text(step['question']))] if step.get('question') else [],
                 depends_on=step['depends_on'], waiting_for=[name for name in step['depends_on'] if name not in done])

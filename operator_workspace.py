@@ -562,6 +562,11 @@ class Workspace:
             if action == 'cancel':
                 return self.server.actions.cancel(value['operation'])
             return self.server.actions.reply({k:value[k] for k in ('operation','question','value')})
+        if action == 'attach-general-evidence' and not t['config'] and p['source_mode'] == 'folder':
+            from general_evidence import attach
+            folder = self.server.actions.general_assignment_path(
+                dict(project=p['id'], task=t['id'], source_mode='folder'))
+            return attach(folder, value['step'], value['name'], value['text'])
         if action == 'resume-general' and not t['config'] and p['source_mode'] == 'folder':
             return self.server.actions.resume_general(dict(project=p['id'],task=t['id'],source_mode='folder'), value['id'])
         if action == 'diagnostics' and not t['config'] and p['source_mode'] == 'folder':

@@ -34,6 +34,7 @@ def parse_events(path: Path, *, _legacy_denial_text=False) -> dict:
     plan_shell_refusals = set()
     missing_path_errors = []
     read_tool_errors = []
+    read_call_corrections = set()
     session_id, final_text, terminal = None, "", None
     event_count = 0
     context_failure = False
@@ -115,6 +116,11 @@ def parse_events(path: Path, *, _legacy_denial_text=False) -> dict:
                                 and not denied and (error in missing_path_errors or not any(
                                     word in body for word in ('denied', 'blocked', 'permission', 'approval')))):
                             read_tool_errors.append(error)
+                            tool = tool_calls[tool_id].lower()
+                            if tool in {'grep_search', 'grep'} and 'regex parse error' in body:
+                                read_call_corrections.add('search-pattern')
+                            if tool == 'list_directory' and "required property 'path'" in body:
+                                read_call_corrections.add('directory-path')
                         if tool_calls.get(tool_id, '').lower() == 'run_shell_command' and plan_shell_blocked(body):
                             plan_shell_refusals.add(tool_id)
                         if (tool_calls.get(tool_id, '').lower() in {'bash', 'run_shell_command'}
@@ -163,7 +169,7 @@ def parse_events(path: Path, *, _legacy_denial_text=False) -> dict:
             "provider_failure": provider_failure,
             "tool_calls": tool_calls, "resolved_tool_calls": resolved_tool_calls, "tool_results": tool_results,
             "syntax_errors": syntax_errors, "plan_shell_refusals": sorted(plan_shell_refusals), "missing_path_errors": missing_path_errors,
-            "read_tool_errors": read_tool_errors}
+            "read_tool_errors": read_tool_errors, "read_call_corrections": sorted(read_call_corrections)}
 
 
 def revalidate_saved_result(result, events):

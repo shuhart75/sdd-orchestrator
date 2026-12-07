@@ -8,6 +8,7 @@ import time
 import bootstrap
 from controller import Interrupted, read, save
 from general_plan import GeneralPlan, PermissionDenied
+import general_recovery
 from transport import missing_read_paths_only, plan_shell_refusal, run_session
 
 
@@ -63,6 +64,7 @@ def describe(operation, folder):
     plan = read(path) if path.is_file() else None
     if plan:
         plan.pop('step_journal', None)
+        plan.pop('final_review', None)
     resume_label = 'Продолжить с сохранённого шага' if plan and status in ('failed', 'stopped') else None
     return {'status': status, 'roles': roles, 'failure': failure, 'plan': plan, 'resume_label': resume_label}
 
@@ -124,7 +126,7 @@ def run(ui, brief, binding):
             instruction += ('\nИспользуй файловые инструменты чтения, поиска и просмотра каталогов. '
                             'Учитывай отсутствие файлов в вердикте. Если обязательный факт остался '
                             'неподтверждённым, сообщи об этом в предусмотренном формате ответа.')
-        result = run_attempt(role, instruction, mode, retry_plan=mode == 'plan')
+        result = run_attempt(role, instruction, mode, retry_plan=mode == 'plan' and role == 'planning')
         if result is not None:
             return result
         ui.notify('Повторяю чтение проекта после отказа GigaCode в режиме планирования.')
@@ -158,16 +160,16 @@ def run(ui, brief, binding):
             if answer.strip() and (result.get('ok') or
                                    (mode == 'plan' and missing_read_paths_only(result))):
                 outcome = 'finished'
-                return answer
+                return general_recovery.SessionReply(answer, general_recovery.receipt(role, log, result))
             if retry_plan and plan_shell_refusal(result):
                 return None
             message = failure_message(result.get('errors', []), bool(result.get('permission_denials')),
                                       terminal=result.get('terminal_result'), timed_out=result.get('timed_out'))
             with lock:
                 ui.write(failure={'role': role, 'message': message, 'session': log.name})
-            if result.get('permission_denials') or 'CLI reported denied permissions' in result.get('errors', []):
+            if role == 'planning' and result.get('permission_denials'):
                 raise PermissionDenied(message)
-            raise ValueError(message)
+            raise general_recovery.failure(role, mode, log, result, message)
         finally:
             with lock:
                 activity.pop(log.name, None)
