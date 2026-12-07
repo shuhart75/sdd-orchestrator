@@ -310,6 +310,27 @@ function standControls(stand, revision, ready) {
   return block;
 }
 
+function attachStepEvidence(step) {
+  const owner = {project,task};
+  const input = node('input');
+  input.type = 'file';
+  input.accept = '.json,.txt,.md,application/json,text/plain,text/markdown';
+  input.onchange = async () => {
+    const file = input.files[0];
+    if (!file) return;
+    try {
+      if (file.size > 256000) throw Error('Выберите текстовый отчёт размером до 256 КБ.');
+      const text = await file.text();
+      await api('/api/workspace',{...owner,action:'attach-general-evidence',step:step.id,name:file.name,text});
+      if (owner.project === project && owner.task === task) {
+        notice('Отчёт сохранён для проверки шага.');
+        await refresh();
+      }
+    } catch (error) { notice(error.message); }
+  };
+  input.click();
+}
+
 function drawDetail(container,d) {
   const sections = toolsBox();
   sections.classList.add('assignment-actions');
@@ -442,6 +463,10 @@ function drawDetail(container,d) {
           const details = node('details');
           details.append(node('summary','Критерий и результат'),node('p',step.check));
           if (step.result || step.candidate) details.append(node('p',step.result || step.candidate));
+          if (step.recovery_note) details.append(node('p',step.recovery_note));
+          if (step.attached_evidence) details.append(node('p','Отчёт для проверки · '+step.attached_evidence.name));
+          if (d.general.resume_label && step.status !== 'done')
+            details.append(button('Прикрепить отчёт к шагу',()=>attachStepEvidence(step)));
           row.append(details); stages.append(row);
         }
         panel.append(stages);

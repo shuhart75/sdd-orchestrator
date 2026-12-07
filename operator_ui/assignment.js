@@ -218,6 +218,11 @@ function showJournal(box, report, target, key) {
       journalStatuses[event.status] || event.status].filter(Boolean).join(' · ')));
     box.append(node('h3','История шага'),list);
   }
+  if (report.recoveries?.length) {
+    const recovery = assignmentDetails(box,'Восстановление шага');
+    for (const event of report.recoveries)
+      recovery.append(node('p',[journalTime(event.at),event.detail].filter(Boolean).join(' · ')));
+  }
   if (report.result) assignmentText(box,report.status === 'done' ? 'Принятый результат' : 'Результат на проверке',report.result);
   for (const item of report.resolved_errors || [])
     assignmentText(box,['Устранённая ошибка',journalTime(item.at)].filter(Boolean).join(' · '),item.detail);

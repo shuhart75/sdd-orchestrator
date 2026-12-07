@@ -415,6 +415,114 @@ class ProjectWorkspaceTests(unittest.TestCase):
             self.assertEqual(record['outcome'], 'finished')
             self.assertEqual(len(record['errors']), 2 if record['role'] == 'research' else 1)
 
+    def test_general_recovery_reuses_report_and_preserves_an_accepted_step(self):
+        from general_plan import FINAL
+        from operator_worker import perform
+        from transport import parse_events
+
+        task = self.new_task()
+        folder = self.workspace.server.actions.path(task)
+        steps = [
+            dict(id='a', title='Предусловия', mode='read', check='Сверить предусловия',
+                 depends_on=[], status='review', candidate='Предусловия проверены'),
+            dict(id='b', title='Подготовка', mode='write', check='Проверить подготовку',
+                 depends_on=[], status='done', result='Подготовка проверена'),
+            dict(id='c', title='Синхронизация', mode='write', check='Сверить итог синхронизации',
+                 depends_on=['a','b'], status='running'),
+        ]
+        save(folder/'general-plan.json', dict(steps=steps, sources=[], answers=[]))
+        save(folder/'state.json', dict(status='failed', general=True))
+        report = '{"status":"fully-synchronized","next_action":null}'
+        self.assertEqual(self.workspace.command(dict(action='attach-general-evidence',
+            project=self.project, task=task, step='c', name='sync-run-c.json', text=report)), {'saved':True})
+        calls = []
+
+        def session(cli, cwd, prompt, log, *, approval_mode, **kwargs):
+            self.assertEqual(approval_mode, 'plan')
+            if FINAL in prompt:
+                return {'ok':True,'text':'{"result":"Все шаги подтверждены"}'}
+            data = next(json.loads(line) for line in prompt.splitlines() if line.startswith('{"step":'))
+            key = data['step']['id']
+            calls.append(key)
+            self.assertEqual(read(folder/'general-plan.json')['steps'][1]['status'], 'done')
+            if calls == ['a']:
+                rows = [
+                    {'type':'assistant', 'message':{'content':[
+                        {'type':'tool_use','id':'search','name':'grep_search'}]}},
+                    {'type':'user', 'message':{'content':[
+                        {'type':'tool_result','tool_use_id':'search','is_error':True,
+                         'content':'ripgrep failed: regex parse error: look-around is not supported'}]}},
+                    {'type':'result','subtype':'success','is_error':False,'result':'{"accepted":true}'},
+                ]
+                log.mkdir(parents=True)
+                events = log/'stdout.jsonl'
+                events.write_text(''.join(json.dumps(row)+'\n' for row in rows), encoding='utf-8')
+                return {**parse_events(events), 'returncode':0}
+            if key == 'a':
+                self.assertIn('простым шаблоном', prompt)
+                self.assertEqual(data['step']['candidate'], 'Предусловия проверены')
+            elif 'Предыдущая попытка записи' in prompt:
+                self.assertEqual(data['saved_evidence'][0]['text'], report)
+                return {'ok':True,'text':'{"result":"Синхронизация уже выполнена"}'}
+            return {'ok':True,'text':'{"accepted":true}'}
+
+        with patch('bootstrap.find_cli', return_value='gigacode'), \
+                patch('general_assignment.run_session', side_effect=session):
+            self.assertEqual(perform(folder), 0, read(folder/'state.json'))
+        self.assertEqual(calls, ['a', 'a', 'c', 'c'])
+        saved = read(folder/'general-plan.json')['steps']
+        self.assertEqual([step['status'] for step in saved], ['done', 'done', 'done'])
+        self.assertEqual(len(saved[0]['recovery_history']), 1)
+        self.assertEqual(saved[0]['attempts'][0]['phase'], 'review')
+
+    def test_general_interrupted_write_reconciles_saved_command_stdout(self):
+        from operator_worker import perform
+        from transport import parse_events
+
+        task = self.new_task()
+        folder = self.workspace.server.actions.path(task)
+        report = '{"status":"fully-synchronized","next_action":null}'
+        writable = {'sources':[], 'steps':[dict(id='c',title='Синхронизация',mode='write',
+                                                depends_on=[],check='Подтвердить состояние репозиториев')]}
+        modes = []
+
+        def session(cli, cwd, prompt, log, *, approval_mode, **kwargs):
+            modes.append(approval_mode)
+            if 'Спланируй только' in prompt:
+                return {'ok':True,'text':json.dumps(writable)}
+            if approval_mode == 'auto-edit':
+                self.assertEqual(modes.count('auto-edit'), 1)
+                rows = [
+                    {'type':'assistant','message':{'content':[
+                        {'type':'tool_use','id':'sync','name':'run_shell_command'},
+                        {'type':'tool_use','id':'inspect','name':'run_shell_command'}]}},
+                    {'type':'user','message':{'content':[
+                        {'type':'tool_result','tool_use_id':'sync','is_error':False,'content':report},
+                        {'type':'tool_result','tool_use_id':'inspect','is_error':True,
+                         'content':'Shell security policy denied this command: inline Python is blocked.'}]}},
+                    {'type':'result','subtype':'success','permission_denials':[
+                        {'tool_use_id':'inspect','tool_name':'run_shell_command'}]},
+                ]
+                log.mkdir(parents=True)
+                events = log/'stdout.jsonl'
+                events.write_text(''.join(json.dumps(row)+'\n' for row in rows), encoding='utf-8')
+                return {**parse_events(events), 'returncode':0}
+            if 'Предыдущая попытка записи' in prompt:
+                data = next(json.loads(line) for line in prompt.splitlines() if line.startswith('{"step":'))
+                self.assertEqual(data['saved_evidence'][0]['text'], report)
+                return {'ok':True,'text':'{"result":"Синхронизация сверена по отчёту"}'}
+            if 'Проверь критерий шага' in prompt:
+                return {'ok':True,'text':'{"accepted":true}'}
+            return {'ok':True,'text':'{"result":"Все шаги подтверждены"}'}
+
+        with patch('bootstrap.find_cli', return_value='gigacode'), \
+                patch('general_assignment.run_session', side_effect=session):
+            self.assertEqual(perform(folder), 0, read(folder/'state.json'))
+        self.assertEqual(modes, ['plan', 'auto-edit', 'plan', 'plan', 'plan'])
+        step, = read(folder/'general-plan.json')['steps']
+        self.assertEqual(step['status'], 'done')
+        self.assertIn('command_evidence_sha256', step['attempts'][0])
+
     def test_general_failure_exposes_auditor_state_and_downloadable_diagnostics(self):
         import json
         from operator_worker import perform
