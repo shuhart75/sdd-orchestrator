@@ -28,6 +28,43 @@ def read_sections(path):
 
 
 class BundleTests(unittest.TestCase):
+    def test_general_export_includes_the_saved_brief_and_unanswered_question(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            description = 'Актуализируй текущие задачи по ближайшему релизу.\nПроверь критерии.'
+            fixtures.save(root/'request.json', {'intent': {'brief': {
+                'title': 'Ближайший релиз', 'description': description,
+                'constraints': 'Не менять статус без подтверждения. token=brief-test-secret',
+                'criteria': 'Перечислить задачи', 'references': 'План релиза',
+                'attachments': [{'text': 'PRIVATE ATTACHMENT'}],
+            }}})
+            question = dict(id='a'*32, kind='text',
+                            title='Нужен результат python3 scripts/trackerctl.py config-status.\n'
+                                  'Укажи stdout, код возврата и must_stop: false.\n'
+                                  'token=question-test-secret',
+                            options=[], created_at=42)
+            state = {'status': 'waiting', 'question': question}
+            fixtures.save(root/'state.json', state)
+            report = compact_diagnostics.collect_general(root, root/'diagnostics.txt')
+            sections = read_sections(report)
+            self.assertEqual(json.loads(sections['compact/assignment-brief.json']), {
+                'title': 'Ближайший релиз', 'description': description,
+                'constraints': 'Не менять статус без подтверждения. token=[REDACTED]',
+                'criteria': 'Перечислить задачи', 'references': 'План релиза',
+            })
+            self.assertEqual(json.loads(sections['compact/current-question.json']),
+                             {**question, 'title': question['title'].replace('question-test-secret', '[REDACTED]')})
+            report_text = report.read_text(encoding='utf-8')
+            for omitted in ('PRIVATE ATTACHMENT', 'brief-test-secret', 'question-test-secret'):
+                self.assertNotIn(omitted, report_text)
+
+            for receipt in ('reply-' + question['id'] + '.json', 'cancel.json'):
+                with self.subTest(receipt=receipt):
+                    fixtures.save(root/receipt, {'value': 'закрыт'})
+                    report = compact_diagnostics.collect_general(root, root/'diagnostics.txt')
+                    self.assertNotIn('compact/current-question.json', read_sections(report))
+                    (root/receipt).unlink()
+
     def test_integration_check_output_survives_large_state_and_unrelated_sessions(self):
         import os
         with tempfile.TemporaryDirectory() as directory:

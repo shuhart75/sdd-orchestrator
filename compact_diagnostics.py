@@ -655,6 +655,37 @@ def _redact_values(value, redact):
     return value
 
 
+def _add_general_assignment_context(out, state, redact):
+    from operator_templates import FIELDS
+
+    request_path = out.root/'request.json'
+    raw_request = out.read(request_path) if request_path.exists() else None
+    if raw_request is not None:
+        try:
+            request = json.loads(raw_request)
+        except (ValueError, RecursionError):
+            out.skip('run/request.json', 'malformed assignment request')
+        else:
+            intent = request.get('intent') if isinstance(request, dict) else None
+            brief = intent.get('brief') if isinstance(intent, dict) else None
+            if isinstance(brief, dict):
+                fields = {name: redact(brief[name])[0] for name in FIELDS if isinstance(brief.get(name), str)}
+                if fields:
+                    out.add('compact/assignment-brief.json', encoded(fields))
+
+    question = state.get('question')
+    if state.get('status') != 'waiting' or not isinstance(question, dict):
+        return
+    key = question.get('id')
+    if not isinstance(key, str) or not re.fullmatch(r'[a-f0-9]{32}', key):
+        return
+    if (out.root/('reply-' + key + '.json')).is_file() or (out.root/'cancel.json').is_file():
+        return
+    fields = {name: question[name] for name in ('id', 'kind', 'title', 'options', 'created_at')
+              if name in question}
+    out.add('compact/current-question.json', encoded(_redact_values(fields, redact)))
+
+
 def collect_general(root, destination):
     from general_assignment import ROLES, describe
     from prior_context import redact
@@ -662,6 +693,7 @@ def collect_general(root, destination):
     state = json.loads(out.read(root/'state.json') or '{}')
     status = describe(state, root)
     plan = status.pop('plan', None)
+    _add_general_assignment_context(out, state, redact)
     if plan:
         status['steps'] = [{'status':step['status'], 'mode':step['mode'], 'at':step.get('updated_at')}
                            for step in plan['steps']]
