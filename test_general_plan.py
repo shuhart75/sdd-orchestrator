@@ -2,10 +2,11 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from controller import Interrupted, read
 from general_plan import FINAL, GeneralPlan, validate_plan
+from general_recovery import SessionFailure, SessionReply
 from operator_worker import WebUI
 
 
@@ -57,6 +58,49 @@ class GeneralPlanTests(unittest.TestCase):
                 return '{"result":"commit verified"}'
             return '{"result":"done"}' if prompt.startswith(FINAL) else '{"accepted":true}'
         self.assertEqual(self.controller(session).run(),'done')
+
+    def test_external_checks_keep_the_poll_schedule_and_last_write_receipt(self):
+        session = Mock(return_value=SessionReply('{"pending":true}', {'session':'research'}))
+        controller = self.controller(session)
+        step, = validate_plan(proposal())
+        step.update(status='external', wait='Дождаться PR')
+        controller.state['steps'] = [step]
+        controller.record_attempt(step, 'write', {'session':'execution'})
+        with patch('general_plan.time.time', return_value=1000) as now:
+            for attempt in range(10):
+                now.return_value = 1000 + attempt * 120
+                controller.advance()
+                self.assertEqual(step['next_check'], now.return_value + 120)
+            with patch('general_plan.time.sleep'):
+                controller.advance()
+        self.assertEqual(session.call_count, 10)
+        self.assertEqual(step['status'], 'external')
+        self.assertEqual(step['wait'], 'Дождаться PR')
+        self.assertEqual([item['phase'] for item in step['attempts']], ['write'] + ['external'] * 7)
+
+    def test_external_retry_exhaustion_keeps_condition_for_operator_response(self):
+        error = SessionFailure('Поиск прервался', 'tool-errors', ['Сузь поиск'], {'session':'research'})
+        session = Mock(side_effect=[error, error, '{"ready":"PR 17 принят"}'])
+        controller = self.controller(session)
+        step, = validate_plan(proposal())
+        step.update(status='external', wait='Дождаться PR')
+        controller.state['steps'] = [step]
+        controller.advance()
+        self.assertEqual(step['status'], 'external')
+        controller.advance()
+        self.assertEqual(step['status'], 'question')
+        self.assertEqual(step['resume_phase'], 'external')
+        self.assertEqual(step['wait'], 'Дождаться PR')
+        self.assertEqual(session.call_count, 2)
+        self.ui.poll_answer = Mock(return_value='PR 17, журнал интеграции')
+        controller = self.controller(session)
+        controller.advance()
+        step, = controller.state['steps']
+        self.assertEqual(step['status'], 'external')
+        controller.advance()
+        self.assertIn('PR 17, журнал интеграции', session.call_args.args[1])
+        self.assertEqual(step['status'], 'reconcile')
+        self.assertEqual(step['evidence'], 'PR 17 принят')
 
     def test_a_required_approval_precedes_execution(self):
         events = []

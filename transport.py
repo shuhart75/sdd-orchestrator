@@ -106,21 +106,26 @@ def parse_events(path: Path, *, _legacy_denial_text=False) -> dict:
                     if item.get("is_error") is True:
                         error = f"Tool {tool_calls.get(tool_id, 'unknown')} ({tool_id}) returned an error"
                         errors.append(error)
-                        if (tool_calls.get(tool_id, '').lower() in {'grep_search', 'read_file', 'list_directory'}
+                        tool = tool_calls.get(tool_id, '').lower()
+                        if (tool in {'grep_search', 'read_file', 'list_directory'}
                                 and (('root_not_found' in body and 'check that the search path exists' in body)
                                      or body.startswith('file not found:')
                                      or body.startswith('error listing directory: enoent:'))):
                             missing_path_errors.append(error)
-                        if (tool_calls.get(tool_id, '').lower() in
-                                {'grep_search', 'read_file', 'list_directory', 'glob', 'read', 'grep'}
+                        if (tool in {'grep_search', 'read_file', 'list_directory', 'glob', 'read', 'grep'}
                                 and not denied and (error in missing_path_errors or not any(
                                     word in body for word in ('denied', 'blocked', 'permission', 'approval')))):
                             read_tool_errors.append(error)
-                            tool = tool_calls[tool_id].lower()
                             if tool in {'grep_search', 'grep'} and 'regex parse error' in body:
                                 read_call_corrections.add('search-pattern')
                             if tool == 'list_directory' and "required property 'path'" in body:
                                 read_call_corrections.add('directory-path')
+                        if (tool == 'grep_search' and not denied and body.startswith('found ')
+                                and re.search(r'\n\[search stopped early — partial result: \d+ matches? collected '
+                                              r'before the search timed out\. more matches may exist; narrow the '
+                                              r'search \(a more specific path, pattern, or glob filter\) to '
+                                              r'complete it\.\]\s*\Z', body)):
+                            read_call_corrections.add('partial-search-timeout')
                         if tool_calls.get(tool_id, '').lower() == 'run_shell_command' and plan_shell_blocked(body):
                             plan_shell_refusals.add(tool_id)
                         if (tool_calls.get(tool_id, '').lower() in {'bash', 'run_shell_command'}

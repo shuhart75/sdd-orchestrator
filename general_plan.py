@@ -38,6 +38,13 @@ RECONCILE = """Предыдущая попытка записи могла вы�
 выполнить, на основании какой проверки"} или {"question":"что нельзя установить и какое решение требуется"}.
 Если результат зависит от внешнего события, верни {"wait":"что ожидается и как проверить"}.
 Верни ровно один из этих исходов одним JSON-объектом."""
+EXTERNAL = """Только чтением проверь внешнее условие из step.wait и относится ли оно к текущему шагу.
+Начни с сохранённых материалов. Если нужно уточнение, прочитай конкретный источник.
+Частичные результаты поиска и отчёты других попыток не подтверждают наступление события.
+Верни {"ready":"доказательство того, что продолжение больше не зависит от внешнего события"}
+или {"pending":true}, если условие по-прежнему не выполнено. Если обязательный факт нельзя
+установить, верни {"question":"какой факт нужен для проверки и почему"}.
+Верни ровно один исход одним JSON-объектом."""
 FINAL = """Независимо проверь исходную постановку, правила проекта и доказательства всех шагов.
 Верни {"result":"итог для пользователя, что сделано и чем подтверждено"} только при достижении цели.
 Иначе верни {"step":"id шага, нуждающегося в доработке","correction":"что исправить и почему"}."""
@@ -200,6 +207,7 @@ class GeneralPlan:
                 step.pop('candidate', None)
                 step.pop('response_details', None)
                 step.pop('wait', None)
+                step.pop('next_check', None)
                 step.pop('question', None)
                 step.pop('decision', None)
         self.persist()
@@ -255,7 +263,13 @@ class GeneralPlan:
             return
         attempts = step.setdefault('attempts', [])
         attempts.append({**receipt, 'phase': phase, 'at': time.time()})
-        del attempts[:-8]
+        if len(attempts) > 8:
+            # Repeated read-only checks must not discard the latest write receipt and its report.
+            last_write = next((item for item in reversed(attempts) if item['phase'] == 'write'), None)
+            if last_write is attempts[0]:
+                del attempts[1]
+            else:
+                del attempts[0]
         self.persist()
 
     def recovering(self, step, phase, error):
@@ -369,29 +383,35 @@ class GeneralPlan:
                 step.get('recovery', {}).pop(phase, None)
                 if phase == 'reconcile':
                     step.pop('write_retry', None)
-                step['status'] = (phase if phase in ('review', 'reconcile') else
+                step['status'] = (phase if phase in ('review', 'reconcile', 'external') else
                                   'reconcile' if step['mode'] == 'write' else 'pending')
                 self.persist()
                 return
         for step in eligible:
             if step['status'] == 'external' and time.time() >= step.get('next_check',0):
-                reply = self.ask_model('research','Только проверь указанное внешнее событие. '
-                    'Если оно произошло, верни {"ready":"фактическое доказательство"}, иначе {"pending":true}.',
-                    self.data(step))
-                if string(reply.get('ready')):
-                    step.update(status='reconcile' if step['mode']=='write' else 'pending', evidence=reply['ready'])
-                    del step['wait']
-                elif reply.get('pending') is True:
-                    step['next_check'] = time.time()+120
-                else:
-                    raise ValueError('Не получен результат проверки внешнего события.')
-                step['updated_at'] = time.time()
-                self.persist()
+                self.complete_step(step, 'external',
+                                   lambda: self.request_step(step, 'external', 'research', EXTERNAL),
+                                   self.accept_external)
                 return
         if any(s['status'] in ('question','external') for s in eligible):
             time.sleep(.5)
             return
         raise ValueError('В плане нет доступного шага.')
+
+    def accept_external(self, step, verdict):
+        now = time.time()
+        actions = [key for key in ('ready', 'pending', 'question') if verdict.get(key) is not None]
+        if actions == ['ready'] and string(verdict['ready']):
+            step.update(status='reconcile' if step['mode'] == 'write' else 'pending', evidence=verdict['ready'])
+            step.pop('wait', None)
+            step.pop('next_check', None)
+        elif actions == ['pending'] and verdict['pending'] is True:
+            step['next_check'] = now + 120
+        elif actions == ['question'] and string(verdict['question']):
+            step.update(status='question', question=verdict['question'], resume_phase='external')
+        else:
+            raise ValueError('Не получен однозначный результат проверки внешнего события.')
+        step['updated_at'] = now
 
     def accept_review(self, step, verdict):
         if verdict == {'accepted':True}:
