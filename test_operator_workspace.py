@@ -475,6 +475,78 @@ class ProjectWorkspaceTests(unittest.TestCase):
         self.assertEqual(len(saved[0]['recovery_history']), 1)
         self.assertEqual(saved[0]['attempts'][0]['phase'], 'review')
 
+    def test_general_external_timeout_rechecks_saved_report_without_repeating_sync(self):
+        from general_plan import EXTERNAL, FINAL, RECONCILE
+        from operator_worker import perform
+        from transport import parse_events
+
+        task = self.new_task()
+        folder = self.workspace.server.actions.path(task)
+        first = dict(id='a', title='Предусловия', mode='read', check='Сверить предусловия',
+                     depends_on=[], status='done', result='Предусловия проверены')
+        second = dict(id='b', title='Подготовка', mode='write', check='Проверить подготовку',
+                      depends_on=['a'], status='done', result='Подготовка проверена')
+        sync = dict(id='c', title='Синхронизация', mode='write', check='Сверить итог синхронизации',
+                    depends_on=['b'], status='external', wait='Проверить, нужен ли отдельный PR')
+        save(folder/'general-plan.json', dict(steps=[first, second, sync], sources=[], answers=[]))
+        save(folder/'state.json', dict(status='failed', general=True))
+        report = '{"status":"fully-synchronized","all_repositories_synchronized":true,"next_action":null}'
+        self.assertEqual(self.workspace.command(dict(action='attach-general-evidence', project=self.project,
+            task=task, step='c', name='sync-run-c.json', text=report)), {'saved':True})
+
+        def session(cli, cwd, prompt, log, *, approval_mode, **kwargs):
+            self.assertEqual(approval_mode, 'plan')
+            self.assertEqual(read(folder/'general-plan.json')['steps'][:2], [first, second])
+            if FINAL in prompt:
+                return {'ok':True, 'text':'{"result":"Синхронизация подтверждена"}'}
+            data = next(json.loads(line) for line in prompt.splitlines() if line.startswith('{"step":'))
+            self.assertEqual(data['step']['id'], 'c')
+            self.assertEqual(data['saved_evidence'][0]['name'], 'sync-run-c.json')
+            self.assertEqual(data['saved_evidence'][0]['text'], report)
+            if EXTERNAL in prompt:
+                self.assertTrue(log.name.startswith('research-'))
+                self.assertEqual(data['step']['wait'], sync['wait'])
+                if data['step'].get('attempts'):
+                    self.assertIn('Прочитай конкретный отчёт или сузь поиск', prompt)
+                    self.assertEqual(data['step']['status'], 'external')
+                    self.assertNotIn('evidence', data['step'])
+                    return {'ok':True, 'text':'{"ready":"Отчёт текущего шага подтверждает next_action=null"}'}
+                body = ('Found 2 matches for pattern "next_action" in path ".workspace-state":\n---\n'
+                        'old.log:9: "next_action": "open PR"\nother.log:3: "next_action": null\n---\n'
+                        '[Search stopped early — partial result: 2 matches collected before the search timed out. '
+                        'More matches may exist; narrow the search (a more specific path, pattern, or glob filter) '
+                        'to complete it.]')
+                rows = [
+                    {'type':'assistant', 'message':{'content':[
+                        {'type':'tool_use', 'id':'search', 'name':'grep_search'}]}},
+                    {'type':'user', 'message':{'content':[
+                        {'type':'tool_result', 'tool_use_id':'search', 'is_error':True, 'content':body}]}},
+                    {'type':'result', 'subtype':'success', 'result':'{"ready":"Частичное совпадение"}'},
+                ]
+                log.mkdir(parents=True)
+                events = log/'stdout.jsonl'
+                events.write_text(''.join(json.dumps(row)+'\n' for row in rows), encoding='utf-8')
+                return {**parse_events(events), 'returncode':0}
+            self.assertTrue(log.name.startswith('review-'))
+            if RECONCILE in prompt:
+                self.assertEqual(data['step']['status'], 'reconcile')
+                self.assertIn('next_action=null', data['step']['evidence'])
+                return {'ok':True, 'text':'{"result":"Повтор команды не требуется"}'}
+            self.assertEqual(data['step']['candidate'], 'Повтор команды не требуется')
+            return {'ok':True, 'text':'{"accepted":true}'}
+
+        with patch('bootstrap.find_cli', return_value='gigacode'), \
+                patch('general_assignment.run_session', side_effect=session) as invoke:
+            self.assertEqual(perform(folder), 0, read(folder/'state.json'))
+        self.assertEqual(invoke.call_count, 5)
+        saved = read(folder/'general-plan.json')
+        self.assertEqual(saved['steps'][:2], [first, second])
+        self.assertEqual(saved['steps'][2]['status'], 'done')
+        self.assertEqual([item['phase'] for item in saved['steps'][2]['attempts']],
+                         ['external', 'external', 'reconcile', 'review'])
+        self.assertEqual(len(saved['steps'][2]['recovery_history']), 1)
+        self.assertEqual(read(folder/'state.json')['status'], 'succeeded')
+
     def test_general_interrupted_write_reconciles_saved_command_stdout(self):
         from operator_worker import perform
         from transport import parse_events

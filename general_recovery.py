@@ -53,6 +53,11 @@ def failure(role, mode, log, result, message):
                 instructions.append('Повтори поиск простым шаблоном без look-around или прочитай файл.')
             if 'directory-path' in corrections:
                 instructions.append('Для list_directory передай параметр path.')
+            if ('partial-search-timeout' in corrections and result.get('returncode') == 0
+                    and not (result.get('timed_out') or result.get('cancelled'))):
+                instructions.append('Поиск прервался и вернул частичные совпадения. Прочитай конкретный '
+                                    'отчёт или сузь поиск точным путём, шаблоном или фильтром файлов. '
+                                    'Подтверди, что найденный отчёт относится к проверяемой попытке.')
         if cause in ('timeout', 'context-limit', 'transport'):
             instructions.append('Используй сохранённые факты и повтори только незавершённое чтение.')
     return SessionFailure(message, cause, instructions, receipt(role, log, result))
