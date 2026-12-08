@@ -10,6 +10,7 @@ from controller import Interrupted, read, save
 from general_plan import GeneralPlan, PermissionDenied
 import general_recovery
 import general_workflows
+from project_checks import ProjectChecks
 from transport import missing_read_paths_only, plan_shell_refusal, run_session
 
 
@@ -78,7 +79,7 @@ class Cancellation:
         return self.path.is_file()
 
 
-def run(ui, brief, binding):
+def run(ui, brief, binding, *, check_registry=None):
     ui.write(general=True)
     cli = bootstrap.find_cli()
     if not cli:
@@ -191,7 +192,7 @@ def run(ui, brief, binding):
                         'errors': result.get('errors', []), 'permission_denials': result.get('permission_denials', [])})
 
 
-    plan = GeneralPlan(ui, session, cancel, binding)
+    plan = GeneralPlan(ui, session, cancel, binding, checks=ProjectChecks(check_registry, cwd))
     proposal = general_workflows.repository_sync(cwd, brief)
     if proposal:
         plan.use_registered_plan(proposal)

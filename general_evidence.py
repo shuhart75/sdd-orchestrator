@@ -14,6 +14,8 @@ MAX_CONTEXT = 18_000
 
 def step_binding(step):
     value = [step[key] for key in ('id', 'title', 'mode', 'check', 'depends_on')]
+    if 'operation' in step:
+        value.append(step['operation'])
     return hashlib.sha256(json.dumps(value, ensure_ascii=False).encode()).hexdigest()
 
 

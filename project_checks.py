@@ -1,0 +1,184 @@
+"""Fixed project checks registered by the local controller operator."""
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import urlsplit
+
+from controller import Blocked, Interrupted, read, save
+from platform_support import launch_process
+from transport import finish_process
+
+
+TRACKER = 'tracker.config-status'
+STAND = 'stand.readiness'
+TRACKER_FILES = ('trackerctl.py', 'tracker_workflow.py')
+MAX_OUTPUT = 32_768
+MODES = {TRACKER: 'write', STAND: 'read'}
+TITLES = {TRACKER: 'Проверить конфигурацию Tracker', STAND: 'Проверить готовность стенда'}
+CRITERIA = {
+    TRACKER: 'Фактический вывод config-status содержит must_stop=false и gaps=[], код выхода 0.',
+    STAND: 'Настроенный локальный адрес проверки готовности отвечает HTTP 200.',
+}
+
+
+def register(directory, project, *, tracker=False, stand_url=None):
+    project = project.expanduser().resolve(strict=True)
+    if not project.is_dir():
+        raise ValueError('Укажите папку проекта для штатных проверок.')
+    registry = {'project': str(project), 'checks': {}}
+    if tracker:
+        # Snapshot trusted, explicitly registered code before any model session runs.
+        # Isolate Python imports from the writable project and user site packages.
+        for name in TRACKER_FILES:
+            source = project/'scripts'/name
+            if source.resolve(strict=True) != source or not source.is_file():
+                raise ValueError('Недоступен штатный скрипт Tracker: ' + name)
+            (directory/name).write_bytes(source.read_bytes())
+        override = os.environ.get('ANALYST_HARNESS_STATE_ROOT')
+        root = Path(override).expanduser() if override else project/'.workspace-state'
+        if not root.is_absolute():
+            root = project/root
+        registry['checks'][TRACKER] = {'state_root': str(root.resolve())}
+    if stand_url:
+        url = urlsplit(stand_url)
+        if (url.scheme != 'http' or url.hostname not in ('127.0.0.1', '::1')
+                or not url.port or url.username is not None or url.password is not None
+                or not url.path or url.query or url.fragment):
+            raise ValueError('Для стенда укажите HTTP-адрес проверки на 127.0.0.1 или [::1] с явным портом.')
+        registry['checks'][STAND] = {'url': stand_url}
+    path = directory/'checks.json'
+    save(path, registry)
+    return path
+
+
+class ProjectChecks:
+    def __init__(self, registry, project):
+        self.registry = registry
+        self.project = project
+        value = read(registry) if registry else {}
+        self.checks = value.get('checks', {}) if value.get('project') == str(project) else {}
+
+    def available(self):
+        return [{'id': name, 'title': TITLES[name], 'mode': MODES[name]} for name in self.checks]
+
+    def require(self, name):
+        if name not in self.checks:
+            raise Blocked('Штатная проверка недоступна для этого проекта: ' + name)
+        return self.checks[name]
+
+    def fingerprint(self, name):
+        config = self.require(name)
+        key = hashlib.sha256(json.dumps([str(self.project), name, config], sort_keys=True).encode())
+        if name == TRACKER:
+            files = [self.registry.parent/file for file in TRACKER_FILES]
+            files.append(Path(config['state_root'])/'tracker-config.json')
+            for path in files:
+                try:
+                    with path.open('rb') as stream:
+                        file_digest = hashlib.sha256()
+                        for chunk in iter(lambda: stream.read(65536), b''):
+                            file_digest.update(chunk)
+                        key.update(file_digest.digest())
+                except FileNotFoundError:
+                    key.update(b'missing')
+        return key.hexdigest()
+
+    def run(self, name, cancel):
+        config = self.require(name)
+        if name == TRACKER:
+            return tracker_status(self.project, self.registry.parent/'trackerctl.py', config, cancel)
+        return stand_status(config['url'], cancel)
+
+
+def check_cancel(cancel):
+    if cancel.is_set():
+        raise Interrupted('Поручение остановлено.')
+
+
+def tracker_status(project, script, config, cancel):
+    # The launcher imports the registered sibling module from its private snapshot.
+    entry = 'import runpy, sys; sys.path.insert(0, sys.argv[1]); sys.argv = sys.argv[2:]; runpy.run_path(sys.argv[0], run_name="__main__")'
+    argv = [sys.executable, '-I', '-S', '-B', '-X', 'utf8', '-c', entry,
+            str(script.parent), str(script), 'config-status']
+    env = {**os.environ, 'ANALYST_HARNESS_STATE_ROOT': config['state_root']}
+    with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+        process, reason = None, None
+        limit = time.monotonic() + 15
+        try:
+            check_cancel(cancel)
+            process = launch_process(argv, cwd=project, stdin=subprocess.DEVNULL,
+                                     stdout=stdout, stderr=stderr, env=env)
+            while process.poll() is None:
+                check_cancel(cancel)
+                if time.monotonic() >= limit:
+                    reason = 'timeout'
+                    break
+                if any(os.fstat(file.fileno()).st_size > MAX_OUTPUT for file in (stdout, stderr)):
+                    reason = 'output-limit'
+                    break
+                time.sleep(.05)
+        except Interrupted:
+            reason = 'cancelled'
+        except OSError as exc:
+            reason = type(exc).__name__
+        finally:
+            if process is not None:
+                cleanup = finish_process(process)
+                if cleanup.get('preserved'):
+                    reason = 'cleanup-unconfirmed'
+        data = {'exit_code': process.returncode if process is not None else None}
+        for name, file in (('stdout', stdout), ('stderr', stderr)):
+            file.seek(0)
+            raw = file.read(MAX_OUTPUT + 1)
+            if len(raw) > MAX_OUTPUT:
+                reason = reason or 'output-limit'
+            data[name] = raw[:MAX_OUTPUT].decode('utf-8', 'replace')
+    if reason:
+        return {**data, 'status': 'error', 'reason': reason}
+    try:
+        report = json.loads(data['stdout'])
+    except (ValueError, RecursionError):
+        report = None
+    if isinstance(report, dict) and report.get('path') == str(Path(config['state_root'])/'tracker-config.json'):
+        if (data['exit_code'] == 0 and report.get('must_stop') is False and report.get('gaps') == []
+                and report.get('status') == 'tracker-config-ready' and report.get('allowed_next_action') == 'begin'):
+            return {**data, 'status': 'passed',
+                    'result': 'Tracker готов. config-status: EXIT=0, must_stop=false, gaps=[], следующий шаг begin.'}
+        question = report.get('next_question')
+        contract = report.get('response_contract')
+        if (data['exit_code'] == 3 and report.get('must_stop') is True and isinstance(question, str)
+                and 0 < len(question) <= 4000 and report.get('allowed_next_action') == 'ask-user'
+                and isinstance(contract, dict) and contract.get('type') == 'exact-single-question'
+                and contract.get('text') == question and contract.get('additional_text_forbidden') is True):
+            return {**data, 'status': 'needs-input', 'question': question}
+    return {**data, 'status': 'error', 'reason': 'config-status-contract'}
+
+
+def stand_status(url, cancel):
+    target = urlsplit(url)
+    probes = []
+    for delay in (0, .25, 1):
+        check_cancel(cancel)
+        if delay:
+            time.sleep(delay)
+        check_cancel(cancel)
+        connection = http.client.HTTPConnection(target.hostname, target.port, timeout=2)
+        try:
+            connection.request('GET', target.path)
+            with connection.getresponse() as response:
+                probes.append({'http_status': response.status, 'at': time.time()})
+                if response.status == 200:
+                    return {'status': 'passed', 'probes': probes,
+                            'result': f'Стенд ответил HTTP 200 на проверку {url}.'}
+        except (OSError, http.client.HTTPException) as exc:
+            probes.append({'error': type(exc).__name__, 'at': time.time()})
+        finally:
+            connection.close()
+    return {'status': 'needs-input', 'probes': probes,
+            'question': f'Стенд {url} не подтвердил готовность за три проверки. Сообщите, когда он будет доступен.'}
