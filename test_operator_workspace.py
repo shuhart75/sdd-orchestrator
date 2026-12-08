@@ -677,6 +677,8 @@ class ProjectWorkspaceTests(unittest.TestCase):
         report = self.workspace.server.actions.artifact(key)
         sections = read_sections(report)
         self.assertEqual(json.loads(sections['summary.json'])['run'], task)
+        self.assertEqual(json.loads(sections['compact/assignment-brief.json'])['description'], 'Подготовить документ')
+        self.assertNotIn('compact/current-question.json', sections)
         self.assertIn('git status', report.read_text(encoding='utf-8'))
         self.assertNotIn('fixture-secret', report.read_text(encoding='utf-8'))
         self.assertNotIn('PRIVATE PROMPT', report.read_text(encoding='utf-8'))
