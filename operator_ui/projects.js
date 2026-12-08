@@ -25,6 +25,12 @@ function node(tag,text,cls) {
   if (cls) el.className = cls;
   return el;
 }
+function disclosure(key, label) {
+  const details = node('details');
+  details.dataset.disclosure = key;
+  details.append(node('summary',label));
+  return details;
+}
 function button(label, callback, cls) {
   const b = node('button',label,cls);
   b.type = 'button';
@@ -203,13 +209,12 @@ function question(box, q, operation) {
 }
 function drawSignals(container, signals) {
   const titles = {attention:'Требует внимания', watching:'Контроллер разбирается', closed:'Закрыто'};
-  const archive = node('details');
-  archive.append(node('summary','Закрытые сигналы'));
+  const archive = disclosure('closed-signals','Закрытые сигналы');
   for (const signal of signals) {
     const box = node('section','',signal.status==='attention'?'panel focus wait':'panel');
     box.append(node('small',titles[signal.status]),node('h2',signal.title),node('p',signal.detail));
-    const history = node('details');
-    history.append(node('summary','История сигнала'));
+    const history = disclosure('signal:'+(signal.id ?? JSON.stringify([signal.kind,signal.title])),
+      'История сигнала');
     for (const item of signal.history) history.append(node('p',new Date(item.at*1000).toLocaleString()+' · '+item.detail));
     box.append(history);
     if (signal.status==='closed') archive.append(box);
@@ -426,8 +431,7 @@ function drawDetail(container,d) {
           node('small',(labels[t.status] || t.status) + acceptedAt));
         if (t.error && ['blocked', 'waiting-user'].includes(t.status)) row.append(node('p', t.error));
         if (t.resolved_errors?.length) {
-          const history = node('details');
-          history.append(node('summary','Устранённые ошибки'));
+          const history = disclosure('resolved:'+t.id,'Устранённые ошибки');
           for (const entry of t.resolved_errors) history.append(node('p', entry.message));
           row.append(history);
         }
@@ -454,14 +458,15 @@ function drawDetail(container,d) {
           question:'Нужен ответ',external:'Ожидание внешнего события',reconcile:'Проверка после прерывания',done:'Принято'};
         for (const step of plan.steps) {
           const row = node('li','',step.status);
+          row.dataset.scrollAnchor = 'step:'+step.id;
           const working = op.status === 'running' || op.status === 'waiting';
           const title = !working && step.status === 'running' ? 'Прервано' : states[step.status];
           row.append(button(step.title,()=>openAssignment('journal',step.id),'link'),node('small',title+' · '+(
             ['review','reconcile'].includes(step.status)?'Аудитор':step.mode==='read'?'Исследователь':'Исполнитель')));
           if (step.updated_at) row.append(node('small',chatDate.format(new Date(step.updated_at*1000))));
           if (step.wait || step.question) row.append(node('p',step.wait || step.question));
-          const details = node('details');
-          details.append(node('summary','Критерий и результат'),node('p',step.check));
+          const details = disclosure('step-details:'+step.id,'Критерий и результат');
+          details.append(node('p',step.check));
           if (step.result || step.candidate) details.append(node('p',step.result || step.candidate));
           if (step.recovery_note) details.append(node('p',step.recovery_note));
           if (step.attached_evidence) details.append(node('p','Отчёт для проверки · '+step.attached_evidence.name));
@@ -471,8 +476,8 @@ function drawDetail(container,d) {
         }
         panel.append(stages);
         if (plan.sources.length) {
-          const rules = node('details');
-          rules.append(node('summary','Использованные материалы'),node('p',plan.sources.join('\n'),'task-text'));
+          const rules = disclosure('plan-sources','Использованные материалы');
+          rules.append(node('p',plan.sources.join('\n'),'task-text'));
           panel.append(rules);
         }
       } else if (['queued','running'].includes(op.status)) {
@@ -516,13 +521,12 @@ function drawDetail(container,d) {
       node('small',reportDate(latest),'muted'));
     container.append(downloads);
     if (reports.length > 1) {
-      const history = node('details');
+      const history = disclosure('diagnostic-history','Предыдущие снимки ('+(reports.length-1)+')');
       const owner = task;
       history.open = diagnosticHistoryTask === owner;
       history.ontoggle = () => {
         if (history.isConnected && task === owner) diagnosticHistoryTask = history.open ? owner : null;
       };
-      history.append(node('summary','Предыдущие снимки ('+(reports.length-1)+')'));
       const list = toolsBox();
       for (const report of reports.slice(1)) list.append(artifactButton(report, reportDate(report)));
       history.append(list); container.append(history);
@@ -591,7 +595,8 @@ function message(who,text,stamp,key) {
 
 function drawChat(detail) {
   const stream=$('messages');
-  const pinned=stream.scrollHeight-stream.scrollTop-stream.clientHeight<12;
+  const top = stream.scrollTop;
+  const pinned=stream.scrollHeight-top-stream.clientHeight<12;
   const entries = [];
   function add(who,text,stamp,key) {
     const line = message(who,text,stamp,key);
@@ -642,7 +647,7 @@ function drawChat(detail) {
   }
   entries.sort((a,b)=>a.stamp-b.stamp);
   stream.replaceChildren(...entries.map(item=>item.line));
-  if (pinned) stream.scrollTop=stream.scrollHeight;
+  stream.scrollTop = pinned ? stream.scrollHeight : top;
 }
 function needsAttention(task) {
   return !task.archived && (task.status === 'waiting' || task.attention?.length > 0);
@@ -816,30 +821,53 @@ function drawTemplates(view) {
 }
 
 function render() {
+  const main = document.querySelector('main');
+  const view = $('view');
+  const top = main.scrollTop;
+  const bounds = main.getBoundingClientRect();
+  // Keep the visible step in place when a live message changes the height above it.
+  const anchor = top > 0 && [...view.querySelectorAll('[data-scroll-anchor]')].find(item => {
+    const rect = item.getBoundingClientRect();
+    return rect.bottom > bounds.top && rect.top < bounds.bottom;
+  });
+  const anchorTop = anchor && anchor.getBoundingClientRect().top;
+  const disclosures = new Map([...view.querySelectorAll('details[data-disclosure]')].map(
+    item => [item.dataset.disclosure, item.open]));
+  const focus = document.activeElement;
+  const focusedDisclosure = view.contains(focus) && focus.matches('details[data-disclosure] > summary')
+    ? focus.parentElement.dataset.disclosure : null;
+  const content = document.createDocumentFragment();
+
   const p = model.projects.find(item=>item.id===project), t = model.tasks.find(item=>item.id===task);
   const d = model.detail;
   drawProjects();
   $('breadcrumb').replaceChildren(t ? button('‹ '+p.name,()=>navigate(project),'link') : node('span','Рабочее пространство'));
-  const view=$('view');
-  view.replaceChildren(node('small',p ? (t ? 'Поручение · '+p.name : 'Проект · '+p.kind) : 'Проекты'),
+  content.append(node('small',p ? (t ? 'Поручение · '+p.name : 'Проект · '+p.kind) : 'Проекты'),
     node('h1',t?.name || p?.name || 'Ваши проекты',t ? 'assignment-title' : null));
-  if (p) view.append(node('p',p.source,t ? 'assignment-source muted' : 'muted'));
+  if (p) content.append(node('p',p.source,t ? 'assignment-source muted' : 'muted'));
   const list=model.tasks.filter(row=>row.project===project);
-  if (t && d) drawDetail(view,d);
+  if (t && d) drawDetail(content,d);
   else if (p) {
-    view.append(button('Удалить из списка',async()=>{
+    content.append(button('Удалить из списка',async()=>{
       if (window.confirm('Удалить проект «'+p.name+'» из списка? Папка и сохранённые поручения останутся на диске.'))
         await command('delete-project');
     },'link'));
-    drawTemplates(view);
+    drawTemplates(content);
     const waiting=list.filter(needsAttention);
     if (waiting.length) {
       const attention=node('section','','panel focus wait');
       attention.append(node('h2','Требует внимания'));
       for (const row of waiting) attention.append(button(row.name,()=>navigate(project,row.id)));
-      view.append(attention);
+      content.append(attention);
     }
-  } else view.append(button('Создать проект',()=>$('creator').showModal(),'primary'));
+  } else content.append(button('Создать проект',()=>$('creator').showModal(),'primary'));
+  let replacementSummary;
+  for (const details of content.querySelectorAll('details[data-disclosure]')) {
+    const key = details.dataset.disclosure;
+    details.open = disclosures.get(key) ?? details.open;
+    if (key === focusedDisclosure) replacementSummary = details.querySelector('summary');
+  }
+  view.replaceChildren(content);
   updateDiagnosticButton(t ? d : null);
   const assignments = $('assignments');
   assignments.hidden = !p || !!t;
@@ -881,6 +909,14 @@ function render() {
   const followup = d?.operations?.some(op=>op.id === task && op.general && op.status === 'succeeded');
   $('entry').placeholder = pendingAnswer ? 'Введите ответ и нажмите Enter' : followup ? 'Продолжите работу с этим результатом' : t ? 'Спросите о ходе работы или уточните задачу' : 'Опишите поручение или задайте вопрос';
   drawChat(d);
+  const replacementAnchor = anchor && [...view.querySelectorAll('[data-scroll-anchor]')].find(
+    item => item.dataset.scrollAnchor === anchor.dataset.scrollAnchor);
+  if (replacementAnchor) {
+    main.scrollTop += replacementAnchor.getBoundingClientRect().top - anchorTop;
+  } else {
+    main.scrollTop = top;
+  }
+  replacementSummary?.focus({preventScroll:true});
 }
 $('entry').oninput=()=>sessionStorage.setItem(draftKey(),$('entry').value);
 $('entry').onkeydown=event=>{
