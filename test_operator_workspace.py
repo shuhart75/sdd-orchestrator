@@ -764,6 +764,29 @@ class ProjectWorkspaceTests(unittest.TestCase):
         reopened.command({**command, 'action':'restore-task'})
         self.assertFalse(reopened.view(None)['tasks'][0]['archived'])
 
+    def test_completion_notification_is_sent_once_without_replaying_old_results(self):
+        import time
+
+        old, active = self.new_task(), self.new_task()
+        actions = self.workspace.server.actions
+        save(actions.path(old)/'state.json', dict(status='succeeded', general=True, result='Прежний итог',
+                                                 updated_at=self.workspace.monitor.started_at - 60))
+        save(actions.path(active)/'state.json', dict(status='running', general=True))
+        with patch('desktop_notifications.deliver') as deliver:
+            self.workspace.monitor.scan()
+            deliver.assert_not_called()
+            stamp = time.time()
+            save(actions.path(active)/'state.json', dict(status='succeeded', general=True, result='Новый итог',
+                                                         updated_at=stamp))
+            self.workspace.monitor.scan()
+            self.workspace.monitor.scan()
+            restarted = Workspace(self.workspace.server, self.root/'control')
+            restarted.monitor.scan()
+            deliver.assert_called_once_with(body='Поручение завершено: Подготовить документ')
+        view = restarted.view(active, self.project)
+        row = next(row for row in view['tasks'] if row['id'] == active)
+        self.assertEqual(row['completed_at'], stamp)
+
     def test_legacy_run_progress_and_ready_base(self):
         config = self.root/'runs'/'old'/'config.json'
         save(config,{'source':str(self.source),'requirements_sha256':'pinned'})
@@ -775,12 +798,15 @@ class ProjectWorkspaceTests(unittest.TestCase):
                                                      config=str(config),status='running')]
         detail = self.workspace.view(key,self.project)
         self.assertEqual(detail['tasks'][0]['accepted'],1)
+        self.assertIsNone(detail['tasks'][0]['completed_at'])
         self.assertFalse(detail['detail']['run']['ready'])
         with self.assertRaises(ValueError):
             self.workspace.command(dict(action='new',id=uuid.uuid4().hex,project=self.project,base=key,text='Дальше'))
         save(config.parent/'state.json',{**state,'status':'complete','integration':{'status':'done'}})
         save(config.parent/'readiness.json',{'required_complete':True})
-        self.assertTrue(self.workspace.view(key,self.project)['detail']['run']['ready'])
+        detail = self.workspace.view(key,self.project)
+        self.assertTrue(detail['detail']['run']['ready'])
+        self.assertIsNotNone(detail['tasks'][0]['completed_at'])
 
     def test_chat_is_receipted_scoped_and_never_executes_the_agent_proposal(self):
         key = uuid.uuid4().hex

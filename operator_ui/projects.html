@@ -32,6 +32,7 @@
   <div class="tools"><button id="sendEntry" class="primary" value="chat">Отправить</button><button id="direct" value="new">Создать поручение</button></div>
 </form></section>
 </div>
+<div id="completionNotices" class="completion-notices" aria-live="polite"></div>
 <dialog id="creator"><form id="projectForm"><h2>Новый проект</h2>
 <label for="name">Название</label><input id="name" required maxlength="100">
 <label for="kind">Тип проекта</label><select id="kind"><option>Разработка</option><option>Общий</option></select>
@@ -60,5 +61,6 @@
 <p id="templateError" role="alert"></p>
 <div class="tools"><button class="primary" id="templateSubmit"></button></div>
 </form></dialog>
+<script src="/vendor/marked.js"></script><script src="/markdown.js"></script>
 <script src="/assignment.js"></script><script src="/projects.js"></script>
 </html>
