@@ -11,12 +11,14 @@ let model, generation = 0, polling = false, busy = false, rendered = '', folder 
 const labels = {waiting:'Нужен ответ', queued:'В очереди', running:'В работе', initialized:'Подготовка',
   planning:'Планирование', blocked:'Заблокировано', failed:'Ошибка', interrupted:'Остановлено',
   stopped:'Остановлено', complete:'Завершено', pending:'Ожидает', done:'Принято',
-  accepted:'Проверено, ожидает интеграции', succeeded:'Операция завершена'};
+  accepted:'Проверено, ожидает интеграции', succeeded:'Завершено'};
 let diagnosticHistoryTask = null;
 let replyingTo = null;
 const diagnosticTransfers = new Set();
 const questionSubmissions = new Map();
 const expandedMessages = new Set();
+const observedTasks = new Map();
+let lastTaskSample = null;
 const actionNames = {new:'Создать поручение', message:'Передать уточнение', stop:'Остановить', resume:'Продолжить',
   preview:'Запустить стенд', export:'Экспортировать результат'};
 const uuid = () => crypto.randomUUID().replaceAll('-','');
@@ -100,6 +102,7 @@ async function refresh() {
     if (task) query.set('task',task);
     const data = await api('/api/workspace?' + query);
     if (scope !== generation) return;
+    observeTaskCompletions(data.tasks);
     if (!project && data.projects.length) {
       const preferred = data.tasks.find(t => t.id === data.selected);
       return navigate(preferred?.project || data.projects[0].id, preferred?.id);
@@ -154,10 +157,41 @@ function focusChat(id) {
   target?.focus({preventScroll:true});
   target?.scrollIntoView({block:'nearest'});
 }
+function goToResult() {
+  if ($('assignment-result')) focusChat('assignment-result');
+  else {
+    toggleChat(false);
+    if (model?.detail?.run) return openAssignment('results');
+    $('assignment-complete')?.scrollIntoView({block:'nearest'});
+  }
+}
+function observeTaskCompletions(tasks) {
+  const notices = $('completionNotices');
+  for (const row of tasks) {
+    const completed = Boolean(row.completed_at);
+    const before = observedTasks.get(row.id);
+    observedTasks.set(row.id, completed);
+    if (!completed || row.archived || lastTaskSample == null || before ||
+        (before === undefined && row.completed_at < lastTaskSample)) continue;
+    const entry = node('div',null,'completion-notice');
+    entry.append(node('strong','Поручение завершено'),node('p',row.name));
+    const actions = toolsBox();
+    actions.append(button('К итогу',async()=>{
+      if (project !== row.project || task !== row.id) await navigate(row.project,row.id);
+      await goToResult();
+      entry.remove();
+    },'link'),button('Закрыть',()=>entry.remove(),'link'));
+    entry.append(actions);
+    notices.append(entry);
+  }
+  lastTaskSample = Date.now()/1000;
+}
 function toolsBox() { return node('div','','tools'); }
 function taskCard(t) {
   const row = button('',()=>navigate(t.project,t.id),'task');
-  row.append(node('strong',t.name),node('span',labels[t.status] || t.status,'pill' + (t.status === 'waiting' ? ' wait' : '')));
+  const status = t.completed_at ? 'Завершено' : labels[t.status] || t.status;
+  const style = t.completed_at ? ' done' : t.status === 'waiting' ? ' wait' : '';
+  row.append(node('strong',t.name),node('span',status,'pill' + style));
   if (t.attention?.length) row.append(node('span','Требует внимания · '+t.attention[0],'step-count'));
   if (t.total) row.append(node('small','Принято задач: ' + t.accepted + ' из ' + t.total,'step-count'));
   return row;
@@ -327,9 +361,17 @@ function attachStepEvidence(step) {
   input.click();
 }
 
-function drawDetail(container,d,questions,waits) {
+function drawDetail(container,d,questions,waits,completedAt) {
   let materials;
-  drawConversationStatus(container,questions,waits);
+  if (completedAt) {
+    const result = node('section',null,'assignment-complete');
+    result.id = 'assignment-complete';
+    result.append(node('h2','✓ Поручение завершено'),node('small',chatDate.format(new Date(completedAt*1000))));
+    if (d.general && d.operations.some(op=>op.id === task && op.result))
+      result.append(button('К итогу в чате',goToResult,'link'));
+    else result.append(button('Открыть результат',()=>openAssignment('results'),'link'));
+    container.append(result);
+  } else drawConversationStatus(container,questions,waits);
   const sections = toolsBox();
   sections.classList.add('assignment-actions');
   sections.append(button('Постановка задачи',()=>openAssignment('brief')));
@@ -346,8 +388,8 @@ function drawDetail(container,d,questions,waits) {
   if (!d.general && latest && latest.action !== 'diagnostics' && (latest.error || latest.notice))
     container.append(node('p',latest.error || latest.notice,'panel'));
   if (d.run) {
-    const box = node('section','','panel focus');
-    box.append(node('h2', d.run.ready ? 'Результат готов' : (d.runtime.active ? d.summary : 'Контроллер остановлен')));
+    const box = node('section','','panel assignment-plan');
+    box.append(node('h2', d.run.ready ? 'Этапы поручения' : (d.runtime.active ? d.summary : 'Контроллер остановлен')));
     const steps = node('ol','','steps');
     for (const stage of d.stages) {
       const li = node('li',null,
@@ -424,17 +466,18 @@ function drawDetail(container,d,questions,waits) {
   } else {
     const op=d.operations.find(op=>op.action==='new');
     if (d.general && op) {
-      const panel = node('section','','panel focus');
+      const panel = node('section','','panel assignment-plan');
       const phases = {planning:'Читаю правила и составляю план',execution:'Выполнение поручения',research:'Параллельное исследование',review:'Проверка аудитором'};
       const names = {planning:'Планировщик',execution:'Исполнитель',research:'Исследование',decision:'Аудитор уточнений',review:'Аудитор результата'};
       const statuses = {running:'работает',finished:'сеанс завершён',succeeded:'результат принят',
         failed:'ошибка',stopped:'остановлен',started:'сеанс запускался'};
-      panel.append(node('h2',op.status==='succeeded'?'Результат поручения':
+      panel.append(node('h2',op.status==='succeeded'?'План поручения':
         op.status==='running'?(phases[op.phase] || labels.running):labels[op.status]));
       const plan = d.general.plan;
       if (plan?.steps.length) {
         const progress = plan.steps.filter(s=>s.status==='done').length;
-        panel.append(node('h3','План поручения'),node('p','Принято шагов: '+progress+' из '+plan.steps.length));
+        if (op.status !== 'succeeded') panel.append(node('h3','План поручения'));
+        panel.append(node('p','Принято шагов: '+progress+' из '+plan.steps.length));
         const stages = node('ol','','general-steps');
         const states = {pending:'В очереди',running:'Выполняется',review:'Проверка результата',
           question:'Нужен ответ',external:'Ожидание внешнего события',reconcile:'Проверка после прерывания',done:'Принято'};
@@ -474,7 +517,6 @@ function drawDetail(container,d,questions,waits) {
         if ((!plan?.steps.length && state) || (role === 'review' && !plan?.steps.length))
           panel.append(node('p',names[role]+' · '+(statuses[state?.status] || 'ещё не запускался')));
       }
-      if (op.result) panel.append(node('p',op.result,'task-text'));
       for (const item of op.activity || []) panel.append(node('small',
         (names[item.role] || item.role)+' · ответов инструментов '+item.results+' из '+item.calls+
         ' · '+Math.floor(item.elapsed)+' с','step-count'));
@@ -541,7 +583,7 @@ async function downloadArtifact(op) {
 const chatDate = new Intl.DateTimeFormat('ru-RU', {
   day:'2-digit', month:'2-digit', year:'numeric', hour:'2-digit', minute:'2-digit',
 });
-function message(who,text,stamp,key) {
+function message(who,text,stamp,key,{full=false}={}) {
   const line=node('div','','message' + (who==='Вы'?' mine':''));
   const header = node('small',who);
   const date = Number.isFinite(stamp) ? new Date(stamp*1000) : null;
@@ -554,9 +596,10 @@ function message(who,text,stamp,key) {
   }
   line.append(header);
   const preview = text.split('\n').slice(0,4).join('\n').slice(0,320);
-  const body = node('span',text);
+  const body = node('div',null,'message-body');
+  const show = value => body.replaceChildren(markdownContent(value));
   line.append(body);
-  if (preview.length < text.length) {
+  if (!full && preview.length < text.length) {
     const id = JSON.stringify([project,task,key]);
     const toggle = button('',()=>{
       if (expandedMessages.has(id)) expandedMessages.delete(id);
@@ -566,17 +609,17 @@ function message(who,text,stamp,key) {
     toggle.dataset.chatFocus = 'message:'+key;
     function display() {
       const open = expandedMessages.has(id);
-      body.textContent = open ? text : preview.trimEnd() + '…';
+      show(open ? text : preview.trimEnd() + '…');
       toggle.textContent = open ? 'Свернуть' : 'Показать полностью';
       toggle.setAttribute('aria-expanded',String(open));
     }
     display();
     line.append(toggle);
-  }
+  } else show(text);
   return line;
 }
 
-function drawChat(detail, questions, waits) {
+function drawChat(detail, questions, waits, completedAt) {
   const stream=$('messages');
   const top = stream.scrollTop;
   const pinned=stream.scrollHeight-top-stream.clientHeight<12;
@@ -616,6 +659,15 @@ function drawChat(detail, questions, waits) {
     if (extra.text && extra.text !== result.reply && extra.text !== turn.text)
       reply.append(message('Предложенный текст',extra.text,turn.replied_at,'proposal:'+turn.id));
     reply.append(button(actionNames[result.action],()=>command(result.action,extra,turn.action_id)));
+  }
+  const result = detail?.general && detail.operations.find(op=>op.id === task && op.result)?.result;
+  if (result && completedAt) {
+    const line = message('Итог поручения',result,completedAt,'assignment-result',{full:true});
+    line.id = 'assignment-result';
+    line.tabIndex = -1;
+    line.dataset.chatFocus = line.id;
+    line.classList.add('chat-result');
+    entries.push({line, stamp:completedAt});
   }
   entries.sort((a,b)=>a.stamp-b.stamp);
   const active = [];
@@ -865,6 +917,7 @@ function render() {
 
   const p = model.projects.find(item=>item.id===project), t = model.tasks.find(item=>item.id===task);
   const d = model.detail;
+  const completedAt = t?.completed_at;
   const questions = pendingQuestions(d);
   const waits = externalWaits(d);
   drawProjects();
@@ -873,7 +926,7 @@ function render() {
     node('h1',t?.name || p?.name || 'Ваши проекты',t ? 'assignment-title' : null));
   if (p) content.append(node('p',p.source,t ? 'assignment-source muted' : 'muted'));
   const list=model.tasks.filter(row=>row.project===project);
-  if (t && d) drawDetail(content,d,questions,waits);
+  if (t && d) drawDetail(content,d,questions,waits,completedAt);
   else if (p) {
     content.append(button('Удалить из списка',async()=>{
       if (window.confirm('Удалить проект «'+p.name+'» из списка? Папка и сохранённые поручения останутся на диске.'))
@@ -925,7 +978,7 @@ function render() {
   $('base').dataset.project = baseScope;
   $('advanced').href = d?.run_key ? '/operator?run=' + d.run_key : '/operator';
   renderComposer(questions);
-  drawChat(d,questions,waits);
+  drawChat(d,questions,waits,completedAt);
   const replacementAnchor = anchor && [...view.querySelectorAll('[data-scroll-anchor]')].find(
     item => item.dataset.scrollAnchor === anchor.dataset.scrollAnchor);
   if (replacementAnchor) {

@@ -392,12 +392,13 @@ class Workspace:
             stamp = max(stamp, activity.get((t['project'], t['id']), 0))
             if root:
                 stamp = max(stamp, (root/'state.json').stat().st_mtime)
+            completed_at = self.completed_at(t, root=root, state=state)
             owner = projects[t['project']]
             owner['last_activity'] = max(owner['last_activity'], stamp)
             rows.append(dict(archived=t['id'] in archived.get(t['project'], {}), last_activity=stamp,
                              attention=attention,id=t['id'], project=t['project'], name=t['name'], status=status,
                              accepted=accepted, total=len(progress), parent=t.get('parent'),
-                             ready=self.ready(root,state) if root else False))
+                             completed_at=completed_at, ready=bool(root and completed_at)))
         chats = []
         receipts = {op['id']: op for op in operations}
         current = detail or {}
@@ -439,6 +440,18 @@ class Workspace:
         path = root/'readiness.json'
         return (state.get('status') == 'complete' and path.is_file() and read(path).get('required_complete') is True
                 and not any(item['status'] == 'queued' for item in operator_dialogue.view(root,state)))
+
+    def completed_at(self, task, *, root=None, state=None):
+        if task['config']:
+            root = root or Path(task['config']).parent
+            state = state if state is not None else read(root/'state.json')
+            if self.ready(root, state):
+                return (root/'readiness.json').stat().st_mtime
+            return None
+        creation = next((op for op in task['operations'] if op['id'] == task['id']), {})
+        if creation.get('general') and creation['status'] == 'succeeded':
+            return creation.get('updated_at') or creation.get('created_at')
+        return None
 
     def command(self, value):
         if not isinstance(value, dict):

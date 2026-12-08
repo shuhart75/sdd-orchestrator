@@ -125,6 +125,7 @@ class Monitor:
         self.directory = workspace.projects_file.parent/'assignment-signals'
         self.directory.mkdir(mode=0o700, exist_ok=True)
         self.stop = threading.Event()
+        self.started_at = time.time()
         self.thread = threading.Thread(target=self.run, name='assignment-observer', daemon=True)
         self.cache = {}
 
@@ -245,6 +246,9 @@ class Monitor:
                 _, tasks = self.workspace.catalog(ops)
                 path = self.directory/'monitor-status.json'
                 status = read(path) if path.exists() else {}
+                archive = self.workspace.archive_file
+                archived = read(archive) if archive.exists() else {}
+                completions = []
                 for task in tasks.values():
                     if self.stop.is_set():
                         break
@@ -252,11 +256,22 @@ class Monitor:
                         previous = status.get(task['id'],{})
                         diagnostics = observer_diagnostics.latest(task,self,previous.get('diagnostics',{}))
                         self.update(task, diagnostics)
-                        status[task['id']] = dict(checked_at=time.time(), diagnostics=diagnostics)
+                        completed_at = self.workspace.completed_at(task)
+                        last_completion = previous.get('completed_at')
+                        observed_after = previous.get('checked_at', self.started_at)
+                        is_archived = task['id'] in archived.get(task['project'], {})
+                        if completed_at and not last_completion and not is_archived and completed_at >= observed_after:
+                            completions.append(task['name'])
+                        status[task['id']] = dict(checked_at=time.time(), diagnostics=diagnostics,
+                                                  completed_at=completed_at or last_completion)
                     except (OSError,ValueError,KeyError,TypeError):
                         status.setdefault(task['id'],{})['failed_at'] = time.time()
                         logging.getLogger(__name__).exception('Assignment observation unavailable for %s', task['id'])
                 save(path,status)
+                if completions:
+                    from desktop_notifications import deliver
+                    for name in completions:
+                        deliver(body='Поручение завершено: ' + name)
         except BlockingIOError:
             pass  # A second local web server already owns this observation pass.
 
