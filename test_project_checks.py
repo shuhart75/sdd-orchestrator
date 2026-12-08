@@ -113,7 +113,7 @@ class RegisteredProjectChecksTests(unittest.TestCase):
                          [503, 200])
         sections = read_sections(collect_general(self.folder, self.folder/'diagnostics.txt'))
         report = json.loads(sections['compact/registered-checks/' + tracker['check_attempt'] + '.json'])
-        self.assertEqual(report['stderr'], 'token=[REDACTED]\n')
+        self.assertEqual(report['stderr'].splitlines(), ['token=[REDACTED]'])
 
         # There is a durable result, but the worker exited before advancing the step.
         tracker.update(status='running')
