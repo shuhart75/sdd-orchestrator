@@ -367,7 +367,7 @@ class Workspace:
             for identity, item in records.items():
                 if item['status'] != 'closed' and superseded_signal(identity, item, diagnostic, started):
                     item = {**item, 'status': 'closed', 'detail': history_reason(item)}
-                signals.append(item)
+                signals.append({**item, 'id': identity})
             signals.sort(key=lambda item:item['updated_at'], reverse=True)
             if selected == t['id']:
                 detail['signals'] = signals
