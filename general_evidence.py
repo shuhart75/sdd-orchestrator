@@ -57,6 +57,11 @@ def report_context(content):
         value = None
     if isinstance(value, dict):
         scalars = {key:item for key, item in value.items() if not isinstance(item, (dict, list))}
+        exchange = value.get('analytics_exchange')
+        if isinstance(exchange, dict) and isinstance(exchange.get('source_merge'), dict):
+            merge = exchange['source_merge']
+            scalars['analytics_exchange'] = {'source_merge': {key: merge[key]
+                for key in ('status', 'incoming', 'after') if isinstance(merge.get(key), str)}}
         return redact(json.dumps(scalars, ensure_ascii=False))[0][:MAX_CONTEXT]
     return redact(content)[0][:MAX_CONTEXT]
 
@@ -83,12 +88,13 @@ def attached_report(folder, step):
 
 def capture_command_reports(log):
     """Keep JSON actually returned by an executed shell tool as evidence."""
+    from general_workflows import CODA_COMMANDS
     from transport import _text
 
     path = log/'stdout.jsonl'
     if not path.is_file() or path.is_symlink():
         return None
-    shell_calls, reports = set(), []
+    shell_calls, reports = {}, []
     with path.open(encoding='utf-8-sig', errors='replace') as stream:
         for line in stream:
             try:
@@ -102,12 +108,18 @@ def capture_command_reports(log):
                     continue
                 if part.get('type') == 'tool_use' and part.get('name') in ('bash', 'run_shell_command'):
                     if isinstance(part.get('id'), str):
-                        shell_calls.add(part['id'])
-                if (part.get('type') != 'tool_result' or part.get('is_error') is True
-                        or not isinstance(part.get('tool_use_id'), str)
+                        arguments = part.get('input')
+                        command = arguments.get('command') if isinstance(arguments, dict) else None
+                        directory = arguments.get('dir_path') if isinstance(arguments, dict) else None
+                        shell_calls[part['id']] = (command if command in CODA_COMMANDS.values()
+                                                   and directory in (None, '', '.') else None)
+                if (part.get('type') != 'tool_result' or not isinstance(part.get('tool_use_id'), str)
                         or part['tool_use_id'] not in shell_calls):
                     continue
-                raw = _text(part.get('content')).strip()
+                command = shell_calls[part['tool_use_id']]
+                if part.get('is_error') is True and not command:
+                    continue
+                raw = _text(part.get('content')).replace('\r\n', '\n').strip()
                 if not raw.startswith('{'):
                     _, separator, raw = raw.partition('Output:\n')
                     if not separator:
@@ -119,11 +131,25 @@ def capture_command_reports(log):
                     report, end = json.JSONDecoder().raw_decode(raw)
                 except (ValueError, RecursionError):
                     continue
-                if isinstance(report, dict) and (not raw[end:].strip() or
-                        re.fullmatch(r'\s*Exit Code: 0\s*', raw[end:])):
-                    reports.append({'tool_call':part['tool_use_id'], 'text':report_context(raw[:end]),
-                                    'shortened':end > MAX_CONTEXT})
-                    del reports[:-1]
+                footer = raw[end:].strip()
+                code = None
+                if footer:
+                    match = re.fullmatch(r'(?:Error: [^\n]*\n)?Exit Code: (\d{1,3})'
+                                         r'(?:\nSignal: \(none\))?(?:\nProcess Group PGID: \d+)?', footer)
+                    if match is None:
+                        continue
+                    code = int(match[1])
+                if (part.get('is_error') is True and not code) or (not command and code not in (None, 0)):
+                    continue
+                if isinstance(report, dict):
+                    item = {'tool_call':part['tool_use_id'], 'text':report_context(raw[:end]),
+                            'shortened':end > MAX_CONTEXT}
+                    if command:
+                        item['command'] = command
+                    if code is not None:
+                        item['exit_code'] = code
+                    reports = [entry for entry in reports if entry.get('command') != command]
+                    reports.append(item)
     if not reports:
         return None
     target = log/'command-evidence.json'
@@ -131,7 +157,7 @@ def capture_command_reports(log):
     return file_digest(target)
 
 
-def for_step(folder, step):
+def for_step(folder, step, *, command=None):
     from general_recovery import session_name
 
     evidence = attached_report(folder, step)
@@ -144,4 +170,6 @@ def for_step(folder, step):
         raise ValueError('Отчёт предыдущей команды недоступен.')
     if file_digest(path) != attempt['command_evidence_sha256']:
         raise ValueError('Отчёт предыдущей команды отличается от сохранённого.')
-    return evidence + [dict(source='вывод команды', session=attempt['session'], **report) for report in read(path)]
+    reports = read(path)
+    selected = [report for report in reports if report.get('command') == command] if command else reports[-1:]
+    return evidence + [dict(source='вывод команды', session=attempt['session'], **report) for report in selected]

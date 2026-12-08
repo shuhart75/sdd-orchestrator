@@ -9,6 +9,7 @@ import bootstrap
 from controller import Interrupted, read, save
 from general_plan import GeneralPlan, PermissionDenied
 import general_recovery
+import general_workflows
 from transport import missing_read_paths_only, plan_shell_refusal, run_session
 
 
@@ -114,6 +115,11 @@ def run(ui, brief, binding):
     role_sessions = {}
 
     def session(role, instruction, mode):
+        if mode == 'plan':
+            instruction += ('\nЧитай через зарегистрированные файловые инструменты. Отсутствие файла, '
+                            'который создаётся только при активном импорте, слиянии или блокировке, '
+                            'может быть нормальным состоянием. Уточни его назначение по правилам проекта. '
+                            'Назови конкретный обязательный факт, если без него нельзя продолжить.')
         if role == 'planning':
             instruction += ('\nДля изучения проекта используй файловые инструменты чтения, поиска и просмотра каталогов. '
                             'Вызовы shell планируй как последующие шаги. Если нужный факт пока невозможно проверить, '
@@ -186,5 +192,8 @@ def run(ui, brief, binding):
 
 
     plan = GeneralPlan(ui, session, cancel, binding)
+    proposal = general_workflows.repository_sync(cwd, brief)
+    if proposal:
+        plan.use_registered_plan(proposal)
     result = plan.run()
     ui.write(status='succeeded', phase='finished', result=result, failure=None, error=None)

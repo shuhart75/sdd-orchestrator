@@ -35,6 +35,7 @@ def parse_events(path: Path, *, _legacy_denial_text=False) -> dict:
     missing_path_errors = []
     read_tool_errors = []
     read_call_corrections = set()
+    unregistered_tool_errors = []
     session_id, final_text, terminal = None, "", None
     event_count = 0
     context_failure = False
@@ -107,6 +108,10 @@ def parse_events(path: Path, *, _legacy_denial_text=False) -> dict:
                         error = f"Tool {tool_calls.get(tool_id, 'unknown')} ({tool_id}) returned an error"
                         errors.append(error)
                         tool = tool_calls.get(tool_id, '').lower()
+                        if tool and body.startswith(f'tool "{tool}" not found in registry. '
+                                                    'tools must use the exact names that are registered.'):
+                            unregistered_tool_errors.append(error)
+                            read_call_corrections.add('tool-name')
                         if (tool in {'grep_search', 'read_file', 'list_directory'}
                                 and (('root_not_found' in body and 'check that the search path exists' in body)
                                      or body.startswith('file not found:')
@@ -174,7 +179,8 @@ def parse_events(path: Path, *, _legacy_denial_text=False) -> dict:
             "provider_failure": provider_failure,
             "tool_calls": tool_calls, "resolved_tool_calls": resolved_tool_calls, "tool_results": tool_results,
             "syntax_errors": syntax_errors, "plan_shell_refusals": sorted(plan_shell_refusals), "missing_path_errors": missing_path_errors,
-            "read_tool_errors": read_tool_errors, "read_call_corrections": sorted(read_call_corrections)}
+            "read_tool_errors": read_tool_errors, "read_call_corrections": sorted(read_call_corrections),
+            "unregistered_tool_errors": unregistered_tool_errors}
 
 
 def revalidate_saved_result(result, events):
@@ -284,7 +290,7 @@ def review_denial_errors(result):
     return review_denials_accounted(result) if execution_result_usable(result) else None
 
 
-def review_diagnostic_errors(result):
+def review_diagnostic_errors(result, *, plan_retry=False):
     """Completed read failures are warnings, not a veto on the reviewed result.
 
     The caller still validates coverage, findings, snapshot and mandatory checks.
@@ -298,6 +304,8 @@ def review_diagnostic_errors(result):
     if set(result.get('tool_calls', {})) - {r['tool_use_id'] for r in result.get('tool_results', [])}:
         return None
     allowed = set(result.get('read_tool_errors', result.get('missing_path_errors', [])))
+    if plan_retry:
+        allowed.update(result.get('unregistered_tool_errors', []))
     if result.get('permission_denials'):
         denied = review_denial_errors(result)
         if denied is None:
@@ -323,7 +331,7 @@ def plan_shell_refusal(result):
     declared = {item.get('tool_use_id') for item in evidence['permission_denials']}
     if declared != set(evidence['plan_shell_refusals']):
         return False
-    errors = review_diagnostic_errors(result)
+    errors = review_diagnostic_errors(evidence | {'returncode': 0}, plan_retry=True)
     return errors is not None and evidence['permission_denials'] == result['permission_denials']
 
 

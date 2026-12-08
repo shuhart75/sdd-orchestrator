@@ -145,6 +145,32 @@ print(json.dumps({"type":"result", "subtype":"success", "is_error":False,
         self.assertFalse(result["ok"])
         self.assertEqual(result["permission_denials"], [{"tool_name": "shell"}])
 
+    def test_plan_recovers_from_unexecuted_shell_and_unknown_file_tool_together(self):
+        from transport import plan_shell_refusal, review_diagnostic_errors
+
+        refusal = ('Plan mode could not determine whether this shell command is read-only, '
+                   'and no approval surface is available. The command was not run; Plan mode remains active.')
+        typo = ('Tool "globl" not found in registry. Tools must use the exact names that are registered. '
+                'Did you mean one of: "glob", "skill", "get_goal"?')
+        events = [
+            {'type':'assistant', 'message':{'content':[
+                {'type':'tool_use','id':'shell','name':'run_shell_command'},
+                {'type':'tool_use','id':'typo','name':'globl'}]}},
+            {'type':'user', 'message':{'content':[
+                {'type':'tool_result','tool_use_id':'shell','is_error':True,'content':refusal},
+                {'type':'tool_result','tool_use_id':'typo','is_error':True,'content':typo}]}},
+            {'type':'result','subtype':'success','permission_denials':[
+                {'tool_use_id':'shell','tool_name':'run_shell_command'}]},
+        ]
+        def parsed():
+            return {**self.parse(events), 'returncode':0}
+        result = parsed()
+        self.assertTrue(plan_shell_refusal(result))
+        self.assertIn('tool-name', result['read_call_corrections'])
+        self.assertIsNone(review_diagnostic_errors(result))
+        events[1]['message']['content'][1]['content'] = 'Unknown runtime failure'
+        self.assertFalse(plan_shell_refusal(parsed()))
+
     def test_plain_tool_failure_is_detected(self):
         result = self.parse([
             {"type": "user", "message": {"content": [
