@@ -26,7 +26,7 @@ MAX_BODY = 800000
 class OperatorServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, config=None, port=0):
+    def __init__(self, config=None, port=0, *, check_registry=None):
         from bootstrap import app_root, known_runs
         from operator_actions import Actions
         self.state_lock = threading.RLock()
@@ -42,7 +42,7 @@ class OperatorServer(ThreadingHTTPServer):
             raise ValueError('Expected config.json of an initialized run')
         from web_process_scope import Scope
         self.process_scope = Scope(app_root()/'web-process-scopes')
-        self.actions = Actions(app_root()/'operator-control', scope=self.process_scope)
+        self.actions = Actions(app_root()/'operator-control', scope=self.process_scope, check_registry=check_registry)
         # Reopening a server must not select an old wizard result over --config.
         self.adopted = {op['id'] for op in self.actions.operations() if op.get('config')}
         from operator_workspace import Workspace
@@ -454,13 +454,35 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    import tempfile
+    from project_checks import register
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path, help='Saved run; omit to open the launcher')
     parser.add_argument('--port', type=int, default=0, help='Local port; 0 chooses an available port')
+    parser.add_argument('--checks-project', type=Path, help='Trusted folder for registered project checks')
+    parser.add_argument('--tracker-config-check', action='store_true', help='Register the project Tracker config-status check')
+    parser.add_argument('--stand-check-url', help='Register the project loopback HTTP readiness check')
     args = parser.parse_args()
     if not 0 <= args.port <= 65535:
         parser.error('Invalid port')
-    server = OperatorServer(args.config.expanduser() if args.config else None, args.port)
+    if bool(args.checks_project) != bool(args.tracker_config_check or args.stand_check_url):
+        parser.error('Provide --checks-project with --tracker-config-check and/or --stand-check-url')
+    if args.checks_project:
+        with tempfile.TemporaryDirectory(prefix='sdd-project-checks-') as directory:
+            try:
+                registry = register(Path(directory), args.checks_project,
+                                    tracker=args.tracker_config_check, stand_url=args.stand_check_url)
+            except (OSError, SyntaxError, ValueError) as exc:
+                parser.error(str(exc))
+            serve(args, check_registry=registry)
+    else:
+        serve(args)
+
+
+def serve(args, *, check_registry=None):
+    server = OperatorServer(args.config.expanduser() if args.config else None, args.port,
+                            check_registry=check_registry)
     print(server.origin + '/#token=' + server.token, flush=True)
     import signal
     previous = signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))

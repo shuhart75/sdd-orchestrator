@@ -23,11 +23,12 @@ def revision(config):
 
 
 class Actions:
-    def __init__(self, folder, scope=None):
+    def __init__(self, folder, scope=None, *, check_registry=None):
         self.folder = Path(folder)
         self.folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.children = []
         self.scope = scope
+        self.check_registry = check_registry
 
     def path(self, key):
         if not isinstance(key, str) or not ID.fullmatch(key):
@@ -146,9 +147,11 @@ class Actions:
         with (folder/'worker.log').open('ab') as log:
             from platform_support import launch_process
             launch = self.scope.launch if self.scope else launch_process
-            child = launch([sys.executable, str(Path(__file__).with_name('operator_worker.py')),
-                '--operation', str(folder)], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                env={**os.environ, 'PYTHONUTF8': '1'})
+            argv = [sys.executable, str(Path(__file__).with_name('operator_worker.py')), '--operation', str(folder)]
+            if self.check_registry:
+                argv += ['--check-registry', str(self.check_registry)]
+            child = launch(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                           env={**os.environ, 'PYTHONUTF8': '1'})
         self.children.append(child)
 
     def resume_general(self, workspace, key, *, automatic=False):

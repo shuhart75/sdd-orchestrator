@@ -1,0 +1,173 @@
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+from unittest.mock import Mock, patch
+
+from compact_diagnostics import collect_general
+from controller import read, save
+from general_plan import validate_plan
+from operator_worker import perform
+from project_checks import MODES, STAND, TRACKER, register
+from test_diagnostics import read_sections
+
+
+class RegisteredProjectChecksTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.project = self.root/'project with spaces'
+        scripts = self.project/'scripts'
+        scripts.mkdir(parents=True)
+        (scripts/'trackerctl.py').write_text('from tracker_workflow import main\nraise SystemExit(main())\n',
+                                             encoding='utf-8')
+        (scripts/'tracker_sessions.py').write_text('from project_layout import CONFIG_STOP\n', encoding='utf-8')
+        (scripts/'project_layout.py').write_text('CONFIG_STOP = 3\n', encoding='utf-8')
+        (scripts/'tracker_workflow.py').write_text(
+            'import json, os, sys\nfrom pathlib import Path\n'
+            'def main():\n'
+            '    from tracker_sessions import CONFIG_STOP\n'
+            '    assert sys.argv[1:] == ["config-status"]\n'
+            '    path = Path(os.environ["ANALYST_HARNESS_STATE_ROOT"]) / "tracker-config.json"\n'
+            '    report = {"path": str(path), **json.loads(path.read_text())}\n'
+            '    print(json.dumps(report))\n'
+            '    print("token=fixture-test-secret", file=sys.stderr)\n'
+            '    return CONFIG_STOP if report["must_stop"] else 0\n', encoding='utf-8')
+        self.registry_dir = self.root/'registry'
+        self.registry_dir.mkdir()
+        self.state_root = self.project/'alternate state'
+        self.tracker_config = self.state_root/'tracker-config.json'
+        save(self.tracker_config, dict(status='tracker-config-ready', must_stop=False, gaps=[],
+                                       allowed_next_action='begin'))
+        self.folder = self.root/'assignment'
+        self.folder.mkdir()
+        save(self.folder/'request.json', {'action': 'new', 'intent': {'brief': {
+            'project': str(self.project), 'description': 'Проверить Tracker и локальный стенд'}},
+            'workspace': {'source_mode': 'folder', 'project': 'example'}})
+
+    def configure(self, **kwargs):
+        with patch.dict('os.environ', ANALYST_HARNESS_STATE_ROOT=self.state_root.name):
+            return register(self.registry_dir, self.project, **kwargs)
+
+    def run_assignment(self, registry, agent):
+        with patch('bootstrap.find_cli', return_value='gigacode'), \
+                patch('general_assignment.run_session', side_effect=agent):
+            return perform(self.folder, check_registry=registry)
+
+    def test_two_registered_checks_run_from_normal_assignment_and_reuse_saved_receipt(self):
+        requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append(self.path)
+                self.send_response(503 if len(requests) == 1 else 200)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(('127.0.0.1', 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        registry = self.configure(tracker=True, stand_url=f'http://127.0.0.1:{server.server_port}/ready')
+        # Later workspace edits do not replace the registered executable.
+        (self.project/'scripts/tracker_workflow.py').write_text('raise ValueError("changed workspace")\n')
+        roles = []
+
+        def agent(cli, cwd, prompt, log, **kwargs):
+            if 'Спланируй только' in prompt:
+                roles.append('planning')
+                self.assertIn('"registered_checks"', prompt)
+                return {'ok': True, 'text': json.dumps({'sources': [], 'steps': [
+                    dict(id='tracker', title='Tracker', check='ready', depends_on=[], mode=MODES[TRACKER],
+                         operation=TRACKER),
+                    dict(id='stand', title='Стенд', check='ready', depends_on=['tracker'], mode=MODES[STAND],
+                         operation=STAND),
+                ]})}
+            roles.append('review')
+            self.assertIn('EXIT=0', prompt)
+            self.assertIn('HTTP 200', prompt)
+            self.assertIn('"registered_check_reports"', prompt)
+            self.assertIn('tracker-config-ready', prompt)
+            self.assertIn('"exit_code": 0', prompt)
+            return {'ok': True, 'text': '{"result":"Обе проверки прошли."}'}
+
+        self.assertEqual(self.run_assignment(registry, agent), 0, read(self.folder/'state.json'))
+        self.assertEqual(requests, ['/ready', '/ready'])
+        self.assertEqual(roles, ['planning', 'review'])
+        plan = read(self.folder/'general-plan.json')
+        tracker, stand = plan['steps']
+        self.assertEqual([tracker['status'], stand['status']], ['done', 'done'])
+        self.assertNotIn('question', read(self.folder/'state.json'))
+        receipts = self.folder/'registered-checks'
+        tracker_receipt = read(receipts/(tracker['check_attempt'] + '.json'))
+        self.assertEqual(tracker_receipt['exit_code'], 0)
+        self.assertEqual(json.loads(tracker_receipt['stdout'])['path'], str(self.tracker_config))
+        self.assertEqual([p['http_status'] for p in read(receipts/(stand['check_attempt']+'.json'))['probes']],
+                         [503, 200])
+        sections = read_sections(collect_general(self.folder, self.folder/'diagnostics.txt'))
+        report = json.loads(sections['compact/registered-checks/' + tracker['check_attempt'] + '.json'])
+        self.assertEqual(report['stderr'].splitlines(), ['token=[REDACTED]'])
+
+        # There is a durable result, but the worker exited before advancing the step.
+        tracker.update(status='running')
+        tracker.pop('result')
+        save(self.folder/'general-plan.json', plan)
+        with patch('project_checks.tracker_status', side_effect=AssertionError('unexpected repeat')):
+            self.assertEqual(self.run_assignment(registry, agent), 0, read(self.folder/'state.json'))
+        self.assertEqual(read(self.folder/'general-plan.json')['steps'][0]['check_attempt'], tracker['check_attempt'])
+        self.assertEqual(roles, ['planning', 'review', 'review'])
+
+    def test_effectful_check_with_missing_receipt_cannot_be_repeated(self):
+        step, = validate_plan({'sources': [], 'steps': [
+            dict(id='tracker', title='Tracker', check='ready', depends_on=[], mode='write', operation=TRACKER),
+        ]}, [TRACKER])
+        step.update(status='running', check_attempt='a'*32)
+        save(self.folder/'general-plan.json', dict(steps=[step], sources=[], answers=[]))
+        agent = Mock(side_effect=AssertionError('no model session expected'))
+        with patch('project_checks.tracker_status', side_effect=AssertionError('unexpected repeat')):
+            self.assertEqual(self.run_assignment(self.configure(tracker=True), agent), 2)
+        self.assertIn('нет квитанции', read(self.folder/'state.json')['error'])
+        agent.assert_not_called()
+
+    def test_tracker_asks_its_actual_question_and_checks_the_updated_config(self):
+        ready = read(self.tracker_config)
+        question = 'Какие проекты SberTrek входят в область чтения?'
+        save(self.tracker_config, dict(status='tracker-config-incomplete', gaps=['projects.sbertrek'],
+                                       must_stop=True, allowed_next_action='ask-user', next_question=question,
+                                       response_contract={'type': 'exact-single-question', 'text': question,
+                                                          'additional_text_forbidden': True}))
+        step = dict(id='tracker', title='Tracker', check='ready', depends_on=[], mode='write', operation=TRACKER)
+        agent = Mock(return_value={'ok': True, 'text': '{"result":"Проверка завершена."}'})
+
+        def answer(key, kind, title):
+            self.assertEqual((kind, title), ('text', question))
+            current = read(self.folder/'general-plan.json')['steps'][0]
+            report = read(self.folder/'registered-checks'/(current['check_attempt'] + '.json'))
+            self.assertEqual((current['status'], report['exit_code']), ('question', 3))
+            save(self.tracker_config, ready)
+            return 'Обновил настройку'
+
+        save(self.folder/'general-plan.json',
+             dict(steps=validate_plan({'steps': [step], 'sources': []}, [TRACKER]), sources=[], answers=[]))
+        with patch('operator_worker.WebUI.poll_answer', side_effect=answer) as pending:
+            self.assertEqual(self.run_assignment(self.configure(tracker=True), agent), 0,
+                             read(self.folder/'state.json'))
+        pending.assert_called_once()
+        agent.assert_called_once()
+        self.assertEqual(len(list((self.folder/'registered-checks').glob('*.json'))), 2)
+
+    def test_unregistered_action_or_invalid_mode_cannot_enter_plan(self):
+        step = dict(id='a', title='test', mode='read', depends_on=[], check='test', operation=TRACKER)
+        with self.assertRaisesRegex(ValueError, 'штатную проверку'):
+            validate_plan({'sources': [], 'steps': [step]}, [TRACKER])
+        with self.assertRaisesRegex(ValueError, 'штатную проверку'):
+            validate_plan({'sources': [], 'steps': [{**step, 'operation': 'python arbitrary.py'}]}, [TRACKER])
+        with self.assertRaisesRegex(ValueError, 'HTTP-адрес'):
+            self.configure(stand_url='http://example.com:8080/ready')

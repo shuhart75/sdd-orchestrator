@@ -698,6 +698,22 @@ def collect_general(root, destination):
         status['steps'] = [{'status':step['status'], 'mode':step['mode'], 'at':step.get('updated_at')}
                            for step in plan['steps']]
         status['recovery_attempted'] = bool(plan.get('recovery'))
+        steps = [step for step in plan['steps'] if step.get('operation') and isinstance(step.get('check_attempt'), str)]
+        steps.sort(key=lambda step: step.get('updated_at', 0), reverse=True)
+        for step in steps[:MAX_SESSIONS]:
+            attempt = step['check_attempt']
+            if not re.fullmatch('[a-f0-9]{32}', attempt):
+                continue
+            path = root/'registered-checks'/(attempt + '.json')
+            if path.exists():
+                raw = out.read(path)
+                if raw is not None:
+                    try:
+                        receipt = json.loads(raw)
+                    except (ValueError, RecursionError):
+                        out.skip('run/registered-checks/' + path.name, 'malformed check receipt')
+                    else:
+                        out.add('compact/registered-checks/' + path.name, encoded(_redact_values(receipt, redact)))
     if state.get('status') == 'failed':
         out.error = clip((status['failure'] or {}).get('message') or
                          redact(state.get('error', 'Поручение прервано.'))[0])

@@ -85,7 +85,7 @@ class WebUI:
         self.write(config=str(config), phase='execution', question=None)
 
 
-def perform(folder):
+def perform(folder, *, check_registry=None):
     folder = Path(folder)
     command = read(folder/'request.json')
     ui = WebUI(folder)
@@ -96,7 +96,8 @@ def perform(folder):
             raise Blocked('Конфигурация изменилась после выбора действия.')
         if action == 'new' and (command.get('workspace') or {}).get('source_mode') == 'folder':
             import general_assignment
-            general_assignment.run(ui, command['intent']['brief'], command['workspace'])
+            general_assignment.run(ui, command['intent']['brief'], command['workspace'],
+                                   check_registry=check_registry)
             return 0
         if action == 'restart':
             ui.write(phase='stopping')
@@ -183,9 +184,11 @@ def perform(folder):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--operation', type=Path, required=True)
-    folder = parser.parse_args().operation.resolve(strict=True)
+    parser.add_argument('--check-registry', type=Path)
+    args = parser.parse_args()
+    folder = args.operation.resolve(strict=True)
     with FileLock(folder/'worker.lock'):
-        return perform(folder)
+        return perform(folder, check_registry=args.check_registry)
 
 
 if __name__ == '__main__':

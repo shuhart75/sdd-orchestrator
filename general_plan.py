@@ -1,6 +1,7 @@
 """Durable plans for assignments executed in the user's project folder."""
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
+import re
 import time
 import uuid
 
@@ -9,6 +10,7 @@ from platform_support import FileLock
 from general_recovery import SessionFailure, SessionReply, advice
 import general_evidence
 import general_workflows
+from project_checks import CRITERIA, MODES, TITLES
 
 
 PLANNING = """Сначала прочитай применимые инструкции LLM (AGENTS.md, GIGACODE.md и ссылки из них),
@@ -55,7 +57,7 @@ def string(value):
     return isinstance(value, str) and bool(value.strip())
 
 
-def validate_plan(value):
+def validate_plan(value, operations=()):
     steps = value.get('steps')
     sources = value.get('sources')
     if (not isinstance(steps, list) or not steps or not isinstance(sources, list)
@@ -71,7 +73,13 @@ def validate_plan(value):
                 or not all(string(dep) for dep in deps) or len(set(deps)) != len(deps)):
             raise ValueError('Некорректные зависимости, режим или идентификатор шага.')
         known.add(step['id'])
-        normalized.append({k:step[k] for k in ('id','title','mode','depends_on','check')})
+        entry = {k:step[k] for k in ('id','title','mode','depends_on','check')}
+        if 'operation' in step:
+            name = step['operation']
+            if not isinstance(name, str) or name not in operations or MODES[name] != step['mode']:
+                raise ValueError('Укажите доступную штатную проверку и её режим.')
+            entry.update(operation=name, title=TITLES[name], check=CRITERIA[name])
+        normalized.append(entry)
     ordered = set()
     while ordered != known:
         ready = {s['id'] for s in normalized if set(s['depends_on']) <= ordered} - ordered
@@ -86,10 +94,11 @@ class PermissionDenied(ValueError):
 
 
 class GeneralPlan:
-    def __init__(self, ui, session, cancel, binding):
+    def __init__(self, ui, session, cancel, binding, *, checks=None):
         self.ui, self.session, self.cancel = ui, session, cancel
         self.path = ui.folder/'general-plan.json'
         self.project_lock = ui.folder.parent/('general-write-' + binding['project'] + '.lock')
+        self.checks = checks
         self.resuming = self.path.exists()
         self.state = read(self.path) if self.resuming else dict(steps=[], sources=[], answers=[])
         self.persist()
@@ -171,11 +180,23 @@ class GeneralPlan:
             if self.state.get('question'):
                 self.answer(self.state, self.state['question'])
                 self.persist()
-            proposal = self.ask_model('planning', PLANNING, self.state['answers'])
+            available = self.checks.available() if self.checks else []
+            instruction = PLANNING
+            data = self.state['answers']
+            if available:
+                instruction += (
+                    '\nЕсли план требует доступной штатной проверки, выдели её в отдельный шаг. '
+                    'Укажи в нём поле operation с id из registered_checks и точный mode из списка. '
+                    'Её выполнит контроллер, следующий шаг получает результат через зависимость. '
+                    'Проверка tracker.config-status выполняет только config-status. '
+                    'Проверка stand.readiness проверяет только готовность настроенного HTTP-адреса.')
+                data = {'answers': data, 'registered_checks': available}
+            proposal = self.ask_model('planning', instruction, data)
             if string(proposal.get('question')):
                 self.state['question'] = proposal['question']
             else:
-                self.state.update(steps=validate_plan(proposal), sources=proposal['sources'])
+                operations = {check['id'] for check in available}
+                self.state.update(steps=validate_plan(proposal, operations), sources=proposal['sources'])
                 if proposal.get('approval'):
                     self.state['approval'] = proposal['approval']
             self.persist()
@@ -206,8 +227,93 @@ class GeneralPlan:
             self.persist()
 
     def data(self, step):
-        return dict(step=step, sources=self.state['sources'], answers=self.state['answers'],
-                    dependencies={s['id']:s.get('result') for s in self.state['steps'] if s['id'] in step['depends_on']})
+        dependencies = [item for item in self.state['steps'] if item['id'] in step['depends_on']]
+        data = dict(step=step, sources=self.state['sources'], answers=self.state['answers'],
+                    dependencies={item['id']:item.get('result') for item in dependencies})
+        reports = self.check_reports(dependencies)
+        if reports:
+            data['registered_check_reports'] = reports
+        return data
+
+    def check_record(self, directory, attempt):
+        if not isinstance(attempt, str) or not re.fullmatch('[a-f0-9]{32}', attempt):
+            raise Blocked('Некорректная квитанция штатной проверки.')
+        path = directory/(attempt + '.json')
+        if directory.is_symlink() or path.is_symlink():
+            raise Blocked('Квитанция штатной проверки недоступна.')
+        return read(path) if path.is_file() else None
+
+    def check_reports(self, steps):
+        reports = {}
+        for step in steps:
+            if step['status'] != 'done' or not step.get('operation'):
+                continue
+            report = self.check_record(self.path.parent/'registered-checks', step.get('check_attempt'))
+            if (not report or report['binding'] != general_evidence.step_binding(step)
+                    or report['attempt'] != step['check_attempt'] or report['status'] != 'passed'):
+                raise Blocked('Нет подтверждённой квитанции штатной проверки «' + step['title'] + '».')
+            evidence = {key: report[key] for key in ('operation', 'attempt', 'finished_at', 'exit_code', 'probes')
+                        if key in report}
+            if 'stdout' in report:
+                evidence['stdout'] = general_evidence.report_context(report['stdout'])
+            reports[step['id']] = evidence
+        return reports
+
+    def registered_step(self, step):
+        name = step['operation']
+        if not self.checks or MODES.get(name) != step['mode']:
+            raise Blocked('Штатная проверка недоступна для этого проекта: ' + name)
+        fingerprint = self.checks.fingerprint(name)
+        directory = self.path.parent/'registered-checks'
+        if directory.is_symlink():
+            raise Blocked('Каталог квитанций штатных проверок недоступен.')
+        binding = general_evidence.step_binding(step)
+        previous = step.get('check_attempt')
+        if previous and self.resuming:
+            receipt = self.check_record(directory, previous)
+            if receipt is None and step['mode'] == 'write':
+                raise Blocked('У прерванной проверки «' + step['title'] +
+                              '» нет квитанции завершения. Проверьте состояние проекта перед повтором.')
+            if receipt:
+                if (receipt['attempt'] != previous or receipt['operation'] != name
+                        or receipt['binding'] != binding):
+                    raise Blocked('Квитанция относится к другой проверке.')
+                if receipt.get('reason') == 'cleanup-unconfirmed':
+                    raise Blocked('Завершение процесса проверки не подтверждено.')
+                if (receipt['after'] == fingerprint and receipt['status'] == 'passed'
+                        and (step['mode'] == 'write' or 0 <= time.time() - receipt['finished_at'] < 30)):
+                    self.accept_registered_step(step, receipt)
+                    return
+        attempt = uuid.uuid4().hex
+        step.update(status='running', check_attempt=attempt, updated_at=time.time())
+        self.persist()
+        started = time.time()
+        receipt = self.checks.run(name, self.cancel)
+        receipt.update(step=step['id'], operation=name, attempt=attempt, binding=binding, started_at=started,
+                       finished_at=time.time(), before=fingerprint, after=self.checks.fingerprint(name))
+        save(directory/(attempt + '.json'), receipt)
+        self.check_cancel()
+        self.accept_registered_step(step, receipt)
+
+    def accept_registered_step(self, step, receipt):
+        if receipt['status'] == 'passed':
+            step.update(status='done', result=receipt['result'], updated_at=time.time())
+            step.pop('recovery_note', None)
+            self.persist()
+            self.ui.notify(receipt['result'])
+            return
+        if receipt['status'] == 'needs-input':
+            question = receipt['question']
+            if any(answer['question'] == question for answer in self.state['answers']):
+                raise Blocked('После ответа проверка всё ещё выявляет то же условие. ' + question)
+            step.update(status='question', question=question, decision=uuid.uuid4().hex,
+                        updated_at=time.time())
+            self.persist()
+            return
+        message = 'Штатная проверка «' + step['title'] + '» завершилась ошибкой'
+        if receipt.get('exit_code') is not None:
+            message += ', код ' + str(receipt['exit_code'])
+        raise Blocked(message + ' (' + receipt['reason'] + '). Вывод сохранён в диагностике.')
 
     def invalidate(self, step_id, reason):
         changed = {step_id}
@@ -215,7 +321,11 @@ class GeneralPlan:
             changed.update(s['id'] for s in self.state['steps'] if set(s['depends_on']) & changed)
         for step in self.state['steps']:
             if step['id'] in changed:
-                if step['mode'] == 'write' and step['status'] != 'pending':
+                if step.get('operation') and step['status'] == 'done':
+                    step['status'] = 'pending'
+                    step.pop('check_attempt', None)
+                    step.pop('result', None)
+                elif step['mode'] == 'write' and step['status'] != 'pending' and not step.get('operation'):
                     step['status'] = 'reconcile'
                 else:
                     step['status'] = 'pending'
@@ -368,6 +478,9 @@ class GeneralPlan:
             except BlockingIOError:
                 time.sleep(.5)
         try:
+            if step.get('operation'):
+                self.registered_step(step)
+                return
             step.update(status='running', updated_at=time.time())
             self.persist()
             self.complete_step(step, 'write',
@@ -394,6 +507,11 @@ class GeneralPlan:
                                    lambda: self.request_step(step, 'reconcile', 'review', RECONCILE),
                                    self.accept_output)
                 return
+        registered_read = next((s for s in eligible if s['status'] == 'pending'
+                                and s['mode'] == 'read' and s.get('operation')), None)
+        if registered_read:
+            self.registered_step(registered_read)
+            return
         reads = [s for s in eligible if s['status']=='pending' and s['mode']=='read']
         if reads:
             self.read_batch(reads[:3])
@@ -410,8 +528,12 @@ class GeneralPlan:
                 step.get('recovery', {}).pop(phase, None)
                 if phase == 'reconcile':
                     step.pop('write_retry', None)
-                step['status'] = (phase if phase in ('review', 'reconcile', 'external') else
-                                  'reconcile' if step['mode'] == 'write' else 'pending')
+                if step.get('operation'):
+                    step['status'] = 'pending'
+                elif phase in ('review', 'reconcile', 'external'):
+                    step['status'] = phase
+                else:
+                    step['status'] = 'reconcile' if step['mode'] == 'write' else 'pending'
                 self.persist()
                 return
         for step in eligible:
@@ -486,6 +608,11 @@ class GeneralPlan:
             self.persist()
         context = {key:value for key, value in self.state.items() if key not in ('step_journal', 'final_review')}
         instruction = FINAL
+        reports = self.check_reports(self.state['steps'])
+        if reports:
+            context['registered_check_reports'] = reports
+            instruction += ('\nДля штатных проверок используй сохранённый фактический вывод и код выхода. '
+                            'Сверь исходную постановку и остальные результаты по обычным правилам.')
         correction = advice(audit.get('recovery', {}).get('review'))
         if correction:
             instruction += '\nУточнение для восстановления итоговой проверки. ' + correction
@@ -524,7 +651,7 @@ class GeneralPlan:
         if self.resuming:
             for step in self.state['steps']:
                 if step['status'] == 'running':
-                    step['status'] = 'reconcile' if step['mode']=='write' else 'pending'
+                    step['status'] = 'reconcile' if step['mode']=='write' and not step.get('operation') else 'pending'
             self.persist()
         self.ui.write(phase='execution')
         while True:

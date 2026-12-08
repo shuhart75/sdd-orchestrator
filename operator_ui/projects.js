@@ -489,7 +489,8 @@ function drawDetail(container,d,questions,waits,completedAt) {
           if (!working && ['running','external','question'].includes(step.status)) title = 'Прервано';
           else if (step.status === 'question' && !questions.length) title = 'Контроллер проверяет шаг';
           row.append(button(step.title,()=>openAssignment('journal',step.id),'link'),node('small',title+' · '+(
-            ['review','reconcile'].includes(step.status)?'Аудитор':step.mode==='read'?'Исследователь':'Исполнитель')));
+            step.operation?'Контроллер':['review','reconcile'].includes(step.status)?'Аудитор':
+              step.mode==='read'?'Исследователь':'Исполнитель')));
           if (step.updated_at) row.append(node('small',chatDate.format(new Date(step.updated_at*1000))));
           const details = disclosure('step-details:'+step.id,'Критерий и результат');
           details.append(node('p',step.check));
