@@ -56,14 +56,40 @@ section { margin-top:26px; }
 .focus { background:#edf3eb; border-left:4px solid #598466; }
 .focus.wait { background:#fff5df; border-left-color:#c58c33; }
 .focus p { margin-top:0; }
-.chat { margin:0; min-height:0; min-width:0; display:grid; grid-template-rows:auto minmax(0,1fr) auto; border-left:1px solid #d6ded6; background:white; overflow-wrap:anywhere; }
-.chat-head, #composer { padding:16px 20px; }
-.chat-head { border-bottom:1px solid #d6ded6; }
+.chat {
+  margin:0;
+  min-height:0;
+  min-width:0;
+  display:grid;
+  grid-template-columns:minmax(0,1fr);
+  grid-template-rows:auto minmax(0,1fr) minmax(0,auto);
+  border-left:1px solid #d6ded6;
+  background:white;
+  overflow:hidden;
+  overflow-wrap:anywhere;
+}
+.chat-head { padding:16px 20px; border-bottom:1px solid #d6ded6; }
 .chat-head h2 { margin:0; }
 #messages { padding:0 20px; }
-#composer { border-top:1px solid #d6ded6; }
+#composer {
+  min-width:0;
+  min-height:0;
+  display:grid;
+  grid-template-columns:minmax(0,1fr);
+  grid-template-rows:minmax(0,auto) auto;
+  border-top:1px solid #d6ded6;
+}
+.composer-fields { min-width:0; overflow:auto; padding:16px 20px 0; }
+#composer > .tools { margin:0; padding:0 20px 16px; }
 #composer label { margin:0; }
-#entry { max-height:20vh; }
+#entry {
+  min-width:0;
+  max-width:100%;
+  max-height:20vh;
+  overflow:auto;
+  white-space:pre-wrap;
+  overflow-wrap:anywhere;
+}
 #folderName { display:block; margin-top:5px; overflow-wrap:anywhere; }
 #folderError { color:#962e21; }
 #folderError:empty, #notice:empty { display:none; }
@@ -99,6 +125,11 @@ li + li { margin-top:6px; }
 aside h2 { display:none; } nav { display:flex; overflow:auto; gap:6px; }
 aside button { white-space:nowrap; width:auto; padding:7px 9px; } main { padding-top:18px; }
 header { margin-bottom:18px; } .panel,.task { padding:16px; }
+}
+@media(max-width:880px) and (max-height:520px) {
+  .shell.chat-open aside { max-height:30vh; max-height:30dvh; }
+  .chat-head, .composer-fields { padding-top:8px; }
+  .chat-head, #composer > .tools { padding-bottom:8px; }
 }
 #folders { display:grid; max-height:40vh; overflow:auto; gap:4px; margin:12px 0; }
 #notice { color:#87361d; }
