@@ -70,6 +70,16 @@ section { margin-top:26px; }
 .message { margin:10px 0; max-width:90%; white-space:pre-wrap; }
 .mine { background:#e8eee9; margin-left:auto; width:fit-content; padding:8px 14px; border-radius:12px; }
 .message .message { max-width:100%; margin:6px 0 0; padding-left:10px; border-left:2px solid #ccd6cf; }
+.conversation-status { display:flex; flex-wrap:wrap; align-items:center; gap:0 12px; margin:8px 0; color:#52665d; font-size:.875rem; }
+.conversation-status strong { color:#403824; }
+.chat-request { max-width:100%; padding:12px; border:1px solid #d9c696; border-radius:10px; background:#fff8e8; }
+.chat-request > small:first-child { margin-bottom:4px; }
+.chat-request .tools { margin-bottom:0; }
+#replyContext { padding:8px 10px; border-left:3px solid #b18038; background:#fff8e8; }
+.reply-header { display:flex; gap:8px; justify-content:space-between; align-items:center; }
+#replyTarget { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#cancelReply { flex:none; font-size:.8rem; }
+#replyFeedback:empty { display:none; }
 .chat-disclosure, .message > button { display:block; }
 .message small { display:block; font-weight:650; }
 textarea,input,select { border:1px solid #b8c6be; border-radius:7px; padding:10px; width:100%; background:white; }

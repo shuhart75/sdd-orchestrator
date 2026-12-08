@@ -158,6 +158,45 @@ class ProjectWorkspaceTests(unittest.TestCase):
         self.assertGreater(answer['answered_at'], answer['asked_at'])
         self.assertEqual(len(restarted.view(None)['tasks']),2)
 
+    def test_chat_history_keeps_legacy_answers_without_duplicating_receipts(self):
+        from operator_workspace import wizard_history
+
+        folder = self.workspace.server.actions.path(self.new_task())
+        save(folder/'reply-recorded.json', dict(value='Готово', title='Первый вопрос', text='Готово',
+                                              asked_at=10, answered_at=20))
+        operation = dict(id=folder.name, answers=[
+            dict(question='Первый вопрос', operator='Готово'),
+            dict(question='Прежний вопрос', operator='Прежний ответ'),
+        ])
+        recorded, legacy = wizard_history(folder, operation)
+        self.assertEqual((recorded['title'], recorded['text'], recorded['answered_at']),
+                         ('Первый вопрос', 'Готово', 20))
+        self.assertEqual((legacy['title'], legacy['text'], legacy['answered_at']),
+                         ('Прежний вопрос', 'Прежний ответ', None))
+
+    def test_external_attention_follows_live_step_without_waiting_for_observer(self):
+        task = self.new_task()
+        folder = self.workspace.server.actions.path(task)
+        save(folder/'state.json', dict(status='running', general=True))
+        step = dict(id='c', title='Синхронизация', mode='write', check='Сверить отчёт',
+                    depends_on=[], status='external', wait='Проверить доступ к зеркалу')
+        plan = dict(steps=[step], sources=[], answers=[])
+        save(folder/'general-plan.json', plan)
+
+        def view():
+            result = self.workspace.view(task, self.project)
+            return result['detail'], next(row for row in result['tasks'] if row['id'] == task)
+
+        self.assertEqual(view()[1]['attention'], ['Контроллер проверяет внешнее условие'])
+        save(self.workspace.monitor.directory/(task+'.json'), {'external-c':dict(
+            kind='external', status='attention', updated_at=100, title='Ожидается внешнее действие',
+            detail='Проверить доступ к зеркалу', proof='c')})
+        step['status'] = 'reconcile'  # Old observer record and saved text still exist.
+        save(folder/'general-plan.json', plan)
+        detail, row = view()
+        self.assertEqual(row['attention'], [])
+        self.assertEqual(detail['signals'], [])
+
     def test_resumed_stand_question_tracks_its_task_and_real_decisions_remain_visible(self):
         import operator_questions as mailbox
         config = self.root/'runs'/'resumed'/'config.json'

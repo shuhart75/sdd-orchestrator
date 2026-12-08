@@ -113,19 +113,21 @@ def decision_ids(detail):
 
 def wizard_history(folder, operation):
     answers = []
-    legacy = list(operation.get('answers', []))
+    legacy = list(enumerate(operation.get('answers', [])))
     for path in sorted(folder.glob('reply-*.json'), key=lambda p: p.stat().st_mtime):
         receipt = read(path)
         value = receipt['value']
         title = receipt.get('title')
-        match = next((a for a in legacy if a['operator'] == value and
+        match = next(((index, a) for index, a in legacy if a['operator'] == value and
                       (not title or a['question'] == title)), None)
         if match:
             legacy.remove(match)
-            title = match['question']
+            title = match[1]['question']
         text = receipt.get('text', value if isinstance(value, str) else f'Вариант {value + 1}')
         answers.append(dict(id=path.stem, title=title or 'Вопрос мастера', text=text,
                             asked_at=receipt.get('asked_at'), answered_at=receipt.get('answered_at')))
+    answers.extend(dict(id=f"{operation['id']}-legacy-{index}", title=item['question'], text=item['operator'],
+                        asked_at=None, answered_at=None) for index, item in legacy)
     return answers
 
 
@@ -344,10 +346,14 @@ class Workspace:
             state = read(root/'state.json') if root else {}
             units = state.get('tasks', {})
             progress = list(units.values())
+            external_steps = set()
             if not root and projects[t['project']]['source_mode'] == 'folder':
                 plan_path = self.server.actions.path(t['id'])/'general-plan.json'
                 if plan_path.is_file():
                     progress = read(plan_path)['steps']
+                    if t['status'] in ('running', 'waiting'):
+                        external_steps = {step['id'] for step in progress
+                                          if step['status'] == 'external' and step.get('wait')}
             accepted = sum(unit.get('status') == 'done' for unit in progress)
             questions = operator_questions.actionable(root, state) if root else []
             needs_answer = pending or questions
@@ -367,6 +373,8 @@ class Workspace:
             for identity, item in records.items():
                 if item['status'] != 'closed' and superseded_signal(identity, item, diagnostic, started):
                     item = {**item, 'status': 'closed', 'detail': history_reason(item)}
+                if item['kind'] == 'external' and item['status'] != 'closed' and item['proof'] not in external_steps:
+                    continue
                 signals.append({**item, 'id': identity})
             signals.sort(key=lambda item:item['updated_at'], reverse=True)
             if selected == t['id']:
@@ -376,7 +384,10 @@ class Workspace:
             current_decisions.update(op['question']['id'] for op in t['operations']
                                      if op['status'] == 'waiting' and op.get('question'))
             attention = [item['title'] for item in signals if item['status'] == 'attention'
+                         and item['kind'] != 'external'
                          and (item['kind'] != 'decision' or item['proof'] in current_decisions)]
+            if external_steps:
+                attention.append('Контроллер проверяет внешнее условие')
             stamp = max((op.get('updated_at') or op['created_at'] for op in t['operations']), default=0)
             stamp = max(stamp, activity.get((t['project'], t['id']), 0))
             if root:
