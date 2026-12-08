@@ -45,10 +45,13 @@ def failure(role, mode, log, result, message):
              'tool-permission' if result.get('permission_denials') else 'session')
     instructions = []
     if mode == 'plan':
-        if plan_shell_refusal(result):
+        refused_by_plan = plan_shell_refusal(result)
+        if refused_by_plan:
             instructions.append('Используй файловые инструменты. Отклонённые команды не повторяй.')
-        if not result.get('permission_denials') and result.get('terminal_result'):
+        if refused_by_plan or (not result.get('permission_denials') and result.get('terminal_result')):
             corrections = result.get('read_call_corrections', [])
+            if 'tool-name' in corrections:
+                instructions.append('Выбери точное имя файлового инструмента из списка доступных вызовов.')
             if 'search-pattern' in corrections:
                 instructions.append('Повтори поиск простым шаблоном без look-around или прочитай файл.')
             if 'directory-path' in corrections:

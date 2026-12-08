@@ -832,3 +832,71 @@ class ProjectWorkspaceTests(unittest.TestCase):
         self.assertEqual(handled['outcome'], 'Поручение создано')
         with self.assertRaises(ValueError):
             self.workspace.command({**payload,'text':'Иное поручение'})
+
+    def test_registered_sync_resumes_a_blocked_preflight_and_keeps_exact_command_reports(self):
+        from general_plan import FINAL
+        from general_workflows import CODA_COMMANDS, CODA_SKILL, repository_sync
+        from operator_worker import perform
+        from transport import parse_events
+
+        for name in ('AGENTS.md', 'core/repository-exchange.md', 'scripts/workspace.py', CODA_SKILL):
+            path = self.source/name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('name: coda-repositories\n- «Синкани репы»: `python3 scripts/workspace.py bootstrap`, затем\n'
+                            '  `python3 scripts/workspace.py sync` из HARNESS_ROOT.\n'
+                            if name == CODA_SKILL else '# Fixture', encoding='utf-8')
+        self.assertIsNone(repository_sync(self.source, {'description':'синкани без отправки'}))
+        self.assertIsNone(repository_sync(self.source, {'description':'синкани репы', 'constraints':'без push'}))
+        task = self.workspace.command(dict(id=uuid.uuid4().hex, action='new', project=self.project,
+                                           text='Синкани репы'))['task']
+        folder = self.workspace.server.actions.path(task)
+        stalled = dict(steps=[
+            dict(id='a', title='Проверить Git', mode='read', depends_on=[], status='question'),
+            dict(id='b', title='Синхронизировать', mode='write', depends_on=['a'], status='pending'),
+        ], answers=[], sources=['AGENTS.md'])
+        save(folder/'general-plan.json', stalled)
+        save(folder/'state.json', dict(status='stopped', general=True))
+
+        def session(cli, cwd, prompt, log, *, approval_mode, **kwargs):
+            self.assertEqual(cwd, self.source)
+            if FINAL in prompt:
+                data = next(json.loads(line) for line in prompt.splitlines() if line.startswith('{"workflow":'))
+                reports = data['command_reports']
+                self.assertEqual({key: value[0]['command'] for key, value in reports.items()}, CODA_COMMANDS)
+                return {'ok': True, 'text': '{"result":"Синхронизация подтверждена"}'}
+            data = next(json.loads(line) for line in prompt.splitlines() if line.startswith('{"step":'))
+            step = data['step']['id']
+            command = CODA_COMMANDS[step]
+            if log.name.startswith('review-'):
+                self.assertEqual(approval_mode, 'plan')
+                proof, = data['saved_evidence']
+                self.assertEqual((proof['command'], proof['exit_code']), (command, 0))
+                self.assertEqual(json.loads(proof['text'])['status'],
+                                 'ready' if step == 'bootstrap' else 'fully-synchronized')
+                return {'ok': True, 'text': '{"accepted":true}'}
+            self.assertTrue(log.name.startswith('execution-'))
+            self.assertEqual(approval_mode, 'auto-edit')
+            self.assertIn(command, prompt)
+            rows = [
+                {'type':'assistant', 'message':{'content':[
+                    {'type':'tool_use', 'id':'real', 'name':'run_shell_command', 'input':{'command':command}},
+                    {'type':'tool_use', 'id':'other', 'name':'run_shell_command', 'input':{'command':'cat old.json'}}]}},
+                {'type':'user', 'message':{'content':[
+                    {'type':'tool_result', 'tool_use_id':'real', 'is_error':False,
+                     'content':'Command: '+command+'\nOutput:\n'+json.dumps(
+                         {'status':'ready' if step == 'bootstrap' else 'fully-synchronized'})+
+                         '\nError: (none)\nExit Code: 0\nSignal: (none)\nProcess Group PGID: 7'},
+                    {'type':'tool_result', 'tool_use_id':'other', 'is_error':False, 'content':'{"status":"old"}'}]}},
+                {'type':'result', 'subtype':'success', 'result':'{"result":"Отчёт проверен"}'},
+            ]
+            log.mkdir(parents=True)
+            events = log/'stdout.jsonl'
+            events.write_text(''.join(json.dumps(row)+'\n' for row in rows), encoding='utf-8')
+            return {**parse_events(events), 'returncode':0}
+
+        with patch('bootstrap.find_cli', return_value='gigacode'), \
+                patch('general_assignment.run_session', side_effect=session) as invoke:
+            self.assertEqual(perform(folder), 0, read(folder/'state.json'))
+        self.assertEqual(invoke.call_count, 5)
+        self.assertEqual(read(folder/'general-plan-before-registered-workflow.json')['steps'], stalled['steps'])
+        self.assertEqual([step['status'] for step in read(folder/'general-plan.json')['steps']], ['done', 'done'])
