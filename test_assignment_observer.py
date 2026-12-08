@@ -14,9 +14,11 @@ class AssignmentObserverTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        self.workspace = Mock(projects_file=self.root/'projects.json')
+        self.workspace = Mock(projects_file=self.root/'projects.json',
+                              archive_file=self.root/'archived-assignments.json')
         self.workspace.ready.return_value = False
-        self.t = dict(id='a'*32, config=str(self.root/'config.json'),operations=[],name='Проверка')
+        self.workspace.completed_at.return_value = None
+        self.t = dict(id='a'*32, project='demo', config=str(self.root/'config.json'),operations=[],name='Проверка')
         self.workspace.catalog.return_value = {},{self.t['id']:self.t}
         self.monitor = Monitor(self.workspace)
         self.state('running')
