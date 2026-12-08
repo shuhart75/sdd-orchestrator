@@ -1,4 +1,5 @@
 """Fixed project checks registered by the local controller operator."""
+import ast
 import hashlib
 import http.client
 import json
@@ -17,7 +18,7 @@ from transport import finish_process
 
 TRACKER = 'tracker.config-status'
 STAND = 'stand.readiness'
-TRACKER_FILES = ('trackerctl.py', 'tracker_workflow.py')
+TRACKER_ENTRY = 'trackerctl.py'
 MAX_OUTPUT = 32_768
 MODES = {TRACKER: 'write', STAND: 'read'}
 TITLES = {TRACKER: 'Проверить конфигурацию Tracker', STAND: 'Проверить готовность стенда'}
@@ -25,6 +26,32 @@ CRITERIA = {
     TRACKER: 'Фактический вывод config-status содержит must_stop=false и gaps=[], код выхода 0.',
     STAND: 'Настроенный локальный адрес проверки готовности отвечает HTTP 200.',
 }
+
+
+def snapshot_tracker(directory, scripts):
+    pending = {TRACKER_ENTRY, 'tracker_workflow.py'}
+    captured = set()
+    while pending:
+        name = pending.pop()
+        if name in captured:
+            continue
+        source = scripts/name
+        if source.resolve(strict=True) != source or not source.is_file():
+            raise ValueError('Недоступен штатный модуль Tracker ' + name)
+        content = source.read_bytes()
+        for node in ast.walk(ast.parse(content, filename=str(source))):
+            modules = []
+            if isinstance(node, ast.Import):
+                modules = [alias.name.partition('.')[0] for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and not node.level:
+                modules = [node.module.partition('.')[0]]
+            for module in modules:
+                dependency = module + '.py'
+                if module not in sys.stdlib_module_names and (scripts/dependency).exists():
+                    pending.add(dependency)
+        (directory/name).write_bytes(content)
+        captured.add(name)
+    return sorted(captured)
 
 
 def register(directory, project, *, tracker=False, stand_url=None):
@@ -35,16 +62,12 @@ def register(directory, project, *, tracker=False, stand_url=None):
     if tracker:
         # Snapshot trusted, explicitly registered code before any model session runs.
         # Isolate Python imports from the writable project and user site packages.
-        for name in TRACKER_FILES:
-            source = project/'scripts'/name
-            if source.resolve(strict=True) != source or not source.is_file():
-                raise ValueError('Недоступен штатный скрипт Tracker: ' + name)
-            (directory/name).write_bytes(source.read_bytes())
+        modules = snapshot_tracker(directory, project/'scripts')
         override = os.environ.get('ANALYST_HARNESS_STATE_ROOT')
         root = Path(override).expanduser() if override else project/'.workspace-state'
         if not root.is_absolute():
             root = project/root
-        registry['checks'][TRACKER] = {'state_root': str(root.resolve())}
+        registry['checks'][TRACKER] = {'state_root': str(root.resolve()), 'modules': modules}
     if stand_url:
         url = urlsplit(stand_url)
         if (url.scheme != 'http' or url.hostname not in ('127.0.0.1', '::1')
@@ -76,7 +99,7 @@ class ProjectChecks:
         config = self.require(name)
         key = hashlib.sha256(json.dumps([str(self.project), name, config], sort_keys=True).encode())
         if name == TRACKER:
-            files = [self.registry.parent/file for file in TRACKER_FILES]
+            files = [self.registry.parent/file for file in config['modules']]
             files.append(Path(config['state_root'])/'tracker-config.json')
             for path in files:
                 try:
@@ -92,7 +115,7 @@ class ProjectChecks:
     def run(self, name, cancel):
         config = self.require(name)
         if name == TRACKER:
-            return tracker_status(self.project, self.registry.parent/'trackerctl.py', config, cancel)
+            return tracker_status(self.project, self.registry.parent/TRACKER_ENTRY, config, cancel)
         return stand_status(config['url'], cancel)
 
 

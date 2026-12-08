@@ -24,15 +24,18 @@ class RegisteredProjectChecksTests(unittest.TestCase):
         scripts.mkdir(parents=True)
         (scripts/'trackerctl.py').write_text('from tracker_workflow import main\nraise SystemExit(main())\n',
                                              encoding='utf-8')
+        (scripts/'tracker_sessions.py').write_text('from project_layout import CONFIG_STOP\n', encoding='utf-8')
+        (scripts/'project_layout.py').write_text('CONFIG_STOP = 3\n', encoding='utf-8')
         (scripts/'tracker_workflow.py').write_text(
             'import json, os, sys\nfrom pathlib import Path\n'
             'def main():\n'
+            '    from tracker_sessions import CONFIG_STOP\n'
             '    assert sys.argv[1:] == ["config-status"]\n'
             '    path = Path(os.environ["ANALYST_HARNESS_STATE_ROOT"]) / "tracker-config.json"\n'
             '    report = {"path": str(path), **json.loads(path.read_text())}\n'
             '    print(json.dumps(report))\n'
             '    print("token=fixture-test-secret", file=sys.stderr)\n'
-            '    return 3 if report["must_stop"] else 0\n', encoding='utf-8')
+            '    return CONFIG_STOP if report["must_stop"] else 0\n', encoding='utf-8')
         self.registry_dir = self.root/'registry'
         self.registry_dir.mkdir()
         self.state_root = self.project/'alternate state'

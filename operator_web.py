@@ -473,7 +473,7 @@ def main():
             try:
                 registry = register(Path(directory), args.checks_project,
                                     tracker=args.tracker_config_check, stand_url=args.stand_check_url)
-            except (OSError, ValueError) as exc:
+            except (OSError, SyntaxError, ValueError) as exc:
                 parser.error(str(exc))
             serve(args, check_registry=registry)
     else:
