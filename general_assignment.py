@@ -11,6 +11,7 @@ from general_plan import GeneralPlan, PermissionDenied
 import general_recovery
 import general_workflows
 from project_checks import ProjectChecks
+from project_procedure import run_if_selected
 from transport import missing_read_paths_only, plan_shell_refusal, run_session
 
 
@@ -79,6 +80,8 @@ def describe(operation, folder):
     if plan:
         plan.pop('step_journal', None)
         plan.pop('final_review', None)
+        plan.pop('procedure_cursor', None)
+        plan.pop('procedure_answer', None)
     resume_label = 'Продолжить с сохранённого шага' if plan and status in ('failed', 'stopped') else None
     return {'status': status, 'roles': roles, 'failure': failure, 'plan': plan, 'resume_label': resume_label}
 
@@ -93,13 +96,15 @@ class Cancellation:
 
 def run(ui, brief, binding, *, check_registry=None):
     ui.write(general=True)
-    cli = bootstrap.find_cli()
-    if not cli:
-        raise ValueError('GigaCode CLI не найден.')
     cwd = Path(brief['project']).resolve(strict=True)
     if not cwd.is_dir():
         raise ValueError('Папка проекта недоступна.')
     cancel = Cancellation(ui.folder)
+    if run_if_selected(ui, brief, binding, check_registry, cwd, cancel):
+        return
+    cli = bootstrap.find_cli()
+    if not cli:
+        raise ValueError('GigaCode CLI не найден.')
     rules = {}
     for name in ('AGENTS.md', 'GIGACODE.md'):
         path = cwd/name

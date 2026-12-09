@@ -54,7 +54,7 @@ def snapshot_tracker(directory, scripts):
     return sorted(captured)
 
 
-def register(directory, project, *, tracker=False, stand_url=None):
+def register(directory, project, *, tracker=False, stand_url=None, procedure=None):
     project = project.expanduser().resolve(strict=True)
     if not project.is_dir():
         raise ValueError('Укажите папку проекта для штатных проверок.')
@@ -75,6 +75,9 @@ def register(directory, project, *, tracker=False, stand_url=None):
                 or not url.path or url.query or url.fragment):
             raise ValueError('Для стенда укажите HTTP-адрес проверки на 127.0.0.1 или [::1] с явным портом.')
         registry['checks'][STAND] = {'url': stand_url}
+    if procedure:
+        from project_procedure import register_procedure
+        registry['procedure'] = register_procedure(directory, procedure)
     path = directory/'checks.json'
     save(path, registry)
     return path
@@ -130,40 +133,9 @@ def tracker_status(project, script, config, cancel):
     argv = [sys.executable, '-I', '-S', '-B', '-X', 'utf8', '-c', entry,
             str(script.parent), str(script), 'config-status']
     env = {**os.environ, 'ANALYST_HARNESS_STATE_ROOT': config['state_root']}
-    with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
-        process, reason = None, None
-        limit = time.monotonic() + 15
-        try:
-            check_cancel(cancel)
-            process = launch_process(argv, cwd=project, stdin=subprocess.DEVNULL,
-                                     stdout=stdout, stderr=stderr, env=env)
-            while process.poll() is None:
-                check_cancel(cancel)
-                if time.monotonic() >= limit:
-                    reason = 'timeout'
-                    break
-                if any(os.fstat(file.fileno()).st_size > MAX_OUTPUT for file in (stdout, stderr)):
-                    reason = 'output-limit'
-                    break
-                time.sleep(.05)
-        except Interrupted:
-            reason = 'cancelled'
-        except OSError as exc:
-            reason = type(exc).__name__
-        finally:
-            if process is not None:
-                cleanup = finish_process(process)
-                if cleanup.get('preserved'):
-                    reason = 'cleanup-unconfirmed'
-        data = {'exit_code': process.returncode if process is not None else None}
-        for name, file in (('stdout', stdout), ('stderr', stderr)):
-            file.seek(0)
-            raw = file.read(MAX_OUTPUT + 1)
-            if len(raw) > MAX_OUTPUT:
-                reason = reason or 'output-limit'
-            data[name] = raw[:MAX_OUTPUT].decode('utf-8', 'replace')
-    if reason:
-        return {**data, 'status': 'error', 'reason': reason}
+    data = run_command(argv, project, cancel, env=env)
+    if data.get('reason'):
+        return {**data, 'status': 'error'}
     try:
         report = json.loads(data['stdout'])
     except (ValueError, RecursionError):
@@ -181,6 +153,44 @@ def tracker_status(project, script, config, cancel):
                 and contract.get('text') == question and contract.get('additional_text_forbidden') is True):
             return {**data, 'status': 'needs-input', 'question': question}
     return {**data, 'status': 'error', 'reason': 'config-status-contract'}
+
+
+def run_command(argv, cwd, cancel, *, env=None, request=None, timeout=15):
+    """Capture a registered command inside the controller's process scope."""
+    with (tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr,
+          tempfile.TemporaryFile() as stdin):
+        if request is not None:
+            stdin.write(json.dumps(request, ensure_ascii=False).encode('utf-8'))
+            stdin.seek(0)
+        process, reason = None, None
+        limit = time.monotonic() + timeout
+        try:
+            check_cancel(cancel)
+            process = launch_process(argv, cwd=cwd, stdin=stdin, stdout=stdout, stderr=stderr, env=env)
+            while process.poll() is None:
+                check_cancel(cancel)
+                if time.monotonic() >= limit:
+                    reason = 'timeout'
+                    break
+                if any(os.fstat(file.fileno()).st_size > MAX_OUTPUT for file in (stdout, stderr)):
+                    reason = 'output-limit'
+                    break
+                time.sleep(.05)
+        except Interrupted:
+            reason = 'cancelled'
+        except OSError as exc:
+            reason = type(exc).__name__
+        finally:
+            if process is not None and finish_process(process).get('preserved'):
+                reason = 'cleanup-unconfirmed'
+        data = {'exit_code': process.returncode if process is not None else None}
+        for name, file in (('stdout', stdout), ('stderr', stderr)):
+            file.seek(0)
+            raw = file.read(MAX_OUTPUT + 1)
+            if len(raw) > MAX_OUTPUT:
+                reason = reason or 'output-limit'
+            data[name] = raw[:MAX_OUTPUT].decode('utf-8', 'replace')
+    return {**data, 'reason': reason} if reason else data
 
 
 def stand_status(url, cancel):
