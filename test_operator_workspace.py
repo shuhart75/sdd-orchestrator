@@ -335,6 +335,83 @@ class ProjectWorkspaceTests(unittest.TestCase):
         self.assertEqual(read(folder/'state.json')['status'], 'queued')
         self.assertTrue((folder/'general-plan.json').is_file())
 
+    def test_saved_general_approval_recovers_from_unexecuted_shell_refusals(self):
+        from operator_worker import perform, WebUI
+        from transport import parse_events
+
+        cases = (
+            ('read-only retry', {'answer': 'Штатная процедура описана в AGENTS.md'}, 0, 2),
+            ('human decision', {'needs_user': True}, 0, 2),
+            ('repeated refusal', None, 2, 2),
+            ('unconfirmed execution', None, 2, 1),
+        )
+        for label, decision, exit_code, expected_attempts in cases:
+            with self.subTest(label=label):
+                task = self.new_task()
+                folder = self.root/'control'/task
+                approval = 'Нужно ли согласовать источники отчёта?'
+                step = dict(id='a', title='Прочитать AGENTS.md', mode='read',
+                            depends_on=[], check='Указано правило', status='pending')
+                saved_answer = {'question': 'Какая папка?', 'operator': 'input'}
+                save(folder/'general-plan.json', dict(steps=[step], sources=['AGENTS.md'],
+                                                     answers=[saved_answer], approval=approval))
+                save(folder/'state.json', dict(status='failed', general=True))
+                self.workspace.command(dict(action='resume-general', task=task, project=self.project,
+                                            id=uuid.uuid4().hex))
+                attempts = []
+                replies = iter([{'result': 'Правило прочитано'}, {'accepted': True},
+                                {'result': 'Поручение завершено'}])
+
+                def session(cli, cwd, prompt, log, *, approval_mode, **kwargs):
+                    self.assertEqual(approval_mode, 'plan')
+                    self.assertFalse(log.name.startswith('planning-'))
+                    if not log.name.startswith('decision-'):
+                        return {'ok': True, 'text': json.dumps(next(replies))}
+                    attempts.append(log)
+                    self.assertIn(approval, prompt)
+                    self.assertIn('В этой роли не вызывай shell', prompt)
+                    if len(attempts) == 2:
+                        self.assertIn('Не повторяй отклонённую команду', prompt)
+                        if decision:
+                            return {'ok': True, 'text': json.dumps(decision)}
+                    shell = 'Shell security policy denied this command: Inline interpreter execution via python3 -c is blocked in gigacode mode. Reason: shell.python3.wrapper.'
+                    if label == 'unconfirmed execution':
+                        shell = 'Permission denied'
+                    rows = [
+                        {'type': 'assistant', 'message': {'content': [
+                            {'type': 'tool_use', 'id': 'shell', 'name': 'run_shell_command'},
+                            {'type': 'tool_use', 'id': 'search', 'name': 'grep_search'}]}},
+                        {'type': 'user', 'message': {'content': [
+                            {'type': 'tool_result', 'tool_use_id': 'shell', 'is_error': True, 'content': shell},
+                            {'type': 'tool_result', 'tool_use_id': 'search', 'is_error': True,
+                             'content': 'Found matches before the search timed out.'}]}},
+                        {'type': 'result', 'subtype': 'success', 'result': '{"answer":"Непроверенный ответ"}'},
+                    ]
+                    log.mkdir(parents=True)
+                    events = log/'stdout.jsonl'
+                    events.write_text(''.join(json.dumps(row) + '\n' for row in rows), encoding='utf-8')
+                    return {**parse_events(events), 'returncode': 0}
+
+                with patch('bootstrap.find_cli', return_value='gigacode'), \
+                        patch('general_assignment.run_session', side_effect=session) as invoke, \
+                        patch.object(WebUI, 'ask', return_value=0) as ask:
+                    self.assertEqual(perform(folder), exit_code, read(folder/'state.json'))
+                self.assertEqual(len(attempts), expected_attempts)
+                plan = read(folder/'general-plan.json')
+                self.assertEqual(plan['answers'][0], saved_answer)
+                if exit_code:
+                    self.assertEqual(invoke.call_count, expected_attempts)
+                    self.assertEqual(plan['approval'], approval)
+                    self.assertEqual(plan['steps'], [step])
+                else:
+                    self.assertNotIn('approval', plan)
+                    self.assertEqual(plan['steps'][0]['status'], 'done')
+                if label == 'human decision':
+                    ask.assert_called_once()
+                    self.assertEqual(ask.call_args.args[:2], ('choose', approval + '\n' + step['title']))
+                else:
+                    ask.assert_not_called()
+
     def test_general_read_only_planning_recovers_from_classification_refusal(self):
         for denial in (
             'Plan mode could not determine whether this shell command is read-only, and no approval '

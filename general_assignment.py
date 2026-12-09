@@ -27,6 +27,18 @@ PLAN_READ_RECOVERY = (
     'Не повторяй отклонённую команду или её вызов через другой инструмент.')
 
 
+DECISION_READ_ONLY = (
+    'Сначала сверяй сохранённый план, исходный запрос и правила проекта. '
+    'Для недостающих сведений используй точечное чтение файлов и поиск по известным путям. '
+    'В этой роли не вызывай shell и не выполняй шаги плана. '
+    'Проверки, для которых нужен запуск команды, оставь этапу исполнения.')
+
+DECISION_READ_RECOVERY = (
+    'Предыдущая сессия получила отказ на вызов shell. Не повторяй отклонённую команду '
+    'и не вызывай её через другой инструмент. Если широкий поиск не завершился, '
+    'прочитай конкретные файлы или сузь область поиска. Сохрани формат ответа согласования.')
+
+
 def failure_message(errors, denied=False, *, terminal=False, timed_out=False):
     if denied or any('CLI reported denied permissions' in item for item in errors):
         return ('GigaCode отклонил один или несколько вызовов инструментов. '
@@ -125,6 +137,8 @@ def run(ui, brief, binding, *, check_registry=None):
             instruction += ('\nДля изучения проекта используй файловые инструменты чтения, поиска и просмотра каталогов. '
                             'Вызовы shell планируй как последующие шаги. Если нужный факт пока невозможно проверить, '
                             'укажи это в плане или задай конкретный вопрос.')
+        if role == 'decision' and mode == 'plan':
+            instruction += '\n' + DECISION_READ_ONLY
         if role == 'research':
             instruction += ('\nСначала используй файловые инструменты чтения, поиска и просмотра каталогов. '
                             'Указывай отсутствующие пути и факты, которые из-за этого не удалось подтвердить. '
@@ -133,11 +147,17 @@ def run(ui, brief, binding, *, check_registry=None):
             instruction += ('\nИспользуй файловые инструменты чтения, поиска и просмотра каталогов. '
                             'Учитывай отсутствие файлов в вердикте. Если обязательный факт остался '
                             'неподтверждённым, сообщи об этом в предусмотренном формате ответа.')
-        result = run_attempt(role, instruction, mode, retry_plan=mode == 'plan' and role == 'planning')
+        can_retry = mode == 'plan' and role in ('planning', 'decision')
+        result = run_attempt(role, instruction, mode, retry_plan=can_retry)
         if result is not None:
             return result
-        ui.notify('Повторяю чтение проекта после отказа GigaCode в режиме планирования.')
-        return run_attempt(role, instruction + '\n' + PLAN_READ_RECOVERY, mode)
+        if role == 'decision':
+            ui.notify('Повторяю согласование по сохранённому плану и файлам проекта.')
+            recovery = DECISION_READ_RECOVERY
+        else:
+            ui.notify('Повторяю чтение проекта после отказа GigaCode в режиме планирования.')
+            recovery = PLAN_READ_RECOVERY
+        return run_attempt(role, instruction + '\n' + recovery, mode)
 
     def run_attempt(role, instruction, mode, *, retry_plan=False):
         if cancel.is_set():
@@ -168,13 +188,13 @@ def run(ui, brief, binding, *, check_registry=None):
                                    (mode == 'plan' and missing_read_paths_only(result))):
                 outcome = 'finished'
                 return general_recovery.SessionReply(answer, general_recovery.receipt(role, log, result))
-            if retry_plan and plan_shell_refusal(result):
+            if retry_plan and plan_shell_refusal(result, allow_other_shell_refusals=role == 'decision'):
                 return None
             message = failure_message(result.get('errors', []), bool(result.get('permission_denials')),
                                       terminal=result.get('terminal_result'), timed_out=result.get('timed_out'))
             with lock:
                 ui.write(failure={'role': role, 'message': message, 'session': log.name})
-            if role == 'planning' and result.get('permission_denials'):
+            if mode == 'plan' and role in ('planning', 'decision') and result.get('permission_denials'):
                 raise PermissionDenied(message)
             raise general_recovery.failure(role, mode, log, result, message)
         finally:
