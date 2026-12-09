@@ -33,6 +33,41 @@ h1 { font-size:clamp(29px, 3.6vw, 48px); line-height:1.12; letter-spacing:-.045e
   text-wrap:pretty;
 }
 .assignment-source { font-size:.875rem; margin:0 0 14px; }
+.assignment-status {
+  --status-color:#4b615b;
+  background:#fff;
+  border:1px solid #d4ddd5;
+  border-inline-start:4px solid var(--status-color);
+  border-radius:10px;
+  padding:10px 14px;
+  margin:10px 0 12px;
+}
+.assignment-status[data-state="active"], .assignment-status[data-state="done"] { --status-color:#24654f; }
+.assignment-status[data-state="active"] { background:#f3faf6; }
+.assignment-status[data-state="wait"] { --status-color:#865c17; }
+.assignment-status[data-state="failed"] { --status-color:#9b3f35; }
+.assignment-status-row { display:flex; align-items:baseline; flex-wrap:wrap; gap:2px 16px; }
+.assignment-status-row span { color:#52665d; font-size:.875rem; }
+.assignment-status-label { color:var(--status-color); }
+.assignment-status-label::before {
+  content:"";
+  display:inline-block;
+  background:currentColor;
+  border-radius:50%;
+  width:.55em;
+  height:.55em;
+  margin-inline-end:.5em;
+  vertical-align:.12em;
+}
+@media (prefers-reduced-motion:no-preference) {
+  .assignment-status[data-state="active"] .assignment-status-label::before {
+    animation:status-pulse 1.8s ease-in-out infinite;
+  }
+  @keyframes status-pulse { 50% { opacity:.42; } }
+}
+.assignment-status small { display:block; }
+.assignment-progress { display:block; width:100%; height:.65rem; margin-top:6px; accent-color:var(--status-color); }
+.assignment-status[data-state="unknown"] .assignment-progress:indeterminate { visibility:hidden; }
 h2 { font-size:17px; margin:0 0 12px; }
 p { margin:8px 0; }
 .muted, small { color:#52665d; }
