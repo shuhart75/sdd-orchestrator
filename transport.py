@@ -321,18 +321,25 @@ def plan_shell_blocked(body):
                 and 'the command was not run; plan mode remains active' in body))
 
 
-def plan_shell_refusal(result):
+def plan_shell_refusal(result, *, allow_other_shell_refusals=False):
     """Retry Plan-mode investigation only when the CLI explicitly blocked every denied call."""
-    if not result.get('permission_denials') or not result.get('plan_shell_refusals'):
+    if not result.get('permission_denials'):
         return False
     if not execution_result_usable(result):
         return False
     evidence = parse_events(Path(result['events_path']))
-    declared = {item.get('tool_use_id') for item in evidence['permission_denials']}
-    if declared != set(evidence['plan_shell_refusals']):
+    denials = evidence['permission_denials']
+    if not denials or denials != result['permission_denials']:
         return False
+    if allow_other_shell_refusals:
+        if any(item.get('tool_name') != 'run_shell_command' for item in denials):
+            return False
+    else:
+        declared = {item.get('tool_use_id') for item in denials}
+        if declared != set(evidence['plan_shell_refusals']):
+            return False
     errors = review_diagnostic_errors(evidence | {'returncode': 0}, plan_retry=True)
-    return errors is not None and evidence['permission_denials'] == result['permission_denials']
+    return errors is not None
 
 
 def missing_read_paths_only(result):
