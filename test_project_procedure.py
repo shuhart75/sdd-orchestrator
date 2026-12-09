@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from compact_diagnostics import collect_general
 from controller import read, save
-from operator_worker import perform
+from operator_worker import WebUI, perform
 from project_checks import register
 from test_diagnostics import read_sections
 
@@ -125,3 +125,90 @@ class ProjectProcedureTests(unittest.TestCase):
         self.assertEqual(self.run_assignment(), 2)
         self.assertIn('процедура изменилась', read(self.folder/'state.json')['error'])
         self.assertEqual(self.calls(), ['execute config'])
+
+    def register_parallel(self, workers=2):
+        name = 'parallel_release_procedure.py'
+        self.script = self.root/name
+        shutil.copyfile(Path(__file__).with_name('test_fixtures')/name, self.script)
+        manifest = read(self.manifest)
+        manifest.update(script=name, start='list', workers=workers, read_timeout=20,
+                        operations={'list': dict(mode='read', title='Состав'),
+                                    'read': dict(mode='read', title='Чтение'),
+                                    'apply': dict(mode='write', title='Применение')})
+        save(self.manifest, manifest)
+        self.registry = register(self.registry_root, self.project, procedure=self.manifest)
+
+    def require_parallel_reads(self):
+        (self.project/'require-overlap').touch()
+        notify = WebUI.notify
+
+        def release_first_read(ui, message):
+            if message.startswith('Исчерпан лимит чтения.'):
+                (self.project/'overlap-released').touch()
+            notify(ui, message)
+
+        mock = patch.object(WebUI, 'notify', release_first_read)
+        mock.start()
+        self.addCleanup(mock.stop)
+
+    def test_parallel_reads_reopen_queue_after_successful_probe_then_apply_in_order(self):
+        self.register_parallel()
+        self.require_parallel_reads()
+        self.assertEqual(self.run_assignment(), 0, read(self.folder/'state.json'))
+        plan = read(self.folder/'general-plan.json')
+        items = [step for step in plan['steps'] if 'procedure_item' in step]
+        self.assertEqual([step['status'] for step in items], ['done'] * 3)
+        self.assertEqual([card['key'] for card in read(self.project/'actual.json')], ['A', 'B', 'C'])
+        self.assertEqual(len(list(self.project.glob('B-attempt-*'))), 2)
+        self.assertEqual(len(list((self.folder/'procedure-artifacts').iterdir())), 4)
+
+    def test_resume_replays_saved_receipt_and_preserves_finished_reads_when_limit_persists(self):
+        self.register_parallel()
+        self.require_parallel_reads()
+        marker = self.project/'keep-blocked'
+        marker.touch()
+        self.assertEqual(self.run_assignment(), 2)
+        state = read(self.folder/'state.json')
+        self.assertIn('Исчерпан лимит', state['error'])
+        self.assertIsNone(state['question'])
+        self.assertFalse((self.project/'actual.json').exists())
+        self.assertFalse(list(self.project.glob('C-attempt-*')))
+        self.assertEqual(len(list(self.project.glob('B-attempt-*'))), 2)
+
+        plan_path = self.folder/'general-plan.json'
+        plan = read(plan_path)
+        accepted = next(step for step in plan['steps'] if step['title'].endswith(' · A'))
+        self.assertEqual(accepted['status'], 'done')
+        # Simulate loss of the plan update while the successful receipt is durable.
+        accepted['status'] = 'running'
+        save(plan_path, plan)
+        marker.unlink()
+
+        self.assertEqual(self.run_assignment(), 0, read(self.folder/'state.json'))
+        self.assertEqual(len(list(self.project.glob('A-attempt-*'))), 1)
+        self.assertEqual(len(list(self.project.glob('B-attempt-*'))), 3)
+        self.assertEqual(len(list(self.project.glob('C-attempt-*'))), 1)
+
+    def test_timeout_gets_one_retry_and_does_not_release_queue(self):
+        self.register_parallel(workers=1)
+        from project_checks import run_command
+
+        def timed_out(*args, request, **kwargs):
+            if request.get('item') == 'B':
+                return dict(exit_code=-1, stdout='', stderr='', reason='timeout')
+            return run_command(*args, request=request, **kwargs)
+
+        with patch('project_checks.run_command', side_effect=timed_out) as command, \
+                patch('project_procedure.TIMEOUT_DELAY', 0):
+            self.assertEqual(self.run_assignment(), 2)
+        self.assertEqual([call.kwargs['request'].get('item') for call in command.call_args_list],
+                         [None, 'A', 'B', 'B'])
+        self.assertIn('после повторной попытки', read(self.folder/'state.json')['error'])
+        self.assertFalse((self.project/'actual.json').exists())
+
+    def test_batch_cannot_contain_a_write(self):
+        self.register_parallel()
+        (self.project/'invalid-batch').touch()
+        self.assertEqual(self.run_assignment(), 2)
+        self.assertIn('зарегистрированных операций чтения', read(self.folder/'state.json')['error'])
+        self.assertFalse((self.project/'actual.json').exists())

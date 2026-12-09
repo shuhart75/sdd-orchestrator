@@ -82,6 +82,9 @@ def describe(operation, folder):
         plan.pop('final_review', None)
         plan.pop('procedure_cursor', None)
         plan.pop('procedure_answer', None)
+        plan.pop('procedure_batch', None)
+        for step in plan['steps']:
+            step.pop('procedure_item', None)
     resume_label = 'Продолжить с сохранённого шага' if plan and status in ('failed', 'stopped') else None
     return {'status': status, 'roles': roles, 'failure': failure, 'plan': plan, 'resume_label': resume_label}
 
