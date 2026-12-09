@@ -117,6 +117,11 @@ async function refresh() {
     if (scope === generation) {
       notice(error.message + ' Данные на экране могли устареть.');
       if ($('monitorTitle')) $('monitorTitle').textContent = 'Фоновый наблюдатель · нет свежих данных';
+      if ($('assignmentStatus')) {
+        $('assignmentStatus').dataset.state = 'unknown';
+        $('assignmentStatusLabel').textContent = 'Нет свежих данных';
+        $('assignmentStatusDetail').hidden = true;
+      }
       rendered = '';
     }
   }
@@ -242,17 +247,82 @@ function drawSignals(container, signals) {
   if (archive.children.length>1) container.append(archive);
 }
 function drawConversationStatus(container, questions, waits) {
+  if (!questions.length && !waits.length) return;
   const strip = node('div','','conversation-status');
   if (questions.length) {
     strip.append(node('strong','Нужен ваш ответ' + (questions.length > 1 ? ' · '+questions.length : '')),
       button('К вопросу в чате',()=>focusChat(questions[0].id),'link'));
-  } else if (waits.length) {
+  } else {
     strip.append(node('strong','Контроллер проверяет внешнее условие'),
       button('Посмотреть в чате',()=>focusChat('chat-wait-'+waits[0].id),'link'));
-  } else {
-    strip.append(node('span','Сейчас ответ не требуется'));
   }
   container.append(strip);
+}
+function assignmentStatus(row, detail, questions, waits) {
+  const {general, run, runtime} = detail;
+  const creation = detail.operations.find(op => op.id === row.id);
+  const status = general?.status || run?.status || row.status;
+  if (run ? run.ready : row.completed_at || status === 'succeeded') {
+    return {state:'done', label:'Завершено'};
+  }
+  if (questions.length) return {state:'wait', label:'Ждёт ответа'};
+  const starting = detail.operations.find(op => ['new','resume','restart'].includes(op.action)
+    && ['queued','running'].includes(op.status));
+  if (starting?.status === 'queued') return {state:'queued', label:'В очереди'};
+  if (run) {
+    if (!runtime?.active && starting) return {state:'active', label:'Запускается'};
+    if (status === 'blocked') return {state:'failed', label:'Заблокировано'};
+    if (status === 'failed') return {state:'failed', label:'Ошибка'};
+    if (!runtime?.active) return {state:'stopped', label:'Остановлено'};
+    if (detail.execution.telemetry_stale || detail.execution.telemetry_incomplete) {
+      return {state:'unknown', label:'Контроллер запущен', text:'Нет свежих данных о работе'};
+    }
+    const current = detail.stages.find(stage => stage.status === 'running');
+    const finalAcceptance = run.total_tasks > 0 && run.accepted_tasks === run.total_tasks;
+    return {state:'active', label:'В работе', text:current?.title ||
+      (finalAcceptance ? 'Итоговая приёмка' : 'Подготовка')};
+  }
+  if (status === 'failed') return {state:'failed', label:'Ошибка',
+    text:general?.failure?.role === 'decision' ? 'Согласование плана' : ''};
+  if (['stopped','interrupted'].includes(status)) return {state:'stopped', label:'Остановлено'};
+  if (status === 'running') {
+    const current = general?.plan?.steps.find(step => ['running','review','reconcile'].includes(step.status));
+    if (waits.length && !current) return {state:'wait', label:'Ожидает внешнего условия'};
+    const phases = {planning:general?.plan?.approval ? 'Согласование плана' : 'Подготовка плана',
+      execution:'Выполнение плана', review:'Итоговая проверка', preparation:'Подготовка запуска'};
+    return {state:'active', label:'В работе', text:current?.title || phases[creation?.phase]};
+  }
+  if (status === 'queued') return {state:'queued', label:'В очереди'};
+  return {state:'unknown', label:'Статус уточняется'};
+}
+function drawAssignmentStatus(container, row, detail, questions, waits) {
+  const {state, label, text} = assignmentStatus(row, detail, questions, waits);
+  const status = node('div',null,'assignment-status');
+  status.id = 'assignmentStatus';
+  status.dataset.state = state;
+  const header = node('div',null,'assignment-status-row');
+  const title = node('strong',label,'assignment-status-label');
+  title.id = 'assignmentStatusLabel';
+  const total = detail.run?.total_tasks ?? row.total;
+  const accepted = detail.run?.accepted_tasks ?? row.accepted;
+  const units = detail.run ? 'задач' : 'шагов';
+  header.append(title);
+  if (total > 0) header.append(node('span','Принято '+units+' '+accepted+' из '+total));
+  status.append(header);
+  const stage = node('small',text);
+  stage.id = 'assignmentStatusDetail';
+  stage.hidden = !text;
+  status.append(stage);
+  if (total > 0 || state === 'active') {
+    const bar = node('progress',null,'assignment-progress');
+    bar.setAttribute('aria-label', total > 0 ? 'Принято '+units : label);
+    if (total > 0) {
+      bar.max = total;
+      bar.value = accepted;
+    }
+    status.append(bar);
+  }
+  container.append(status);
 }
 function monitorSummary(d) {
   const panel = node('div','','panel');
@@ -440,7 +510,7 @@ function drawDetail(container,d,questions,waits,completedAt) {
     container.append(box);
     const controls = toolsBox();
     const actions = [];
-    if (d.runtime.controllable && !stand?.can_stop) actions.push('stop');
+    if (d.runtime.controllable && !d.stand?.can_stop) actions.push('stop');
     if (!d.runtime.active && !active.some(op=>['new','resume','restart'].includes(op.action)) && !d.run.ready) actions.push('resume');
     if (d.run.ready) actions.push('export');
     for (const action of actions) controls.append(button(actionNames[action],()=>command(action,{revision:d.revision})));
@@ -467,17 +537,12 @@ function drawDetail(container,d,questions,waits,completedAt) {
     const op=d.operations.find(op=>op.action==='new');
     if (d.general && op) {
       const panel = node('section','','panel assignment-plan');
-      const phases = {planning:'Читаю правила и составляю план',execution:'Выполнение поручения',research:'Параллельное исследование',review:'Проверка аудитором'};
       const names = {planning:'Планировщик',execution:'Исполнитель',research:'Исследование',decision:'Аудитор уточнений',review:'Аудитор результата'};
       const statuses = {running:'работает',finished:'сеанс завершён',succeeded:'результат принят',
         failed:'ошибка',stopped:'остановлен',started:'сеанс запускался'};
-      panel.append(node('h2',op.status==='succeeded'?'План поручения':
-        op.status==='running'?(phases[op.phase] || labels.running):labels[op.status]));
       const plan = d.general.plan;
+      panel.append(node('h2',plan?.steps.length ? 'План поручения' : 'Подготовка плана'));
       if (plan?.steps.length) {
-        const progress = plan.steps.filter(s=>s.status==='done').length;
-        if (op.status !== 'succeeded') panel.append(node('h3','План поручения'));
-        panel.append(node('p','Принято шагов: '+progress+' из '+plan.steps.length));
         const stages = node('ol','','general-steps');
         const states = {pending:'В очереди',running:'Выполняется',review:'Проверка результата',
           question:'Нужен ответ',external:'Ожидание внешнего события',reconcile:'Проверка после прерывания',done:'Принято'};
@@ -505,8 +570,6 @@ function drawDetail(container,d,questions,waits,completedAt) {
           materials = disclosure('plan-sources','Использованные материалы');
           materials.append(node('p',plan.sources.join('\n'),'task-text'));
         }
-      } else if (['queued','running'].includes(op.status)) {
-        panel.append(node('p','Подготовка плана по правилам проекта'));
       }
       if (d.general.resume_label)
         panel.append(button(d.general.resume_label,()=>command('resume-general')));
@@ -925,6 +988,7 @@ function render() {
   $('breadcrumb').replaceChildren(t ? button('‹ '+p.name,()=>navigate(project),'link') : node('span','Рабочее пространство'));
   content.append(node('small',p ? (t ? 'Поручение · '+p.name : 'Проект · '+p.kind) : 'Проекты'),
     node('h1',t?.name || p?.name || 'Ваши проекты',t ? 'assignment-title' : null));
+  if (t && d) drawAssignmentStatus(content,t,d,questions,waits);
   if (p) content.append(node('p',p.source,t ? 'assignment-source muted' : 'muted'));
   const list=model.tasks.filter(row=>row.project===project);
   if (t && d) drawDetail(content,d,questions,waits,completedAt);
