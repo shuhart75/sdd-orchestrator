@@ -462,17 +462,20 @@ def main():
     parser.add_argument('--port', type=int, default=0, help='Local port; 0 chooses an available port')
     parser.add_argument('--checks-project', type=Path, help='Trusted folder for registered project checks')
     parser.add_argument('--tracker-config-check', action='store_true', help='Register the project Tracker config-status check')
+    parser.add_argument('--project-procedure', type=Path,
+                        help='Register a trusted procedure manifest for --checks-project')
     parser.add_argument('--stand-check-url', help='Register the project loopback HTTP readiness check')
     args = parser.parse_args()
     if not 0 <= args.port <= 65535:
         parser.error('Invalid port')
-    if bool(args.checks_project) != bool(args.tracker_config_check or args.stand_check_url):
-        parser.error('Provide --checks-project with --tracker-config-check and/or --stand-check-url')
+    if bool(args.checks_project) != bool(args.tracker_config_check or args.stand_check_url or args.project_procedure):
+        parser.error('Provide --checks-project with at least one check or --project-procedure')
     if args.checks_project:
         with tempfile.TemporaryDirectory(prefix='sdd-project-checks-') as directory:
             try:
                 registry = register(Path(directory), args.checks_project,
-                                    tracker=args.tracker_config_check, stand_url=args.stand_check_url)
+                                    tracker=args.tracker_config_check, stand_url=args.stand_check_url,
+                                    procedure=args.project_procedure)
             except (OSError, SyntaxError, ValueError) as exc:
                 parser.error(str(exc))
             serve(args, check_registry=registry)
