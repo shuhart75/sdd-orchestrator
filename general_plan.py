@@ -1,5 +1,5 @@
 """Durable plans for assignments executed in the user's project folder."""
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from functools import partial
 import json
 import re
@@ -19,6 +19,10 @@ PLANNING = """Сначала прочитай применимые инстру�
 затем нужные материалы проекта. Найди зарегистрированную процедуру и используй её как есть.
 Спланируй только запрошенную работу. Раздели независимые исследования на шаги read.
 Указывай зависимость, если для шага нужен результат другого шага.
+Большой шаг чтения или подготовки отчёта разбей по конкретным источникам или частям результата.
+Добавь подшаги в поле substeps родительского шага read. Формат подшага такой же, как у шага.
+Дай каждому подшагу уникальный id, узкую область и проверяемый критерий. Укажи зависимости между
+подшагами только при необходимости. Родительский шаг получает принятые результаты и собирает итог.
 Изменения и штатные команды, способные менять состояние, относятся к write.
 Для каждого шага укажи проверяемый результат. Приведи реальные источники (путь и найденное правило).
 Верни JSON {"sources":["источник и правило"],"steps":[{"id":"a","title":"действие",
@@ -36,6 +40,15 @@ STEP = """Выполни только указанный шаг, проверь 
 {"wait":"какое действие требуется, ссылка или номер и как проверить наступление события"}.
 Не объявляй ожидание успешным результатом. Верни ровно один из этих исходов одним JSON-объектом.
 Доказательства и оговорки включай в его строковое значение."""
+SPLIT_READ = """Если оставшуюся работу можно разделить на два или больше проверяемых
+подшага чтения, верни {"substeps":[{"id":"уникальный-id","title":"узкая работа","mode":"read",
+"check":"проверяемый результат","depends_on":[]}]} вместо обычного ответа.
+Задавай зависимости только между подшагами или на уже указанные зависимости текущего шага.
+Разделение сохраняет исходный критерий. Факты из незавершённой попытки проверяются в подшагах."""
+REVIEW_STEP = ('Проверь критерий шага и результат по фактам. '
+               'Учитывай все факты и оговорки из response_details, если это поле есть. '
+               'Для отсутствующего доказательства верни {"question":"какой факт нужен и зачем"}. '
+               'Верни {"accepted":true} или {"correction":"конкретное замечание"}.')
 DECISION = """Найди ответ в инструкциях, материалах и исходном запросе. Верни {"answer":"ответ с источником"}
 или {"needs_user":true}, если необходимы выбор, сведения или разрешение самого пользователя.
 Явную просьбу согласовать план обязан выполнить человек."""
@@ -61,10 +74,37 @@ REGISTERED_EVIDENCE = (
     'Читай только нужные поля указанной квитанции. Для остальных пробелов используй точечное '
     'чтение известных источников. В режиме plan не вызывай shell.')
 REGISTERED_CONTEXT_LIMIT = 96_000
+FOCUSED_CONTEXT_LIMIT = 24_000
+READ_WORKERS = 3
 
 
 def string(value):
     return isinstance(value, str) and bool(value.strip())
+
+
+def split_read_step(parent, children, occupied, *, registered):
+    if (parent.get('mode') != 'read' or parent.get('operation') or parent.get('parent_step')
+            or parent.get('substep_ids') or not isinstance(children, list) or not 2 <= len(children) <= 32
+            or not isinstance(parent.get('depends_on'), list)
+            or not all(string(dep) for dep in parent['depends_on'])):
+        raise ValueError('Разделить можно обычный шаг чтения на 2–32 подшага.')
+    ids = set()
+    for child in children:
+        if (not isinstance(child, dict) or not isinstance(child.get('id'), str)
+                or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,79}', child['id'])
+                or child['id'] in occupied or child['id'] in ids or child.get('mode') != 'read'
+                or 'substeps' in child or (not registered and ('operation' in child or 'arguments' in child))):
+            raise ValueError('У подшагов должны быть новые ID, режим read и один уровень вложенности.')
+        ids.add(child['id'])
+    allowed = ids | set(parent['depends_on'])
+    group = []
+    for child in children:
+        deps = child.get('depends_on')
+        if (not isinstance(deps, list) or not all(string(dep) and dep in allowed for dep in deps)
+                or len(set(deps)) != len(deps)):
+            raise ValueError('Подшаг может зависеть от соседнего подшага или предпосылки родителя.')
+        group.append({**child, 'depends_on': list(dict.fromkeys([*parent['depends_on'], *deps]))})
+    return group
 
 
 def validate_plan(value, operations=()):
@@ -73,9 +113,21 @@ def validate_plan(value, operations=()):
     if (not isinstance(steps, list) or not steps or not isinstance(sources, list)
             or not all(string(s) for s in sources) or ('approval' in value and not string(value['approval']))):
         raise ValueError('План должен содержать шаги и список использованных источников.')
+    occupied = {step['id'] for step in steps if isinstance(step, dict) and string(step.get('id'))}
+    parents, groups, flattened = {}, {}, []
+    for step in steps:
+        if isinstance(step, dict) and string(step.get('id')) and 'substeps' in step:
+            children = split_read_step(step, step['substeps'], occupied, registered=True)
+            child_ids = [child['id'] for child in children]
+            occupied.update(child_ids)
+            parents.update(dict.fromkeys(child_ids, step['id']))
+            groups[step['id']] = child_ids
+            flattened.extend(children)
+            step = {**step, 'depends_on': [*step['depends_on'], *child_ids]}
+        flattened.append(step)
     known = set()
     normalized = []
-    for step in steps:
+    for step in flattened:
         if not isinstance(step, dict) or not all(string(step.get(k)) for k in ('id','title','mode','check')):
             raise ValueError('У шага отсутствуют идентификатор, название, режим или критерий.')
         deps = step.get('depends_on')
@@ -102,6 +154,10 @@ def validate_plan(value, operations=()):
                              operation_revision=config['revision'], arguments=arguments)
         elif 'arguments' in step:
             raise ValueError('Параметры допустимы только у зарегистрированной операции.')
+        if entry['id'] in parents:
+            entry['parent_step'] = parents[entry['id']]
+        if entry['id'] in groups:
+            entry['substep_ids'] = groups[entry['id']]
         normalized.append(entry)
     ordered = set()
     while ordered != known:
@@ -261,11 +317,18 @@ class GeneralPlan:
             del self.state['approval']
             self.persist()
 
-    def data(self, step):
+    def data(self, step, *, focused=False):
         dependencies = [item for item in self.state['steps'] if item['id'] in step['depends_on']]
         data = dict(step=step, sources=self.state['sources'], answers=self.state['answers'],
                     dependencies={item['id']:item.get('result') for item in dependencies})
-        reports = self.check_reports(self.evidence_dependencies(dependencies))
+        substep_evidence = {item['id']: item['response_details'] for item in dependencies
+                            if item['status'] == 'done' and item.get('parent_step') and item.get('response_details')}
+        if substep_evidence:
+            data['substep_evidence'] = substep_evidence
+        if step.get('parent_step'):
+            parent = next(item for item in self.state['steps'] if item['id'] == step['parent_step'])
+            data['parent_step'] = {key:parent[key] for key in ('id', 'title', 'check')}
+        reports = self.check_reports(self.evidence_dependencies(dependencies), focused=focused)
         if reports:
             data['registered_check_reports'] = reports
         return data
@@ -289,9 +352,9 @@ class GeneralPlan:
             raise Blocked('Квитанция штатной проверки недоступна.')
         return read(path) if path.is_file() else None
 
-    def check_reports(self, steps):
+    def check_reports(self, steps, *, focused=False):
         reports = {}
-        remaining = REGISTERED_CONTEXT_LIMIT
+        remaining = min(FOCUSED_CONTEXT_LIMIT, REGISTERED_CONTEXT_LIMIT) if focused else REGISTERED_CONTEXT_LIMIT
         for step in steps:
             if step['status'] != 'done' or not step.get('operation'):
                 continue
@@ -449,6 +512,11 @@ class GeneralPlan:
         self.persist()
 
     def accept_output(self, step, output):
+        if 'substeps' in output:
+            if set(output) != {'substeps'} or not self.can_split(step) or step['status'] != 'running':
+                raise ValueError('Разделение доступно для обычного шага чтения до приёмки.')
+            self.split_running_read(step, output['substeps'])
+            return
         transitions = {
             'result': ('candidate', 'review'),
             'question': ('question', 'question'),
@@ -480,10 +548,38 @@ class GeneralPlan:
         step.update({key:value, 'status':status, 'updated_at':time.time()})
         self.persist()
 
-    def request_step(self, step, phase, role, prompt, mode='plan'):
-        data = self.data(step)
+    def can_split(self, step):
+        return (step['mode'] == 'read' and not self.state.get('workflow') and not any(
+            step.get(key) for key in ('operation', 'parent_step', 'substep_ids', 'attached_evidence')))
+
+    def split_running_read(self, step, children):
+        group = split_read_step(step, children, {item['id'] for item in self.state['steps']}, registered=False)
+        # The parent prerequisites are already accepted. Validate the new DAG independently.
+        inherited = set(step['depends_on'])
+        child_plan = validate_plan({'sources': [], 'steps': [
+            {**child, 'depends_on': [dep for dep in child['depends_on'] if dep not in inherited]}
+            for child in group]})
+        for child in child_plan:
+            child['parent_step'] = step['id']
+            child['depends_on'] = [*step['depends_on'], *child['depends_on']]
+        child_ids = [child['id'] for child in child_plan]
+        index = self.state['steps'].index(step)
+        self.state['steps'][index:index] = child_plan
+        step.update(status='pending', substep_ids=child_ids, depends_on=[*step['depends_on'], *child_ids],
+                    updated_at=time.time())
+        self.persist()
+
+    def prepare_step_request(self, step, phase, role, prompt, mode='plan'):
+        recovery = step.get('recovery', {}).get(phase)
+        data = self.data(step, focused=bool(recovery and recovery.get('cause') == 'context-limit'))
         if mode == 'plan' and data.get('registered_check_reports'):
             prompt += '\n' + REGISTERED_EVIDENCE
+        if phase == 'read':
+            if self.can_split(step):
+                prompt += '\n' + SPLIT_READ
+            elif step.get('substep_ids'):
+                prompt += ('\nСобери итог по принятым подшагам из dependencies и substep_evidence. '
+                           'Сохрани ограничения и источники. Проверяй только пробелы.')
         command = general_workflows.command(self.state.get('workflow'), step['id'])
         if phase == 'write' and command:
             prompt += '\n' + general_workflows.execution_prompt(command)
@@ -497,11 +593,13 @@ class GeneralPlan:
                 prompt += ('\nШтатная команда уже проверяет условия проекта. Для аудита сначала разбери '
                            'привязанный к попытке JSON и код выхода. Сверь данные по точным источникам. '
                            'Для sync используй вложенный analytics_exchange.source_merge, когда поле есть.')
-        recovery = step.get('recovery', {}).get(phase)
         correction = advice(recovery)
         if correction:
             prompt += '\nУточнение для восстановления этого шага. ' + correction
-        return self.session(role, prompt + '\n' + json.dumps(data, ensure_ascii=False), mode)
+        return partial(self.session, role, prompt + '\n' + json.dumps(data, ensure_ascii=False), mode)
+
+    def request_step(self, step, phase, role, prompt, mode='plan'):
+        return self.prepare_step_request(step, phase, role, prompt, mode)()
 
     def record_attempt(self, step, phase, receipt):
         if not receipt:
@@ -566,34 +664,59 @@ class GeneralPlan:
             step.pop('recovery_note', None)
             self.persist()
 
-    def read_batch(self, steps):
-        jobs = []
-        failures = []
-        for step in steps:
-            if step.get('operation'):
-                try:
-                    execute = self.prepare_registered_step(step)
-                except (Blocked, ValueError, OSError) as exc:
-                    failures.append(exc)
-                else:
-                    if execute:
-                        jobs.append((step, execute))
-            else:
-                step.update(status='running', updated_at=time.time())
-                jobs.append((step, partial(self.request_step, step, 'read', 'research', STEP)))
+    def ready_reads(self, active=()):
+        active_ids = {step['id'] for step, _ in active}
+        done = {step['id'] for step in self.state['steps'] if step['status'] == 'done'}
+        reads = [step for step in self.state['steps']
+                 if (step['mode'] == 'read' and step['status'] in ('pending', 'review')
+                     and step['id'] not in active_ids and set(step['depends_on']) <= done)]
+        return sorted(reads, key=lambda step: step['status'] != 'review')
+
+    def read_job(self, step):
+        if step.get('operation'):
+            return 'registered', self.prepare_registered_step(step)
+        if step['status'] == 'review':
+            return 'review', self.prepare_step_request(step, 'review', 'review', REVIEW_STEP)
+        step.update(status='running', updated_at=time.time())
         self.persist()
-        if jobs:
-            with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
-                futures = {pool.submit(execute): step for step, execute in jobs}
-                for future in as_completed(futures):
-                    step = futures[future]
+        return 'read', self.prepare_step_request(step, 'read', 'research', STEP)
+
+    def finish_read_job(self, step, phase, result):
+        if phase == 'registered':
+            receipt = result()
+            self.check_cancel()
+            self.accept_registered_step(step, receipt)
+        else:
+            apply = self.accept_review if phase == 'review' else self.accept_output
+            self.complete_step(step, phase, result, apply)
+
+    def run_reads(self):
+        active = {}
+        failures = []
+        with ThreadPoolExecutor(max_workers=READ_WORKERS) as pool:
+            while True:
+                if not failures:
+                    self.check_cancel()
+                    for step in self.ready_reads(active.values()):
+                        if len(active) == READ_WORKERS:
+                            break
+                        try:
+                            phase, run = self.read_job(step)
+                            if run is not None:
+                                active[pool.submit(run)] = (step, phase)
+                        except (Blocked, ValueError, OSError) as exc:
+                            failures.append(exc)
+                            break
+                if not active:
+                    if not failures and self.ready_reads():
+                        # A restored registered receipt may have unlocked more reads.
+                        continue
+                    break
+                finished, _ = wait(active, return_when=FIRST_COMPLETED)
+                for future in finished:
+                    step, phase = active.pop(future)
                     try:
-                        if step.get('operation'):
-                            receipt = future.result()
-                            self.check_cancel()
-                            self.accept_registered_step(step, receipt)
-                        else:
-                            self.complete_step(step, 'read', future.result, self.accept_output)
+                        self.finish_read_job(step, phase, future.result)
                     except (Blocked, ValueError, OSError) as exc:
                         failures.append(exc)
         if failures:
@@ -626,12 +749,8 @@ class GeneralPlan:
         done = {s['id'] for s in steps if s['status'] == 'done'}
         eligible = [s for s in steps if s['status'] != 'done' and set(s['depends_on']) <= done]
         for step in eligible:
-            if step['status'] == 'review':
-                prompt = ('Проверь критерий шага и результат по фактам. '
-                          'Учитывай все факты и оговорки из response_details, если это поле есть. '
-                          'Для отсутствующего доказательства верни {"question":"какой факт нужен и зачем"}. '
-                          'Верни {"accepted":true} или {"correction":"конкретное замечание"}.')
-                self.complete_step(step, 'review', lambda: self.request_step(step, 'review', 'review', prompt),
+            if step['status'] == 'review' and step['mode'] == 'write':
+                self.complete_step(step, 'review', lambda: self.request_step(step, 'review', 'review', REVIEW_STEP),
                                    self.accept_review)
                 return
             if step['status'] == 'reconcile':
@@ -639,9 +758,8 @@ class GeneralPlan:
                                    lambda: self.request_step(step, 'reconcile', 'review', RECONCILE),
                                    self.accept_output)
                 return
-        reads = [s for s in eligible if s['status']=='pending' and s['mode']=='read']
-        if reads:
-            self.read_batch(reads[:3])
+        if self.ready_reads():
+            self.run_reads()
             return
         for step in eligible:
             if step['status'] == 'pending':
@@ -736,7 +854,8 @@ class GeneralPlan:
         context = {key:value for key, value in self.state.items()
                    if key not in ('step_journal', 'final_review', 'read_replacements')}
         instruction = FINAL
-        reports = self.check_reports(self.state['steps'])
+        recovery = audit.get('recovery', {}).get('review', {})
+        reports = self.check_reports(self.state['steps'], focused=recovery.get('cause') == 'context-limit')
         if reports:
             context['registered_check_reports'] = reports
             instruction += '\n' + REGISTERED_EVIDENCE

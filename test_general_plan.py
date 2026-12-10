@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 import tempfile
+from threading import Event
 import unittest
 from unittest.mock import Mock, patch
 
@@ -15,6 +16,10 @@ def proposal(mode='write'):
             mode=mode,depends_on=[],check='Сверить состояние репозиториев')]}
 
 
+def read_step(key, *dependencies):
+    return dict(id=key, title=key, mode='read', check='Confirm ' + key, depends_on=list(dependencies))
+
+
 class GeneralPlanTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -27,6 +32,128 @@ class GeneralPlanTests(unittest.TestCase):
 
     def controller(self, session):
         return GeneralPlan(self.ui,session,self.stop,{'project':'example'})
+
+    def test_independent_substeps_use_open_slots_and_resume_only_unfinished_work(self):
+        follow_review = Event()
+        slow_started = Event()
+        plan = {'sources': [], 'steps': [
+            dict(read_step('report'), substeps=[read_step('fast'), read_step('slow'), read_step('follow', 'fast')])]}
+
+        def interrupted(role, prompt, mode):
+            if role == 'planning':
+                return json.dumps(plan)
+            data = json.loads(prompt.rsplit('\n', 1)[-1])
+            key = data['step']['id']
+            if role == 'review':
+                if key == 'follow':
+                    follow_review.set()
+                return '{"accepted":true}'
+            if key == 'slow':
+                slow_started.set()
+                self.assertTrue(follow_review.wait(12), 'dependent work waited for an unrelated slow read')
+                raise Interrupted('lost session')
+            if key == 'fast':
+                self.assertTrue(slow_started.wait(12), 'independent work did not overlap')
+            if key == 'follow':
+                state = read(self.operation/'general-plan.json')
+                self.assertEqual(next(step['status'] for step in state['steps'] if step['id'] == 'fast'), 'done')
+                self.assertIn('fast checked', prompt)
+            return json.dumps({'result': key + ' checked'})
+
+        with self.assertRaises(Interrupted):
+            self.controller(interrupted).run()
+        saved = {step['id']: step['status'] for step in read(self.operation/'general-plan.json')['steps']}
+        self.assertEqual(saved, {'fast':'done', 'slow':'running', 'follow':'done', 'report':'pending'})
+        calls = []
+
+        def resumed(role, prompt, mode):
+            if prompt.startswith(FINAL):
+                return '{"result":"report accepted"}'
+            data = json.loads(prompt.rsplit('\n', 1)[-1])
+            calls.append((role, data['step']['id']))
+            if role == 'review':
+                return '{"accepted":true}'
+            if data['step']['id'] == 'report':
+                self.assertEqual(data['dependencies'], {key: key + ' checked' for key in ('fast', 'slow', 'follow')})
+            return json.dumps({'result':data['step']['id'] + ' checked'})
+
+        self.assertEqual(self.controller(resumed).run(), 'report accepted')
+        self.assertEqual(calls, [('research', 'slow'), ('review', 'slow'), ('research', 'report'), ('review', 'report')])
+
+    def test_timed_out_read_can_split_the_same_saved_step_and_pass_evidence_to_parent(self):
+        calls = []
+
+        def session(role, prompt, mode):
+            if role == 'planning':
+                return json.dumps({'sources': [], 'steps': [read_step('report')]})
+            if prompt.startswith(FINAL):
+                return '{"result":"report accepted"}'
+            data = json.loads(prompt.rsplit('\n', 1)[-1])
+            step = data['step']
+            if role == 'review':
+                return '{"accepted":true}'
+            if step['id'] != 'report':
+                self.assertEqual(data['parent_step']['id'], 'report')
+                return json.dumps({'result':step['id'] + ' checked', 'references':['record ' + step['id']]})
+            calls.append('report')
+            if len(calls) == 1:
+                raise SessionFailure('timeout', 'timeout', ['Read only the remaining data.'], {'session':'first'})
+            if len(calls) == 2:
+                self.assertIn('Read only the remaining data.', prompt)
+                return SessionReply(json.dumps({'substeps':[read_step('one'), read_step('two')]}), {'session':'second'})
+            self.assertEqual(step['check'], 'Confirm report')
+            self.assertIn('Собери итог по принятым подшагам', prompt)
+            self.assertEqual(data['substep_evidence'], {
+                'one':{'references':['record one']}, 'two':{'references':['record two']}})
+            return '{"result":"combined"}'
+
+        self.assertEqual(self.controller(session).run(), 'report accepted')
+        saved = read(self.operation/'general-plan.json')['steps']
+        self.assertEqual([(step['id'], step['status']) for step in saved],
+                         [('one','done'), ('two','done'), ('report','done')])
+        self.assertEqual([attempt['session'] for attempt in saved[-1]['attempts']], ['first', 'second'])
+
+    def test_interruption_during_substep_review_keeps_candidate_for_a_fresh_reviewer(self):
+        plan = {'sources': [], 'steps': [
+            dict(read_step('report'), substeps=[read_step('collect'), read_step('verify', 'collect')])]}
+
+        def interrupted(role, prompt, mode):
+            if role == 'planning':
+                return json.dumps(plan)
+            self.assertEqual(json.loads(prompt.rsplit('\n', 1)[-1])['step']['id'], 'collect')
+            if role == 'review':
+                raise Interrupted('review interrupted')
+            return '{"result":"stored source observations"}'
+
+        with self.assertRaises(Interrupted):
+            self.controller(interrupted).run()
+        stored = read(self.operation/'general-plan.json')['steps'][0]
+        self.assertEqual((stored['status'], stored['candidate']), ('review', 'stored source observations'))
+
+        def resumed(role, prompt, mode):
+            if prompt.startswith(FINAL):
+                return '{"result":"complete"}'
+            data = json.loads(prompt.rsplit('\n', 1)[-1])
+            if data['step']['id'] == 'collect':
+                self.assertEqual(role, 'review')
+                self.assertEqual(data['step']['candidate'], 'stored source observations')
+            return '{"accepted":true}' if role == 'review' else '{"result":"checked"}'
+
+        self.assertEqual(self.controller(resumed).run(), 'complete')
+
+    def test_read_group_preserves_prerequisites_and_rejects_unsafe_or_cyclic_children(self):
+        before = read_step('before')
+        parent = dict(read_step('parent', 'before'), substeps=[read_step('one'), read_step('two', 'one')])
+        downstream = read_step('after', 'parent')
+        steps = validate_plan({'sources': [], 'steps': [before, parent, downstream]})
+        self.assertEqual([step['depends_on'] for step in steps],
+                         [[], ['before'], ['before','one'], ['before','one','two'], ['parent']])
+        for children in ([read_step('one', 'two'), read_step('two', 'one')],
+                         [read_step('one', 'after'), read_step('two')],
+                         [read_step('before'), read_step('two')],
+                         [dict(read_step('one'), mode='write'), read_step('two')]):
+            with self.subTest(children=children), self.assertRaises(ValueError):
+                validate_plan({'sources': [], 'steps': [before, {**parent,'substeps':children}, downstream]})
 
     def test_interrupted_write_is_reconciled_after_restart_without_repeating_it(self):
         def interrupted(role, prompt, mode):

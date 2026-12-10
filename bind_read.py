@@ -76,6 +76,9 @@ def bind_locked(folder, project, selector, operation, arguments, config):
                                depends_on=step['depends_on'], mode='read', status='pending',
                                operation=operation, operation_revision=config['revision'],
                                arguments=arguments)
+    for key in ('parent_step', 'substep_ids'):
+        if key in step:
+            plan['steps'][index][key] = step[key]
     save(paths['general-plan'], plan)
     finish_binding(paths['state'], state, step)
     return step['id']

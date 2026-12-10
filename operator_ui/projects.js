@@ -556,6 +556,10 @@ function drawDetail(container,d,questions,waits,completedAt) {
           row.append(button(step.title,()=>openAssignment('journal',step.id),'link'),node('small',title+' · '+(
             step.operation?'Контроллер':['review','reconcile'].includes(step.status)?'Аудитор':
               step.mode==='read'?'Исследователь':'Исполнитель')));
+          if (step.parent_step) {
+            const parent = plan.steps.find(item => item.id === step.parent_step);
+            if (parent) row.append(node('small', 'Подшаг · ' + parent.title));
+          }
           if (step.updated_at) row.append(node('small',chatDate.format(new Date(step.updated_at*1000))));
           const details = disclosure('step-details:'+step.id,'Критерий и результат');
           details.append(node('p',step.check));
