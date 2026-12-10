@@ -54,6 +54,13 @@ EXTERNAL = """Только чтением проверь внешнее усло
 FINAL = """Независимо проверь исходную постановку, правила проекта и доказательства всех шагов.
 Верни {"result":"итог для пользователя, что сделано и чем подтверждено"} только при достижении цели.
 Иначе верни {"step":"id шага, нуждающегося в доработке","correction":"что исправить и почему"}."""
+REGISTERED_EVIDENCE = (
+    'Начни с registered_check_reports. Это принятые контроллером квитанции. '
+    'Используй их данные для отчёта без повторного сбора. '
+    'Если data_shortened=true, полная квитанция находится по receipt_file. '
+    'Читай только нужные поля указанной квитанции. Для остальных пробелов используй точечное '
+    'чтение известных источников. В режиме plan не вызывай shell.')
+REGISTERED_CONTEXT_LIMIT = 96_000
 
 
 def string(value):
@@ -258,10 +265,21 @@ class GeneralPlan:
         dependencies = [item for item in self.state['steps'] if item['id'] in step['depends_on']]
         data = dict(step=step, sources=self.state['sources'], answers=self.state['answers'],
                     dependencies={item['id']:item.get('result') for item in dependencies})
-        reports = self.check_reports(dependencies)
+        reports = self.check_reports(self.evidence_dependencies(dependencies))
         if reports:
             data['registered_check_reports'] = reports
         return data
+
+    def evidence_dependencies(self, direct):
+        by_id = {item['id']: item for item in self.state['steps']}
+        ordered = list(direct)
+        seen = {item['id'] for item in ordered}
+        for item in ordered:
+            for parent in item['depends_on']:
+                if parent not in seen:
+                    seen.add(parent)
+                    ordered.append(by_id[parent])
+        return ordered
 
     def check_record(self, directory, attempt):
         if not isinstance(attempt, str) or not re.fullmatch('[a-f0-9]{32}', attempt):
@@ -273,6 +291,7 @@ class GeneralPlan:
 
     def check_reports(self, steps):
         reports = {}
+        remaining = REGISTERED_CONTEXT_LIMIT
         for step in steps:
             if step['status'] != 'done' or not step.get('operation'):
                 continue
@@ -281,7 +300,15 @@ class GeneralPlan:
                         if key in report}
             if 'operation_revision' in step:
                 evidence['arguments'] = report['arguments']
-                evidence['data'] = general_evidence.report_context(json.dumps(report['data'], ensure_ascii=False))
+                content = general_evidence.redact(json.dumps(report['data'], ensure_ascii=False,
+                                                            separators=(',', ':')))[0]
+                length = len(content.encode('utf-8'))
+                evidence['data_shortened'] = length > remaining
+                if evidence['data_shortened']:
+                    evidence['receipt_file'] = str(self.path.parent/'registered-checks'/(report['attempt'] + '.json'))
+                else:
+                    evidence['data'] = content
+                    remaining -= length
             elif 'stdout' in report:
                 evidence['stdout'] = general_evidence.report_context(report['stdout'])
             reports[step['id']] = evidence
@@ -455,6 +482,8 @@ class GeneralPlan:
 
     def request_step(self, step, phase, role, prompt, mode='plan'):
         data = self.data(step)
+        if mode == 'plan' and data.get('registered_check_reports'):
+            prompt += '\n' + REGISTERED_EVIDENCE
         command = general_workflows.command(self.state.get('workflow'), step['id'])
         if phase == 'write' and command:
             prompt += '\n' + general_workflows.execution_prompt(command)
@@ -710,8 +739,7 @@ class GeneralPlan:
         reports = self.check_reports(self.state['steps'])
         if reports:
             context['registered_check_reports'] = reports
-            instruction += ('\nДля штатных проверок используй сохранённый фактический вывод и код выхода. '
-                            'Сверь исходную постановку и остальные результаты по обычным правилам.')
+            instruction += '\n' + REGISTERED_EVIDENCE
         correction = advice(audit.get('recovery', {}).get('review'))
         if correction:
             instruction += '\nУточнение для восстановления итоговой проверки. ' + correction

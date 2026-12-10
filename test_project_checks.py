@@ -6,10 +6,11 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
-from bind_read import bind
+from bind_read import bind, retry_read
 from compact_diagnostics import collect_general
 from controller import read, save
-from general_plan import validate_plan
+from general_evidence import step_binding
+from general_plan import GeneralPlan, validate_plan
 from operator_worker import perform
 import project_reads
 from project_checks import MODES, STAND, TRACKER, ProjectChecks, register
@@ -228,6 +229,69 @@ class RegisteredProjectChecksTests(unittest.TestCase):
         self.assertEqual(delivery['quarter_root'], f'quarters/{quarter}')
         self.assertEqual(delivery['tasks_file'], relative+'/execution/tasks.md')
         self.assertEqual(delivery['limitations'], ['Отсутствует execution/qa-groups.json.'])
+
+    def test_retry_report_receives_large_receipt_from_transitive_read_dependency(self):
+        checked = dict(id='comparison', title='Compare evidence', check='Comparison confirmed',
+                       status='done', mode='read', depends_on=[], result='Comparison ready',
+                       operation='fixture.comparison', operation_revision='a'*64, arguments={},
+                       check_attempt='b'*32)
+        summary = dict(id='summary', title='Collect conclusions', check='Conclusions confirmed',
+                       status='done', mode='read', depends_on=['comparison'], result='Conclusions ready')
+        parked = dict(id='report', title='Prepare report', check='Report references actual evidence',
+                      status='question', mode='read', depends_on=['summary'], decision='c'*32,
+                      question='Technical read failure', recovery_note='Technical read failure',
+                      recovery={'read':{'cause':'tool-permission'}}, resume_phase='read',
+                      recovery_history=[{'phase':'read','detail':'Technical read failure'}])
+        groups = [{'members': ['x'*20]*15, 'fact': 'verified evidence ' + str(i)} for i in range(58)]
+        data = {'groups': groups, 'source': 'fixture'}
+        self.assertGreater(len(json.dumps(data)), 18_000)
+        self.assertLess(len(json.dumps(data)), 32_768)
+        receipt = self.folder/'registered-checks'/(checked['check_attempt'] + '.json')
+        save(receipt, dict(operation=checked['operation'], attempt=checked['check_attempt'],
+                           after=checked['operation_revision'], binding=step_binding(checked),
+                           status='passed', arguments={}, data=data))
+        saved_receipt = receipt.read_bytes()
+        save(self.folder/'general-plan.json', dict(sources=[], answers=[], steps=[checked, summary, parked]))
+        save(self.folder/'state.json', dict(status='waiting', question={'id': parked['decision']}))
+        with self.assertRaisesRegex(ValueError, 'технической ошибкой'):
+            retry_read(self.folder, self.project, checked['id'])
+        self.assertEqual(retry_read(self.folder, self.project, parked['title']), 'report')
+        self.assertEqual(retry_read(self.folder, self.project, parked['title']), 'report')
+        self.assertEqual(read(self.folder/'state.json')['status'], 'stopped')
+        self.assertIsNone(read(self.folder/'state.json')['question'])
+        pending = read(self.folder/'general-plan.json')['steps'][-1]
+        self.assertEqual(pending['recovery_history'], parked['recovery_history'])
+        self.assertEqual(pending['status'], 'pending')
+        ui = Mock(folder=self.folder)
+        with patch('general_plan.REGISTERED_CONTEXT_LIMIT', 1):
+            report = GeneralPlan(ui, None, None, {'project':'fixture'}).check_reports([checked])['comparison']
+            self.assertTrue(report['data_shortened'])
+            self.assertEqual(Path(report['receipt_file']), receipt)
+            self.assertNotIn('data', report)
+        calls = []
+
+        def agent(cli, cwd, prompt, log, **kwargs):
+            self.assertEqual(kwargs['approval_mode'], 'plan')
+            self.assertIn('В режиме plan не вызывай shell', prompt)
+            self.assertIn('verified evidence 57', prompt)
+            self.assertIn('"data_shortened": false', prompt)
+            if 'Выполни только указанный шаг' in prompt:
+                calls.append('report')
+                return {'ok':True, 'text':'{"result":"Report with evidence."}'}
+            if 'Проверь критерий шага' in prompt:
+                calls.append('report-review')
+                return {'ok':True, 'text':'{"accepted":true}'}
+            self.assertIn('Независимо проверь', prompt)
+            calls.append('final-review')
+            return {'ok':True, 'text':'{"result":"Report accepted."}'}
+
+        self.assertEqual(self.run_assignment(None, agent), 0, read(self.folder/'state.json'))
+        plan = read(self.folder/'general-plan.json')
+        self.assertEqual(plan['steps'][:2], [checked, summary])
+        self.assertEqual(plan['answers'], [])
+        self.assertEqual(receipt.read_bytes(), saved_receipt)
+        self.assertEqual(calls, ['report', 'report-review', 'final-review'])
+        self.assertEqual(read(self.folder/'state.json')['status'], 'succeeded')
 
     def test_two_registered_checks_run_from_normal_assignment_and_reuse_saved_receipt(self):
         requests = []
