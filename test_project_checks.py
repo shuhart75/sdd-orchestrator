@@ -64,7 +64,7 @@ class RegisteredProjectChecksTests(unittest.TestCase):
         adapter.write_text(
             'import json, sys\nfrom pathlib import Path\n'
             'request = json.load(sys.stdin)\n'
-            'with Path("calls.txt").open("a") as log: log.write(request["operation"] + "\\n")\n'
+            'with Path(request["operation"] + ".calls").open("a") as log: log.write("run\\n")\n'
             'if request["operation"] == "fixture.resolve":\n'
             '    result = {"run_id": "RUN-23"}\n'
             'elif request["operation"] == "fixture.verify":\n'
@@ -159,9 +159,8 @@ class RegisteredProjectChecksTests(unittest.TestCase):
         plan['steps'][-1]['status'] = 'running'
         save(self.folder/'general-plan.json', plan)
         self.assertEqual(self.run_assignment(registry, agent), 0, read(self.folder/'state.json'))
-        calls = (self.project/'calls.txt').read_text().splitlines()
-        self.assertEqual(sorted(calls[:-1]), ['fixture.resolve', 'fixture.verify'])
-        self.assertEqual(calls[-1], 'fixture.status')
+        for name in ('fixture.resolve', 'fixture.verify', 'fixture.status'):
+            self.assertEqual((self.project/(name + '.calls')).read_text().splitlines(), ['run'])
 
         checks = ProjectChecks(registry, self.project)
         with self.assertRaisesRegex(ValueError, 'Недопустимое значение'):
