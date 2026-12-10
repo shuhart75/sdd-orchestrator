@@ -464,18 +464,21 @@ def main():
     parser.add_argument('--tracker-config-check', action='store_true', help='Register the project Tracker config-status check')
     parser.add_argument('--project-procedure', type=Path,
                         help='Register a trusted procedure manifest for --checks-project')
+    parser.add_argument('--project-read-operations', type=Path,
+                        help='Register a trusted read operation manifest for ordinary project assignments')
     parser.add_argument('--stand-check-url', help='Register the project loopback HTTP readiness check')
     args = parser.parse_args()
     if not 0 <= args.port <= 65535:
         parser.error('Invalid port')
-    if bool(args.checks_project) != bool(args.tracker_config_check or args.stand_check_url or args.project_procedure):
-        parser.error('Provide --checks-project with at least one check or --project-procedure')
+    if bool(args.checks_project) != bool(args.tracker_config_check or args.stand_check_url
+                                         or args.project_procedure or args.project_read_operations):
+        parser.error('Provide --checks-project with at least one check, procedure or read operation manifest')
     if args.checks_project:
         with tempfile.TemporaryDirectory(prefix='sdd-project-checks-') as directory:
             try:
                 registry = register(Path(directory), args.checks_project,
                                     tracker=args.tracker_config_check, stand_url=args.stand_check_url,
-                                    procedure=args.project_procedure)
+                                    procedure=args.project_procedure, read_operations=args.project_read_operations)
             except (OSError, SyntaxError, ValueError) as exc:
                 parser.error(str(exc))
             serve(args, check_registry=registry)

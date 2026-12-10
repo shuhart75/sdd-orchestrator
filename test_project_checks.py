@@ -10,7 +10,7 @@ from compact_diagnostics import collect_general
 from controller import read, save
 from general_plan import validate_plan
 from operator_worker import perform
-from project_checks import MODES, STAND, TRACKER, register
+from project_checks import MODES, STAND, TRACKER, ProjectChecks, register
 from test_diagnostics import read_sections
 
 
@@ -56,6 +56,65 @@ class RegisteredProjectChecksTests(unittest.TestCase):
         with patch('bootstrap.find_cli', return_value='gigacode'), \
                 patch('general_assignment.run_session', side_effect=agent):
             return perform(self.folder, check_registry=registry)
+
+    def test_project_reads_transfer_checked_data_and_reuse_receipt(self):
+        adapter = self.root/'adapter.py'
+        adapter.write_text(
+            'import json, sys\nfrom pathlib import Path\n'
+            'request = json.load(sys.stdin)\n'
+            'with Path("calls.txt").open("a") as log: log.write(request["operation"] + "\\n")\n'
+            'if request["operation"] == "fixture.resolve":\n'
+            '    result = {"run_id": "RUN-23"}\n'
+            'else:\n'
+            '    assert request["arguments"] == {"run_id": "RUN-23"}\n'
+            '    result = {"state": "applied"}\n'
+            'print(json.dumps({"message": "Confirmed", "data": result}))\n', encoding='utf-8')
+        manifest = self.root/'manifest.json'
+        save(manifest, dict(version=1, script=adapter.name, operations={
+            'fixture.resolve': dict(title='Resolve', check='Resolved ID', parameters={}),
+            'fixture.status': dict(title='Inspect', check='Confirmed status',
+                                   parameters={'run_id':'RUN-[0-9]+'}),
+        }))
+        registry = self.configure(read_operations=manifest)
+        adapter.write_text('raise RuntimeError("source changed after registration")\n', encoding='utf-8')
+        proposal = dict(sources=[], steps=[
+            dict(id='resolve', title='Resolve', check='Resolved ID', mode='read', depends_on=[],
+                 operation='fixture.resolve'),
+            dict(id='status', title='Inspect', check='Confirmed status', mode='read', depends_on=['resolve'],
+                 operation='fixture.status', arguments={'run_id':{'step':'resolve','field':'run_id'}}),
+        ])
+
+        def agent(cli, cwd, prompt, log, **kwargs):
+            if 'Спланируй только' in prompt:
+                self.assertIn('RUN-[0-9]+', prompt)
+                return {'ok':True, 'text':json.dumps(proposal)}
+            self.assertIn('Независимо проверь', prompt)
+            self.assertIn('applied', prompt)
+            self.assertIn('RUN-23', prompt)
+            return {'ok':True, 'text':'{"result":"Confirmed status."}'}
+
+        self.assertEqual(self.run_assignment(registry, agent), 0, read(self.folder/'state.json'))
+        steps = read(self.folder/'general-plan.json')['steps']
+        last = steps[-1]
+        path = self.folder/'registered-checks'/(last['check_attempt'] + '.json')
+        receipt = read(path)
+        self.assertEqual(receipt['arguments'], {'run_id':'RUN-23'})
+        self.assertEqual(receipt['data'], {'state':'applied'})
+
+        # Losing the step update after the receipt was saved must not rerun a read.
+        receipt['finished_at'] = 1
+        save(path, receipt)
+        plan = read(self.folder/'general-plan.json')
+        plan['steps'][-1]['status'] = 'running'
+        save(self.folder/'general-plan.json', plan)
+        self.assertEqual(self.run_assignment(registry, agent), 0, read(self.folder/'state.json'))
+        self.assertEqual((self.project/'calls.txt').read_text().splitlines(), ['fixture.resolve', 'fixture.status'])
+
+        checks = ProjectChecks(registry, self.project)
+        with self.assertRaisesRegex(ValueError, 'Недопустимое значение'):
+            validate_plan(dict(sources=[], steps=[dict(
+                proposal['steps'][1], depends_on=[], arguments={'run_id':'RUN-23; touch a'})]),
+                checks.plan_operations())
 
     def test_two_registered_checks_run_from_normal_assignment_and_reuse_saved_receipt(self):
         requests = []

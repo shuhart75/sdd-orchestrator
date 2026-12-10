@@ -11,6 +11,7 @@ from general_recovery import SessionFailure, SessionReply, advice
 import general_evidence
 import general_workflows
 from project_checks import CRITERIA, MODES, TITLES
+import project_reads
 
 
 PLANNING = """Сначала прочитай применимые инструкции LLM (AGENTS.md, GIGACODE.md и ссылки из них),
@@ -76,9 +77,22 @@ def validate_plan(value, operations=()):
         entry = {k:step[k] for k in ('id','title','mode','depends_on','check')}
         if 'operation' in step:
             name = step['operation']
-            if not isinstance(name, str) or name not in operations or MODES[name] != step['mode']:
+            if not isinstance(name, str) or name not in operations:
                 raise ValueError('Укажите доступную штатную проверку и её режим.')
-            entry.update(operation=name, title=TITLES[name], check=CRITERIA[name])
+            config = operations.get(name) if isinstance(operations, dict) else None
+            if config is None:
+                if MODES.get(name) != step['mode'] or 'arguments' in step:
+                    raise ValueError('Укажите доступную штатную проверку и её режим.')
+                entry.update(operation=name, title=TITLES[name], check=CRITERIA[name])
+            else:
+                if step['mode'] != 'read':
+                    raise ValueError('Для зарегистрированной операции требуется режим read.')
+                arguments = step.get('arguments', {})
+                project_reads.validate_arguments(config['parameters'], arguments, dependencies=deps)
+                entry.update(operation=name, title=config['title'], check=config['check'],
+                             operation_revision=config['revision'], arguments=arguments)
+        elif 'arguments' in step:
+            raise ValueError('Параметры допустимы только у зарегистрированной операции.')
         normalized.append(entry)
     ordered = set()
     while ordered != known:
@@ -86,6 +100,11 @@ def validate_plan(value, operations=()):
         if not ready:
             raise ValueError('В плане есть цикл или ссылка на отсутствующий шаг.')
         ordered.update(ready)
+    registered_reads = {step['id'] for step in normalized if 'operation_revision' in step}
+    for step in normalized:
+        for argument in step.get('arguments', {}).values():
+            if isinstance(argument, dict) and argument['step'] not in registered_reads:
+                raise ValueError('Ссылка на параметр требует результата зарегистрированной операции.')
     return [{**s, 'status':'pending'} for s in normalized]
 
 
@@ -188,6 +207,10 @@ class GeneralPlan:
                     '\nЕсли план требует доступной штатной проверки, выдели её в отдельный шаг. '
                     'Укажи в нём поле operation с id из registered_checks и точный mode из списка. '
                     'Её выполнит контроллер, следующий шаг получает результат через зависимость. '
+                    'Для операции с parameters заполни arguments строками по их шаблонам. '
+                    'Значение из зависимого шага укажи как {"step":"id зависимости","field":"поле её data"}, '
+                    'если зависимость тоже зарегистрированная операция по манифесту чтения. '
+                    'Не вызывай команду зарегистрированной операции в оболочке. '
                     'Проверка tracker.config-status выполняет только config-status. '
                     'Проверка stand.readiness проверяет только готовность настроенного HTTP-адреса.')
                 data = {'answers': data, 'registered_checks': available}
@@ -195,7 +218,7 @@ class GeneralPlan:
             if string(proposal.get('question')):
                 self.state['question'] = proposal['question']
             else:
-                operations = {check['id'] for check in available}
+                operations = self.checks.plan_operations() if self.checks else {}
                 self.state.update(steps=validate_plan(proposal, operations), sources=proposal['sources'])
                 if proposal.get('approval'):
                     self.state['approval'] = proposal['approval']
@@ -248,22 +271,56 @@ class GeneralPlan:
         for step in steps:
             if step['status'] != 'done' or not step.get('operation'):
                 continue
-            report = self.check_record(self.path.parent/'registered-checks', step.get('check_attempt'))
-            if (not report or report['binding'] != general_evidence.step_binding(step)
-                    or report['attempt'] != step['check_attempt'] or report['status'] != 'passed'):
-                raise Blocked('Нет подтверждённой квитанции штатной проверки «' + step['title'] + '».')
+            report = self.accepted_check(step)
             evidence = {key: report[key] for key in ('operation', 'attempt', 'finished_at', 'exit_code', 'probes')
                         if key in report}
-            if 'stdout' in report:
+            if 'operation_revision' in step:
+                evidence['arguments'] = report['arguments']
+                evidence['data'] = general_evidence.report_context(json.dumps(report['data'], ensure_ascii=False))
+            elif 'stdout' in report:
                 evidence['stdout'] = general_evidence.report_context(report['stdout'])
             reports[step['id']] = evidence
         return reports
 
+    def accepted_check(self, step):
+        report = self.check_record(self.path.parent/'registered-checks', step.get('check_attempt'))
+        revision = step.get('operation_revision')
+        if (not report or report['binding'] != general_evidence.step_binding(step)
+                or report['attempt'] != step['check_attempt'] or report['status'] != 'passed'
+                or report['operation'] != step['operation']
+                or (revision and (report.get('after') != revision or not isinstance(report.get('data'), dict)
+                                   or not isinstance(report.get('arguments'), dict)))):
+            raise Blocked('Нет подтверждённой квитанции штатной проверки «' + step['title'] + '».')
+        return report
+
+    def read_arguments(self, step, config):
+        dependencies = {item['id']: item for item in self.state['steps'] if item['id'] in step['depends_on']}
+        project_reads.validate_arguments(config['parameters'], step['arguments'], dependencies=dependencies)
+        arguments = {}
+        for key, value in step['arguments'].items():
+            if isinstance(value, dict):
+                parent = dependencies[value['step']]
+                if parent['status'] != 'done' or 'operation_revision' not in parent:
+                    raise Blocked('Источник параметра «' + key + '» ещё не принят.')
+                value = self.accepted_check(parent)['data'].get(value['field'])
+            arguments[key] = value
+        project_reads.validate_arguments(config['parameters'], arguments)
+        return arguments
+
     def registered_step(self, step):
         name = step['operation']
-        if not self.checks or MODES.get(name) != step['mode']:
+        revision = step.get('operation_revision')
+        config = self.checks.read_config(name, revision) if self.checks and revision else None
+        if config is not None:
+            arguments = self.read_arguments(step, config)
+            fingerprint = revision
+        else:
+            arguments = None
+            fingerprint = None
+        if not self.checks or (config['mode'] if config else MODES.get(name)) != step['mode']:
             raise Blocked('Штатная проверка недоступна для этого проекта: ' + name)
-        fingerprint = self.checks.fingerprint(name)
+        if fingerprint is None:
+            fingerprint = self.checks.fingerprint(name)
         directory = self.path.parent/'registered-checks'
         if directory.is_symlink():
             raise Blocked('Каталог квитанций штатных проверок недоступен.')
@@ -276,21 +333,28 @@ class GeneralPlan:
                               '» нет квитанции завершения. Проверьте состояние проекта перед повтором.')
             if receipt:
                 if (receipt['attempt'] != previous or receipt['operation'] != name
-                        or receipt['binding'] != binding):
+                        or receipt['binding'] != binding or receipt.get('arguments') != arguments):
                     raise Blocked('Квитанция относится к другой проверке.')
                 if receipt.get('reason') == 'cleanup-unconfirmed':
                     raise Blocked('Завершение процесса проверки не подтверждено.')
                 if (receipt['after'] == fingerprint and receipt['status'] == 'passed'
-                        and (step['mode'] == 'write' or 0 <= time.time() - receipt['finished_at'] < 30)):
+                        and (config or step['mode'] == 'write' or 0 <= time.time() - receipt['finished_at'] < 30)):
                     self.accept_registered_step(step, receipt)
                     return
         attempt = uuid.uuid4().hex
         step.update(status='running', check_attempt=attempt, updated_at=time.time())
         self.persist()
         started = time.time()
-        receipt = self.checks.run(name, self.cancel)
+        if config is not None:
+            receipt = project_reads.invoke(self.checks.registry, name, config, arguments,
+                                           self.checks.project, self.path.parent.parent, self.cancel)
+            receipt['arguments'] = arguments
+            after = revision
+        else:
+            receipt = self.checks.run(name, self.cancel)
+            after = self.checks.fingerprint(name)
         receipt.update(step=step['id'], operation=name, attempt=attempt, binding=binding, started_at=started,
-                       finished_at=time.time(), before=fingerprint, after=self.checks.fingerprint(name))
+                       finished_at=time.time(), before=fingerprint, after=after)
         save(directory/(attempt + '.json'), receipt)
         self.check_cancel()
         self.accept_registered_step(step, receipt)

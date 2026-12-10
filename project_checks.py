@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 
 from controller import Blocked, Interrupted, read, save
 from platform_support import launch_process
+import project_reads
 from transport import finish_process
 
 
@@ -54,7 +55,7 @@ def snapshot_tracker(directory, scripts):
     return sorted(captured)
 
 
-def register(directory, project, *, tracker=False, stand_url=None, procedure=None):
+def register(directory, project, *, tracker=False, stand_url=None, procedure=None, read_operations=None):
     project = project.expanduser().resolve(strict=True)
     if not project.is_dir():
         raise ValueError('Укажите папку проекта для штатных проверок.')
@@ -78,6 +79,8 @@ def register(directory, project, *, tracker=False, stand_url=None, procedure=Non
     if procedure:
         from project_procedure import register_procedure
         registry['procedure'] = register_procedure(directory, procedure)
+    if read_operations:
+        registry['reads'] = project_reads.register_reads(directory, read_operations, MODES)
     path = directory/'checks.json'
     save(path, registry)
     return path
@@ -88,10 +91,23 @@ class ProjectChecks:
         self.registry = registry
         self.project = project
         value = read(registry) if registry else {}
-        self.checks = value.get('checks', {}) if value.get('project') == str(project) else {}
+        matched = value.get('project') == str(project)
+        self.checks = value.get('checks', {}) if matched else {}
+        self.reads = value.get('reads', {}) if matched else {}
 
     def available(self):
-        return [{'id': name, 'title': TITLES[name], 'mode': MODES[name]} for name in self.checks]
+        return ([{'id': name, 'title': TITLES[name], 'mode': MODES[name]} for name in self.checks]
+                + [dict(id=name, **{key: config[key] for key in ('title', 'mode', 'parameters')})
+                   for name, config in self.reads.items()])
+
+    def plan_operations(self):
+        return {**dict.fromkeys(self.checks), **self.reads}
+
+    def read_config(self, name, revision):
+        config = self.reads.get(name)
+        if not config or config['revision'] != revision:
+            raise Blocked('Для операции «' + name + '» нужна исходная версия реестра чтения.')
+        return config
 
     def require(self, name):
         if name not in self.checks:
