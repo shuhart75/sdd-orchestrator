@@ -12,7 +12,7 @@ import general_recovery
 import general_workflows
 from project_checks import ProjectChecks
 from project_procedure import run_if_selected
-from transport import missing_read_paths_only, plan_shell_refusal, run_session
+from transport import missing_read_paths_only, plan_shell_refusal, planning_search_timeout_only, run_session
 
 
 ROLES = ('planning', 'execution', 'research', 'decision', 'review')
@@ -193,7 +193,9 @@ def run(ui, brief, binding, *, check_registry=None):
                 raise Interrupted('Поручение остановлено.')
             answer = result.get('text', '')
             if answer.strip() and (result.get('ok') or
-                                   (mode == 'plan' and missing_read_paths_only(result))):
+                                   (mode == 'plan' and missing_read_paths_only(result)) or
+                                   (mode == 'plan' and role == 'planning'
+                                    and planning_search_timeout_only(result))):
                 outcome = 'finished'
                 return general_recovery.SessionReply(answer, general_recovery.receipt(role, log, result))
             if retry_plan and plan_shell_refusal(result, allow_other_shell_refusals=role == 'decision'):

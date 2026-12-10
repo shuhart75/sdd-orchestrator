@@ -33,6 +33,7 @@ def parse_events(path: Path, *, _legacy_denial_text=False) -> dict:
     syntax_errors = []
     plan_shell_refusals = set()
     missing_path_errors = []
+    search_timeout_errors = []
     read_tool_errors = []
     read_call_corrections = set()
     unregistered_tool_errors = []
@@ -117,6 +118,8 @@ def parse_events(path: Path, *, _legacy_denial_text=False) -> dict:
                                      or body.startswith('file not found:')
                                      or body.startswith('error listing directory: enoent:'))):
                             missing_path_errors.append(error)
+                        if tool == 'grep_search' and body.strip() == 'ripgrep timed out':
+                            search_timeout_errors.append(error)
                         if (tool in {'grep_search', 'read_file', 'list_directory', 'glob', 'read', 'grep'}
                                 and not denied and (error in missing_path_errors or not any(
                                     word in body for word in ('denied', 'blocked', 'permission', 'approval')))):
@@ -179,7 +182,8 @@ def parse_events(path: Path, *, _legacy_denial_text=False) -> dict:
             "provider_failure": provider_failure,
             "tool_calls": tool_calls, "resolved_tool_calls": resolved_tool_calls, "tool_results": tool_results,
             "syntax_errors": syntax_errors, "plan_shell_refusals": sorted(plan_shell_refusals), "missing_path_errors": missing_path_errors,
-            "read_tool_errors": read_tool_errors, "read_call_corrections": sorted(read_call_corrections),
+            "read_tool_errors": read_tool_errors, "search_timeout_errors": search_timeout_errors,
+            "read_call_corrections": sorted(read_call_corrections),
             "unregistered_tool_errors": unregistered_tool_errors}
 
 
@@ -350,6 +354,19 @@ def missing_read_paths_only(result):
         return False
     evidence = parse_events(Path(result['events_path']))
     return missing == set(evidence['missing_path_errors']) == set(evidence['errors'])
+
+
+def planning_search_timeout_only(result):
+    """A finished planning draft may survive a known local search timeout."""
+    timeouts = set(result.get('search_timeout_errors', []))
+    if not timeouts or result.get('permission_denials') or not execution_result_usable(result):
+        return False
+    evidence = parse_events(Path(result['events_path']))
+    observed = set(evidence['search_timeout_errors'])
+    failures = observed | set(evidence['missing_path_errors'])
+    return (not evidence['permission_denials'] and timeouts == observed
+            and set(result['errors']) == set(evidence['errors']) == failures
+            and result.get('text') == evidence['text'])
 
 
 def review_feedback_usable(result):
