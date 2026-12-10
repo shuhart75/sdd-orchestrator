@@ -6,6 +6,7 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
+from bind_read import bind
 from compact_diagnostics import collect_general
 from controller import read, save
 from general_plan import validate_plan
@@ -167,6 +168,66 @@ class RegisteredProjectChecksTests(unittest.TestCase):
             validate_plan(dict(sources=[], steps=[dict(
                 proposal['steps'][-1], depends_on=[], arguments={'run_id':'RUN-23; touch a'})]),
                 checks.plan_operations())
+
+    def test_bind_read_resumes_delivery_layout_with_prior_steps_accepted(self):
+        manifest = Path(__file__).with_name('tools')/'project-reads/coda.json'
+        scripts = self.project/'scripts'
+        (scripts/'workspace.py').write_text(
+            'import sys\nfrom pathlib import Path\n'
+            'assert sys.argv[1:] == ["project-root"]\nprint(Path.cwd()/"documents")\n', encoding='utf-8')
+        quarter = '2026-Q4'
+        key = 'feature-v2'
+        relative = f'quarters/{quarter}/features/feature/deliveries/v2'
+        feature = self.project/'documents'/relative
+        (feature/'execution').mkdir(parents=True)
+        (feature/'execution/tasks.md').touch()
+        (scripts/'project_layout.py').write_text(
+            f'def layout(project): return {{"deliveries": {{{key!r}: {{"quarter": {quarter!r}}}}}}}\n'
+            f'def feature_root(project, key): return project/{relative!r}\n'
+            'def exchange_binding(project, key): return {"delivery_key":key}\n'
+            'def quarter_root(project, quarter): return project/"quarters"/quarter\n', encoding='utf-8')
+        run_id = '20261209T073817Z-1440b325'
+        scope = dict(kind='release', provider='sbertrek', ids=['TEST-7'])
+        (scripts/'tracker_workflow.py').write_text(
+            f'def verified_result(run_id):\n    assert run_id == {run_id!r}\n'
+            f'    return {{"reconciled_sha256": "fixture"}}, {{"scope": {scope!r}}}\n', encoding='utf-8')
+        (scripts/'tracker_release.py').write_text(
+            'def release_owners(project, result):\n'
+            f'    return {{"selected_features":[{key!r}], "items":[], "ownership_ready":True, '
+            f'"blockers":[], "ownership_table":"{key}"}}\n', encoding='utf-8')
+        previous = dict(id='config', title='Approved source', check='Source available', mode='read',
+                        depends_on=[], status='done', result='Source ready')
+        question = 'Техническая ошибка чтения.'
+        waiting = dict(id='layout', title='Разрешить корни затронутых поставок', check='Paths resolved',
+                       mode='read', depends_on=['config'], status='question', resume_phase='read',
+                       question=question, recovery_note=question, decision='a'*32)
+        save(self.folder/'general-plan.json', dict(sources=[], answers=[], steps=[previous, waiting]))
+        save(self.folder/'state.json', dict(status='waiting', question={'id':waiting['decision']}))
+        args = dict(run_id=run_id, release='TEST-7')
+        replacement = 'coda.release-layout'
+        with self.assertRaisesRegex(ValueError, 'технической ошибкой'):
+            bind(self.folder, self.project, previous['id'], replacement, args, manifest)
+        self.assertEqual(bind(self.folder, self.project, waiting['title'], replacement, args, manifest), 'layout')
+        self.assertEqual(bind(self.folder, self.project, waiting['title'], replacement, args, manifest), 'layout')
+        self.assertEqual(read(self.folder/'state.json')['status'], 'stopped')
+        registry = self.configure(read_operations=manifest)
+
+        def agent(cli, cwd, prompt, log, **kwargs):
+            self.assertIn('Независимо проверь', prompt)
+            self.assertIn(relative, prompt)
+            self.assertIn('Source ready', prompt)
+            return {'ok':True, 'text':'{"result":"Checked selected delivery."}'}
+
+        self.assertEqual(self.run_assignment(registry, agent), 0, read(self.folder/'state.json'))
+        plan = read(self.folder/'general-plan.json')
+        self.assertEqual(plan['steps'][0], previous)
+        self.assertEqual(plan['read_replacements'][0]['step'], waiting)
+        receipt = read(self.folder/'registered-checks'/(plan['steps'][1]['check_attempt']+'.json'))
+        delivery, = receipt['data']['deliveries']
+        self.assertEqual(delivery['feature_root'], relative)
+        self.assertEqual(delivery['quarter_root'], f'quarters/{quarter}')
+        self.assertEqual(delivery['tasks_file'], relative+'/execution/tasks.md')
+        self.assertEqual(delivery['limitations'], ['Отсутствует execution/qa-groups.json.'])
 
     def test_two_registered_checks_run_from_normal_assignment_and_reuse_saved_receipt(self):
         requests = []

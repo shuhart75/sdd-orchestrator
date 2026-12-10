@@ -21,7 +21,7 @@ class EntrypointTests(unittest.TestCase):
                 self.assertIn('SDD' if flag == '--version' else 'web', result.stdout)
 
     def test_entrypoint_delegates_arguments_without_package_install(self):
-        for command in ('web', 'controller', 'browser-check', 'view', 'inventory'):
+        for command in ('web', 'controller', 'browser-check', 'view', 'inventory', 'bind-read'):
             with self.subTest(command=command):
                 result = self.invoke(command, '--help')
                 self.assertEqual(result.returncode, 0, result.stderr)
