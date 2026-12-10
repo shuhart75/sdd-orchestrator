@@ -12,6 +12,7 @@ from general_plan import validate_plan
 from operator_worker import perform
 from project_checks import MODES, STAND, TRACKER, ProjectChecks, register
 from test_diagnostics import read_sections
+from transport import parse_events, planning_search_timeout_only
 
 
 class RegisteredProjectChecksTests(unittest.TestCase):
@@ -87,7 +88,34 @@ class RegisteredProjectChecksTests(unittest.TestCase):
         def agent(cli, cwd, prompt, log, **kwargs):
             if 'Спланируй только' in prompt:
                 self.assertIn('RUN-[0-9]+', prompt)
-                return {'ok':True, 'text':json.dumps(proposal)}
+                calls = [
+                    ('list_directory', 'a', "Error listing directory: ENOENT: no such file or directory, stat 'optional'"),
+                    ('grep_search', 'b', 'ripgrep timed out'),
+                ]
+                rows = [
+                    {'type':'assistant', 'message':{'content':[
+                        {'type':'tool_use', 'id':key, 'name':name} for name, key, _ in calls]}},
+                    {'type':'user', 'message':{'content':[
+                        {'type':'tool_result', 'tool_use_id':key, 'is_error':True, 'content':error}
+                        for _, key, error in calls]}},
+                    {'type':'result', 'subtype':'success', 'is_error':False, 'result':json.dumps(proposal)},
+                ]
+                log.mkdir(parents=True)
+                events = log/'stdout.jsonl'
+                def write(rows):
+                    events.write_text(''.join(json.dumps(row)+'\n' for row in rows), encoding='utf-8')
+
+                write(rows)
+                result = {**parse_events(events), 'returncode':0}
+                self.assertTrue(planning_search_timeout_only(result))
+                self.assertFalse(planning_search_timeout_only({**result, 'timed_out':True}))
+                self.assertFalse(planning_search_timeout_only({**result, 'text':'different draft'}))
+                rows[0]['message']['content'][0]['name'] = 'run_shell_command'
+                write(rows)
+                self.assertFalse(planning_search_timeout_only({**parse_events(events), 'returncode':0}))
+                rows[0]['message']['content'][0]['name'] = 'list_directory'
+                write(rows)
+                return result
             self.assertIn('Независимо проверь', prompt)
             self.assertIn('applied', prompt)
             self.assertIn('RUN-23', prompt)
