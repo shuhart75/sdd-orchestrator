@@ -704,7 +704,8 @@ class GeneralPlan:
             audit.pop('recovery', None)
             audit.pop('resume_phase', None)
             self.persist()
-        context = {key:value for key, value in self.state.items() if key not in ('step_journal', 'final_review')}
+        context = {key:value for key, value in self.state.items()
+                   if key not in ('step_journal', 'final_review', 'read_replacements')}
         instruction = FINAL
         reports = self.check_reports(self.state['steps'])
         if reports:

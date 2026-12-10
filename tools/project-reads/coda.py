@@ -40,6 +40,19 @@ def require(value, pattern):
     return value
 
 
+def analytics_root():
+    path = Path(command('workspace.py', 'project-root'))
+    local_path(path, PROJECT)
+    if path == PROJECT or not path.is_dir():
+        raise ValueError('Штатная команда не подтвердила корень аналитики.')
+    return path
+
+
+def require_release(scope, release):
+    if (scope['kind'] != 'release' or scope['ids'] != [release] or scope['provider'] != 'sbertrek'):
+        raise ValueError('Сохранённый запуск относится к другой области.')
+
+
 def tracker_result(run_id, release):
     require(run_id, RUN)
     require(release, RELEASE)
@@ -47,9 +60,9 @@ def tracker_result(run_id, release):
     scope_file = state/'tracker-runs'/run_id/'scope.json'
     scope = load(scope_file, state)
     selected = scope['scope']
-    if (scope['run_id'] != run_id or selected['kind'] != 'release' or selected['ids'] != [release]
-            or selected['provider'] != 'sbertrek'):
-        raise ValueError('Сохранённый запуск относится к другой области.')
+    if scope['run_id'] != run_id:
+        raise ValueError('Идентификатор сохранённого запуска изменился.')
+    require_release(selected, release)
     result = json.loads(command('trackerctl.py', 'result-status', '--run-id', run_id))
     if result.get('run_id') != run_id or result.get('collection_complete') is not True:
         raise ValueError('Штатная команда не подтвердила результат указанного запуска.')
@@ -60,6 +73,60 @@ def tracker_result(run_id, release):
         actualization_complete=application['actualization_complete'], scope=selected,
         scope_file=str(scope_file), reconciled_file=str(result_dir/'reconciled.json'),
         reconciled_sha256=result['reconciled_sha256'], history_directory=str(result_dir/'history'))
+
+
+def layout_entry(project, key, index, layout):
+    limitations = []
+    quarter = None
+    if index is not None:
+        if key not in index['deliveries']:
+            return dict(delivery_key=key, limitations=['Поставка отсутствует в delivery-index.json.'])
+        quarter = index['deliveries'][key]['quarter']
+    else:
+        limitations.append('Для прежней структуры квартал поставки не указан в реестре.')
+    root = layout.feature_root(project, key)
+    if index is not None and root.is_dir():
+        layout.exchange_binding(project, key)
+    quarter_path = layout.quarter_root(project, quarter) if quarter is not None else None
+    if quarter_path is not None and not quarter_path.is_dir():
+        limitations.append('Каталог квартала отсутствует.')
+    if not root.is_dir():
+        limitations.append('Каталог поставки отсутствует.')
+    paths = {'feature_root': root, 'tasks_file': root/'execution/tasks.md',
+             'qa_groups_file': root/'execution/qa-groups.json'}
+    if quarter_path is not None:
+        paths['quarter_root'] = quarter_path
+    for name, path in paths.items():
+        if path.resolve() != path or not path.is_relative_to(project):
+            raise ValueError('Путь поставки выходит за пределы аналитики.')
+        if name.endswith('_file') and not path.is_file():
+            limitations.append('Отсутствует ' + path.relative_to(root).as_posix() + '.')
+    return dict(delivery_key=key, quarter=quarter, limitations=limitations,
+                **{name: path.relative_to(project).as_posix() for name, path in paths.items()})
+
+
+def release_layout(run_id, release):
+    require(run_id, RUN)
+    require(release, RELEASE)
+    project = analytics_root()
+    scripts = local_path(PROJECT/'scripts', PROJECT)
+    # These are the same trusted harness modules used by trackerctl release-preview.
+    sys.path.insert(0, str(scripts))
+    import project_layout
+    from tracker_release import release_owners
+    from tracker_workflow import verified_result
+
+    completion, result = verified_result(run_id)
+    require_release(result['scope'], release)
+    owners = release_owners(project, result)
+    index = project_layout.layout(project)
+    deliveries = [layout_entry(project, key, index, project_layout) for key in owners['selected_features']]
+    unresolved = [item['key'] for item in owners['items'] if item['question_required']]
+    return f'Сверены пути {len(deliveries)} поставок для {release}.', dict(
+        release=release, run_id=run_id, project_root=str(project),
+        reconciled_sha256=completion['reconciled_sha256'], deliveries=deliveries,
+        ownership_ready=owners['ownership_ready'], ownership_blockers=owners['blockers'],
+        unresolved_owners=unresolved, ownership_table=owners['ownership_table'])
 
 
 def release_evidence(assignments, assignment_id, release):
@@ -104,15 +171,13 @@ def main():
         request = json.load(sys.stdin)
         args = request['arguments']
         if request['operation'] == 'coda.analytics-root':
-            path = Path(command('workspace.py', 'project-root'))
-            local_path(path, PROJECT)
-            if path == PROJECT or not path.is_dir():
-                raise ValueError('Штатная команда не подтвердила корень аналитики.')
-            message, data = 'Корень аналитики подтверждён.', {'project_root': str(path)}
+            message, data = 'Корень аналитики подтверждён.', {'project_root': str(analytics_root())}
         elif request['operation'] == 'coda.tracker-result':
             message, data = tracker_result(**args)
         elif request['operation'] == 'coda.release-evidence':
             message, data = release_evidence(request['assignments'], **args)
+        elif request['operation'] == 'coda.release-layout':
+            message, data = release_layout(**args)
         else:
             raise ValueError('Неизвестная операция Coda.')
     except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
