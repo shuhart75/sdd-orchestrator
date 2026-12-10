@@ -16,6 +16,8 @@ def step_binding(step):
     value = [step[key] for key in ('id', 'title', 'mode', 'check', 'depends_on')]
     if 'operation' in step:
         value.append(step['operation'])
+    if 'operation_revision' in step:
+        value.extend((step['operation_revision'], step['arguments']))
     return hashlib.sha256(json.dumps(value, ensure_ascii=False).encode()).hexdigest()
 
 
