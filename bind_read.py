@@ -1,4 +1,4 @@
-"""Replace a stopped technical read step with an operator-selected registered read."""
+"""Recover a stopped technical read step in an ordinary assignment."""
 import argparse
 import json
 from pathlib import Path
@@ -31,7 +31,7 @@ def bind(folder, project, selector, operation, arguments, manifest):
         raise ValueError('Сначала остановите поручение и дождитесь завершения процесса.') from exc
 
 
-def bind_locked(folder, project, selector, operation, arguments, config):
+def paused_assignment(folder, project):
     paths = {name: folder/(name + '.json') for name in ('request', 'state', 'general-plan')}
     if any(path.is_symlink() for path in paths.values()):
         raise ValueError('Файлы поручения недоступны.')
@@ -40,6 +40,18 @@ def bind_locked(folder, project, selector, operation, arguments, config):
             or request['intent']['brief']['project'] != str(project) or plan.get('procedure')
             or state['status'] not in ('waiting', 'stopped', 'failed')):
         raise ValueError('Требуется остановленное обычное поручение этого проекта.')
+    return paths, state, plan
+
+
+def technical_read(step):
+    if (step['mode'] != 'read' or step['status'] != 'question' or step.get('resume_phase') != 'read'
+            or step.get('operation') or step.get('attached_evidence')
+            or not step.get('question') or step.get('recovery_note') != step['question']):
+        raise ValueError('Требуется обычный шаг чтения, остановленный технической ошибкой.')
+
+
+def bind_locked(folder, project, selector, operation, arguments, config):
+    paths, state, plan = paused_assignment(folder, project)
     matches = [step for step in plan['steps'] if selector in (step['id'], step['title'])]
     if len(matches) != 1:
         previous = [item['step']['id'] for item in plan.get('read_replacements', [])
@@ -55,10 +67,7 @@ def bind_locked(folder, project, selector, operation, arguments, config):
         if old is not None:
             finish_binding(paths['state'], state, old)
             return step['id']
-    if (step['mode'] != 'read' or step['status'] != 'question' or step.get('resume_phase') != 'read'
-            or step.get('operation') or step.get('attached_evidence')
-            or not step.get('question') or step.get('recovery_note') != step['question']):
-        raise ValueError('Замена доступна для обычного шага чтения, остановленного технической ошибкой.')
+    technical_read(step)
     validate_question(state, step)
     replacement = dict(step=step.copy(), operation=operation, at=time.time())
     plan.setdefault('read_replacements', []).append(replacement)
@@ -70,6 +79,37 @@ def bind_locked(folder, project, selector, operation, arguments, config):
     save(paths['general-plan'], plan)
     finish_binding(paths['state'], state, step)
     return step['id']
+
+
+def retry_read(folder, project, selector):
+    project = project.resolve(strict=True)
+    if not folder.is_dir() or folder.is_symlink():
+        raise ValueError('Поручение не найдено.')
+    try:
+        with FileLock(folder/'worker.lock'):
+            paths, state, plan = paused_assignment(folder, project)
+            matches = [step for step in plan['steps'] if selector in (step['id'], step['title'])]
+            if len(matches) != 1:
+                raise ValueError('Укажите точный ID или уникальное название шага.')
+            step, = matches
+            if step['status'] == 'pending' and step.get('read_retry_decision'):
+                finish_binding(paths['state'], state, {'decision': step['read_retry_decision']})
+                return step['id']
+            technical_read(step)
+            validate_question(state, step)
+            decision = step['decision']
+            if not re.fullmatch(r'[a-f0-9]{32}', decision) or (folder/('reply-' + decision + '.json')).exists():
+                raise ValueError('Проверьте текущий вопрос и сохранённый ответ перед повтором.')
+            step['read_retry_decision'] = decision
+            step.update(status='pending', updated_at=time.time())
+            step.get('recovery', {}).pop('read', None)
+            for key in ('decision', 'question', 'resume_phase', 'recovery_note'):
+                step.pop(key, None)
+            save(paths['general-plan'], plan)
+            finish_binding(paths['state'], state, {'decision': decision})
+            return step['id']
+    except BlockingIOError as exc:
+        raise ValueError('Сначала остановите поручение и дождитесь завершения процесса.') from exc
 
 
 def validate_question(state, step):
@@ -86,20 +126,31 @@ def finish_binding(path, state, step):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--checks-project', required=True, type=Path)
-    parser.add_argument('--project-read-operations', required=True, type=Path)
+    parser.add_argument('--project-read-operations', type=Path)
     parser.add_argument('--assignment', required=True)
     parser.add_argument('--step', required=True)
-    parser.add_argument('--operation', required=True)
-    parser.add_argument('--arguments', required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--operation')
+    mode.add_argument('--retry', action='store_true')
+    parser.add_argument('--arguments')
     args = parser.parse_args(argv)
     if not re.fullmatch(r'[a-f0-9]{32}', args.assignment):
         parser.error('Некорректный идентификатор поручения.')
+    if args.retry and (args.arguments is not None or args.project_read_operations is not None):
+        parser.error('Для --retry не нужны --arguments и --project-read-operations.')
+    if args.operation is not None and (args.arguments is None or args.project_read_operations is None):
+        parser.error('Для --operation укажите --arguments и --project-read-operations.')
     try:
-        step = bind(app_root()/'operator-control'/args.assignment, args.checks_project, args.step,
-                    args.operation, json.loads(args.arguments), args.project_read_operations)
+        folder = app_root()/'operator-control'/args.assignment
+        if args.retry:
+            step = retry_read(folder, args.checks_project, args.step)
+        else:
+            step = bind(folder, args.checks_project, args.step, args.operation,
+                        json.loads(args.arguments), args.project_read_operations)
     except (OSError, SyntaxError, ValueError, TypeError, KeyError) as exc:
         parser.error(str(exc))
-    print(f'Шаг {step} связан с {args.operation}. Продолжите поручение с сохранённого шага.')
+    detail = 'готов к повтору' if args.retry else f'связан с {args.operation}'
+    print(f'Шаг {step} {detail}. Продолжите поручение с сохранённого шага.')
     return 0
 
 
