@@ -1,5 +1,6 @@
 """Durable plans for assignments executed in the user's project folder."""
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from functools import partial
 import json
 import re
 import time
@@ -17,6 +18,7 @@ import project_reads
 PLANNING = """Сначала прочитай применимые инструкции LLM (AGENTS.md, GIGACODE.md и ссылки из них),
 затем нужные материалы проекта. Найди зарегистрированную процедуру и используй её как есть.
 Спланируй только запрошенную работу. Раздели независимые исследования на шаги read.
+Указывай зависимость, если для шага нужен результат другого шага.
 Изменения и штатные команды, способные менять состояние, относятся к write.
 Для каждого шага укажи проверяемый результат. Приведи реальные источники (путь и найденное правило).
 Верни JSON {"sources":["источник и правило"],"steps":[{"id":"a","title":"действие",
@@ -311,6 +313,13 @@ class GeneralPlan:
         return arguments
 
     def registered_step(self, step):
+        execute = self.prepare_registered_step(step)
+        if execute:
+            receipt = execute()
+            self.check_cancel()
+            self.accept_registered_step(step, receipt)
+
+    def prepare_registered_step(self, step):
         name = step['operation']
         revision = step.get('operation_revision')
         config = self.checks.read_config(name, revision) if self.checks and revision else None
@@ -347,20 +356,23 @@ class GeneralPlan:
         attempt = uuid.uuid4().hex
         step.update(status='running', check_attempt=attempt, updated_at=time.time())
         self.persist()
+        provenance = dict(step=step['id'], operation=name, attempt=attempt, binding=binding, before=fingerprint)
+        return partial(self.execute_registered_step, config, arguments, provenance, directory/(attempt + '.json'))
+
+    def execute_registered_step(self, config, arguments, provenance, path):
+        name = provenance['operation']
         started = time.time()
         if config is not None:
             receipt = project_reads.invoke(self.checks.registry, name, config, arguments,
                                            self.checks.project, self.path.parent.parent, self.cancel)
             receipt['arguments'] = arguments
-            after = revision
+            after = config['revision']
         else:
             receipt = self.checks.run(name, self.cancel)
             after = self.checks.fingerprint(name)
-        receipt.update(step=step['id'], operation=name, attempt=attempt, binding=binding, started_at=started,
-                       finished_at=time.time(), before=fingerprint, after=after)
-        save(directory/(attempt + '.json'), receipt)
-        self.check_cancel()
-        self.accept_registered_step(step, receipt)
+        receipt.update(**provenance, started_at=started, finished_at=time.time(), after=after)
+        save(path, receipt)
+        return receipt
 
     def accept_registered_step(self, step, receipt):
         if receipt['status'] == 'passed':
@@ -526,13 +538,37 @@ class GeneralPlan:
             self.persist()
 
     def read_batch(self, steps):
+        jobs = []
+        failures = []
         for step in steps:
-            step.update(status='running', updated_at=time.time())
+            if step.get('operation'):
+                try:
+                    execute = self.prepare_registered_step(step)
+                except (Blocked, ValueError, OSError) as exc:
+                    failures.append(exc)
+                else:
+                    if execute:
+                        jobs.append((step, execute))
+            else:
+                step.update(status='running', updated_at=time.time())
+                jobs.append((step, partial(self.request_step, step, 'read', 'research', STEP)))
         self.persist()
-        with ThreadPoolExecutor(max_workers=len(steps)) as pool:
-            futures = {pool.submit(self.request_step, step, 'read', 'research', STEP):step for step in steps}
-            for future in as_completed(futures):
-                self.complete_step(futures[future], 'read', future.result, self.accept_output)
+        if jobs:
+            with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+                futures = {pool.submit(execute): step for step, execute in jobs}
+                for future in as_completed(futures):
+                    step = futures[future]
+                    try:
+                        if step.get('operation'):
+                            receipt = future.result()
+                            self.check_cancel()
+                            self.accept_registered_step(step, receipt)
+                        else:
+                            self.complete_step(step, 'read', future.result, self.accept_output)
+                    except (Blocked, ValueError, OSError) as exc:
+                        failures.append(exc)
+        if failures:
+            raise failures[0]
 
     def write_step(self, step):
         # Two assignments may target the same registered project.
@@ -574,11 +610,6 @@ class GeneralPlan:
                                    lambda: self.request_step(step, 'reconcile', 'review', RECONCILE),
                                    self.accept_output)
                 return
-        registered_read = next((s for s in eligible if s['status'] == 'pending'
-                                and s['mode'] == 'read' and s.get('operation')), None)
-        if registered_read:
-            self.registered_step(registered_read)
-            return
         reads = [s for s in eligible if s['status']=='pending' and s['mode']=='read']
         if reads:
             self.read_batch(reads[:3])

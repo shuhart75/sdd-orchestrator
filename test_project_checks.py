@@ -10,6 +10,7 @@ from compact_diagnostics import collect_general
 from controller import read, save
 from general_plan import validate_plan
 from operator_worker import perform
+import project_reads
 from project_checks import MODES, STAND, TRACKER, ProjectChecks, register
 from test_diagnostics import read_sections
 from transport import parse_events, planning_search_timeout_only
@@ -66,6 +67,8 @@ class RegisteredProjectChecksTests(unittest.TestCase):
             'with Path("calls.txt").open("a") as log: log.write(request["operation"] + "\\n")\n'
             'if request["operation"] == "fixture.resolve":\n'
             '    result = {"run_id": "RUN-23"}\n'
+            'elif request["operation"] == "fixture.verify":\n'
+            '    result = {"evidence": "verified"}\n'
             'else:\n'
             '    assert request["arguments"] == {"run_id": "RUN-23"}\n'
             '    result = {"state": "applied"}\n'
@@ -73,6 +76,7 @@ class RegisteredProjectChecksTests(unittest.TestCase):
         manifest = self.root/'manifest.json'
         save(manifest, dict(version=1, script=adapter.name, operations={
             'fixture.resolve': dict(title='Resolve', check='Resolved ID', parameters={}),
+            'fixture.verify': dict(title='Verify', check='Verified evidence', parameters={}),
             'fixture.status': dict(title='Inspect', check='Confirmed status',
                                    parameters={'run_id':'RUN-[0-9]+'}),
         }))
@@ -81,9 +85,19 @@ class RegisteredProjectChecksTests(unittest.TestCase):
         proposal = dict(sources=[], steps=[
             dict(id='resolve', title='Resolve', check='Resolved ID', mode='read', depends_on=[],
                  operation='fixture.resolve'),
-            dict(id='status', title='Inspect', check='Confirmed status', mode='read', depends_on=['resolve'],
+            dict(id='verify', title='Verify', check='Verified evidence', mode='read', depends_on=[],
+                 operation='fixture.verify'),
+            dict(id='research', title='Inspect', check='Inspected sources', mode='read', depends_on=[]),
+            dict(id='status', title='Inspect', check='Confirmed status', mode='read', depends_on=['resolve', 'verify'],
                  operation='fixture.status', arguments={'run_id':{'step':'resolve','field':'run_id'}}),
         ])
+        ready = threading.Barrier(3, timeout=8)
+        invoke = project_reads.invoke
+
+        def invoke_with_overlap(registry, operation, config, arguments, project, assignments, cancel):
+            if operation in ('fixture.resolve', 'fixture.verify'):
+                ready.wait()
+            return invoke(registry, operation, config, arguments, project, assignments, cancel)
 
         def agent(cli, cwd, prompt, log, **kwargs):
             if 'Спланируй только' in prompt:
@@ -116,18 +130,27 @@ class RegisteredProjectChecksTests(unittest.TestCase):
                 rows[0]['message']['content'][0]['name'] = 'list_directory'
                 write(rows)
                 return result
+            if 'Выполни только указанный шаг' in prompt:
+                ready.wait()
+                return {'ok':True, 'text':'{"result":"Sources inspected."}'}
+            if 'Проверь критерий шага' in prompt:
+                return {'ok':True, 'text':'{"accepted":true}'}
             self.assertIn('Независимо проверь', prompt)
             self.assertIn('applied', prompt)
             self.assertIn('RUN-23', prompt)
             return {'ok':True, 'text':'{"result":"Confirmed status."}'}
 
-        self.assertEqual(self.run_assignment(registry, agent), 0, read(self.folder/'state.json'))
+        with patch('project_reads.invoke', side_effect=invoke_with_overlap):
+            self.assertEqual(self.run_assignment(registry, agent), 0, read(self.folder/'state.json'))
         steps = read(self.folder/'general-plan.json')['steps']
         last = steps[-1]
         path = self.folder/'registered-checks'/(last['check_attempt'] + '.json')
         receipt = read(path)
         self.assertEqual(receipt['arguments'], {'run_id':'RUN-23'})
         self.assertEqual(receipt['data'], {'state':'applied'})
+        receipts = [read(self.folder/'registered-checks'/(step['check_attempt']+'.json')) for step in steps[:2]]
+        self.assertLess(max(item['started_at'] for item in receipts), min(item['finished_at'] for item in receipts))
+        self.assertLessEqual(max(item['finished_at'] for item in receipts), receipt['started_at'])
 
         # Losing the step update after the receipt was saved must not rerun a read.
         receipt['finished_at'] = 1
@@ -136,12 +159,14 @@ class RegisteredProjectChecksTests(unittest.TestCase):
         plan['steps'][-1]['status'] = 'running'
         save(self.folder/'general-plan.json', plan)
         self.assertEqual(self.run_assignment(registry, agent), 0, read(self.folder/'state.json'))
-        self.assertEqual((self.project/'calls.txt').read_text().splitlines(), ['fixture.resolve', 'fixture.status'])
+        calls = (self.project/'calls.txt').read_text().splitlines()
+        self.assertEqual(sorted(calls[:-1]), ['fixture.resolve', 'fixture.verify'])
+        self.assertEqual(calls[-1], 'fixture.status')
 
         checks = ProjectChecks(registry, self.project)
         with self.assertRaisesRegex(ValueError, 'Недопустимое значение'):
             validate_plan(dict(sources=[], steps=[dict(
-                proposal['steps'][1], depends_on=[], arguments={'run_id':'RUN-23; touch a'})]),
+                proposal['steps'][-1], depends_on=[], arguments={'run_id':'RUN-23; touch a'})]),
                 checks.plan_operations())
 
     def test_two_registered_checks_run_from_normal_assignment_and_reuse_saved_receipt(self):
