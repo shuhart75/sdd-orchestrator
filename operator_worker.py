@@ -2,6 +2,7 @@
 import argparse
 import json
 from pathlib import Path
+from threading import RLock
 import time
 import uuid
 
@@ -18,6 +19,7 @@ class WizardCancelled(Blocked):
 class WebUI:
     def __init__(self, folder):
         self.folder = Path(folder)
+        self.lock = RLock()
         self.state = {'status': 'running', 'phase': 'preparation', 'messages': []}
         saved = self.folder/'state.json'
         if saved.is_file():
@@ -27,15 +29,16 @@ class WebUI:
         self.write()
 
     def write(self, **values):
-        self.state.update(values)
-        if values.get('artifact'):
-            self.state['artifact_sha256'] = digest(values['artifact'])
-        self.state['updated_at'] = time.time()
-        save(self.folder/'state.json', self.state)
+        with self.lock:
+            self.state.update(values)
+            if values.get('artifact'):
+                self.state['artifact_sha256'] = digest(values['artifact'])
+            self.state['updated_at'] = time.time()
+            save(self.folder/'state.json', self.state)
 
     def notify(self, message):
-        self.state['messages'] = (self.state['messages'] + [str(message)])[-12:]
-        self.write()
+        with self.lock:
+            self.write(messages=(self.state['messages'] + [str(message)])[-12:])
 
     def ask(self, kind, title, options=None, *, question_id=None):
         key = question_id or uuid.uuid4().hex

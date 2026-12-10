@@ -695,8 +695,10 @@ def collect_general(root, destination):
     plan = status.pop('plan', None)
     _add_general_assignment_context(out, state, redact)
     if plan:
-        status['steps'] = [{'status':step['status'], 'mode':step['mode'], 'at':step.get('updated_at')}
-                           for step in plan['steps']]
+        status['steps'] = [
+            {'id':step['id'], 'status':step['status'], 'mode':step['mode'], 'at':step.get('updated_at'),
+             **{key:step[key] for key in ('parent_step', 'substep_ids') if key in step}}
+            for step in plan['steps']]
         status['recovery_attempted'] = bool(plan.get('recovery'))
         steps = [step for step in plan['steps'] if step.get('operation') and
                  any(isinstance(step.get(key), str) for key in ('check_attempt', 'procedure_attempt'))]
