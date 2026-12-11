@@ -5,6 +5,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -27,6 +28,8 @@ CRITERIA = {
     TRACKER: 'Фактический вывод config-status содержит must_stop=false и gaps=[], код выхода 0.',
     STAND: 'Настроенный локальный адрес проверки готовности отвечает HTTP 200.',
 }
+# Explicit aliases for local operations that can replace a refused model call.
+RECOVERABLE_COMMANDS = {TRACKER: ('python3', 'scripts/trackerctl.py', 'config-status')}
 
 
 def snapshot_tracker(directory, scripts):
@@ -102,6 +105,26 @@ class ProjectChecks:
 
     def plan_operations(self):
         return {**dict.fromkeys(self.checks), **self.reads}
+
+    def recovery_operation(self, criterion, call):
+        command = call.get('command')
+        if not isinstance(command, str) or call.get('is_background', False) is not False:
+            return None
+        for key in ('directory', 'dir_path', 'cwd', 'workdir'):
+            if key in call:
+                directory = call[key]
+                if not isinstance(directory, str) or Path(directory) not in (self.project, Path('.')):
+                    return None
+        try:
+            argv = tuple(shlex.split(command))
+        except ValueError:
+            return None
+        if argv[:3] == ('cd', str(self.project), '&&'):
+            argv = argv[3:]
+        for operation, registered in RECOVERABLE_COMMANDS.items():
+            if (operation in self.checks and argv == registered
+                    and ('`' + ' '.join(registered) + '`') in criterion):
+                return operation
 
     def read_config(self, name, revision):
         config = self.reads.get(name)

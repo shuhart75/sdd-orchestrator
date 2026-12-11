@@ -8,10 +8,10 @@ from unittest.mock import Mock, patch
 
 from bind_read import bind, retry_read
 from compact_diagnostics import collect_general
-from controller import read, save
+from controller import Interrupted, read, save
 from general_evidence import step_binding
 from general_plan import GeneralPlan, validate_plan
-from operator_worker import perform
+from operator_worker import WebUI, perform
 import project_reads
 from project_checks import MODES, STAND, TRACKER, ProjectChecks, register
 from test_diagnostics import read_sections
@@ -60,6 +60,85 @@ class RegisteredProjectChecksTests(unittest.TestCase):
         with patch('bootstrap.find_cli', return_value='gigacode'), \
                 patch('general_assignment.run_session', side_effect=agent):
             return perform(self.folder, check_registry=registry)
+
+    def test_saved_denied_check_recovers_without_asking_the_operator(self):
+        command = 'python3 scripts/trackerctl.py config-status'
+        original_check = f'`{command}` выполнен отдельно без пайпов; при остановке соблюдён контракт.'
+        accepted = dict(id='accepted', mode='read', title='Accepted', check='Verified', depends_on=[],
+                        status='done', result='Saved evidence')
+        gate = dict(id='gate', mode='read', title='Tracker stop gate', check=original_check,
+                    depends_on=['accepted'], status='pending')
+        save(self.folder/'general-plan.json', dict(sources=[], answers=[], steps=[accepted, gate]))
+        registry = self.configure(tracker=True)
+        denied_calls = []
+
+        def denied(cli, cwd, prompt, log, **kwargs):
+            self.assertEqual(kwargs['approval_mode'], 'plan')
+            self.assertTrue(log.name.startswith('research-'))
+            denied_calls.append(log.name)
+            rows = [
+                {'type':'assistant', 'message':{'content':[
+                    {'type':'tool_use', 'id':'call', 'name':'run_shell_command',
+                     'input':{'command':command, 'directory':str(self.project)}}]}},
+                {'type':'user', 'message':{'content':[
+                    {'type':'tool_result', 'tool_use_id':'call', 'is_error':True,
+                     'content':'Plan mode could not determine whether this shell command is read-only, '
+                               'and no approval surface is available. The command was not run; '
+                               'Plan mode remains active.'}]}},
+                {'type':'result', 'subtype':'success',
+                 'permission_denials':[{'tool_name':'run_shell_command', 'tool_use_id':'call'}],
+                 'result':'{"result":"Unverified claim"}'},
+            ]
+            log.mkdir(parents=True)
+            events = log/'stdout.jsonl'
+            events.write_text(''.join(json.dumps(row)+'\n' for row in rows), encoding='utf-8')
+            return {**parse_events(events), 'returncode':0}
+
+        # Reproduce the legacy state after the model's retry is also denied.
+        with patch.object(GeneralPlan, 'recover_registered_check', return_value=False), \
+                patch.object(WebUI, 'poll_answer', side_effect=Interrupted('Stopped at old question')):
+            self.assertEqual(self.run_assignment(registry, denied), 130)
+        parked = read(self.folder/'general-plan.json')['steps'][1]
+        self.assertEqual(parked['status'], 'question')
+        self.assertEqual(len(denied_calls), 2)
+
+        calls = []
+        def resumed(cli, cwd, prompt, log, **kwargs):
+            self.assertEqual(kwargs['approval_mode'], 'plan')
+            self.assertTrue(log.name.startswith('review-'))
+            self.assertIn('tracker-config-ready', prompt)
+            self.assertIn(original_check, prompt)
+            calls.append(log.name)
+            return {'ok':True, 'text':('{"accepted":true}' if len(calls) == 1
+                                      else '{"result":"Tracker gate confirmed."}')}
+
+        with patch.object(WebUI, 'poll_answer') as ask:
+            self.assertEqual(self.run_assignment(registry, resumed), 0, read(self.folder/'state.json'))
+            ask.assert_not_called()
+        previous, recovered = read(self.folder/'general-plan.json')['steps']
+        self.assertEqual(previous, accepted)
+        self.assertEqual(recovered['status'], 'done')
+        self.assertEqual(recovered['operation'], TRACKER)
+        self.assertEqual(recovered['mode'], 'write')
+        self.assertEqual(recovered['check'], original_check)
+        self.assertEqual(recovered['depends_on'], gate['depends_on'])
+        receipts = list((self.folder/'registered-checks').glob('*.json'))
+        self.assertEqual(len(receipts), 1)
+        self.assertEqual(read(receipts[0])['binding'], step_binding(recovered))
+        self.assertEqual(len(calls), 2)
+
+    def test_recovery_matches_only_registered_invocation_and_project(self):
+        checks = ProjectChecks(self.configure(tracker=True), self.project)
+        command = 'python3 scripts/trackerctl.py config-status'
+        criterion = f'`{command}` выполнен'
+        self.assertEqual(checks.recovery_operation(criterion, {'command':command}), TRACKER)
+        self.assertEqual(checks.recovery_operation(
+            criterion, {'command':f'cd "{self.project}" && {command}'}), TRACKER)
+        for call in ({'command':command + ' && git status'}, {'command':command, 'directory':str(self.root)},
+                     {'command':command, 'is_background':True}):
+            self.assertIsNone(checks.recovery_operation(criterion, call))
+        self.assertIsNone(checks.recovery_operation('Другой критерий', {'command':command}))
+        self.assertIsNone(ProjectChecks(None, self.project).recovery_operation(criterion, {'command':command}))
 
     def test_project_reads_transfer_checked_data_and_reuse_receipt(self):
         adapter = self.root/'adapter.py'
