@@ -825,6 +825,144 @@ class ProjectWorkspaceTests(unittest.TestCase):
         self.assertEqual(read(folder/'state.json')['result'], 'Источник input')
         self.assertEqual(read(folder/'state.json')['answers'][0]['operator'], 'Вариант Б')
 
+    def test_step_decision_retries_partial_search_using_the_saved_check_receipt(self):
+        from general_evidence import step_binding
+        from general_plan import FINAL
+        from operator_worker import perform, WebUI
+        from transport import parse_events
+
+        folder = self.root/'control'/self.new_task()
+        prerequisite = dict(id='check', mode='read', title='Проверить источник', check='Источник подтверждён',
+                            depends_on=[], status='done', result='Проверка прошла',
+                            operation='fixture.read', operation_revision='a'*64, arguments={},
+                            check_attempt='b'*32)
+        step = dict(id='reviewed', mode='write', title='Проверить запись', check='Запись подтверждена',
+                    depends_on=['check'], status='question', resume_phase='review',
+                    candidate='Запись выполнена', question='Где точный источник?')
+        save(folder/'general-plan.json', dict(steps=[prerequisite, step], sources=[], answers=[]))
+        save(folder/'registered-checks'/('b'*32+'.json'), dict(
+            status='passed', operation='fixture.read', attempt='b'*32, after='a'*64,
+            binding=step_binding(prerequisite), arguments={}, data={'proof': 'receipt fixture'}))
+        sessions = []
+
+        def session(cli, cwd, prompt, log, *, approval_mode, **kwargs):
+            role = log.name.partition('-')[0]
+            sessions.append(log.name)
+            self.assertEqual(approval_mode, 'plan')
+            if FINAL in prompt:
+                return {'ok': True, 'text': '{"result":"Проверено"}'}
+            data = next(json.loads(line) for line in prompt.splitlines() if line.startswith('{"step":'))
+            if role == 'decision':
+                self.assertEqual(data['step']['question'], step['question'])
+                self.assertIn('receipt fixture', data['registered_check_reports']['check']['data'])
+                self.assertNotIn('plan', data)
+                if len(sessions) == 2:
+                    self.assertIn('Поиск прервался и вернул частичные совпадения', prompt)
+                    return {'ok': True, 'text': '{"use_check":"check"}'}
+                log.mkdir(parents=True)
+                events = log/'stdout.jsonl'
+                rows = [
+                    {'type':'assistant', 'message':{'content':[
+                        {'type':'tool_use','id':'search','name':'grep_search'}]}},
+                    {'type':'user', 'message':{'content':[
+                        {'type':'tool_result','tool_use_id':'search','is_error':True,
+                         'content': ('Found 10 matches\n[Search stopped early — partial result: 10 matches collected '
+                                     'before the search timed out. More matches may exist; narrow the '
+                                     'search (a more specific path, pattern, or glob filter) to complete it.]')}]}},
+                    {'type':'result', 'subtype':'success', 'result':'{"answer":"Непроверенное совпадение"}'},
+                ]
+                events.write_text(''.join(json.dumps(row)+'\n' for row in rows), encoding='utf-8')
+                return {**parse_events(events), 'returncode':0}
+            self.assertEqual(role, 'review')
+            self.assertEqual(data['step']['candidate'], step['candidate'])
+            self.assertIn('Сверь критерий по принятой штатной проверке check', data['step_answers'][0]['auditor'])
+            return {'ok': True, 'text': '{"accepted":true}'}
+
+        with patch('bootstrap.find_cli', return_value='gigacode'), \
+                patch('general_assignment.run_session', side_effect=session), \
+                patch.object(WebUI, 'poll_answer') as ask:
+            self.assertEqual(perform(folder), 0, read(folder/'state.json'))
+            ask.assert_not_called()
+        self.assertEqual([name.partition('-')[0] for name in sessions], ['decision', 'decision', 'review', 'review'])
+        plan = read(folder/'general-plan.json')
+        self.assertEqual(plan['steps'][0], prerequisite)
+        self.assertEqual(plan['steps'][1]['result'], step['candidate'])
+        self.assertEqual(plan['steps'][1]['recovery_history'][0]['session'], sessions[0])
+        self.assertEqual([item['phase'] for item in plan['steps'][1]['attempts']], ['decision', 'decision', 'review'])
+
+    def test_blocked_step_decision_resumes_without_repeating_the_write(self):
+        from compact_diagnostics import collect_general
+        from general_plan import FINAL
+        from operator_worker import perform, WebUI
+        from test_diagnostics import read_sections
+
+        key = self.new_task()
+        folder = self.root/'control'/key
+        write = dict(id='write', mode='write', title='Применить изменение', check='Проверить запись',
+                     depends_on=[], status='question', question='Где квитанция?')
+        dependent = dict(id='next', mode='write', title='Продолжить', check='Проверить итог',
+                         depends_on=['write'], status='pending')
+        independent = dict(id='other', mode='read', title='Независимая проверка', check='Сверить файл',
+                           depends_on=[], status='question', question='Какой файл?')
+        save(folder/'general-plan.json', dict(steps=[write, dependent, independent], sources=[], answers=[]))
+        calls = []
+
+        def session(cli, cwd, prompt, log, *, approval_mode, **kwargs):
+            role = log.name.partition('-')[0]
+            calls.append(role)
+            self.assertEqual(approval_mode, 'plan')
+            data = next(json.loads(line) for line in prompt.splitlines() if line.startswith('{"step":'))
+            if role == 'decision':
+                if data['step']['id'] == 'write':
+                    return {'ok': False, 'errors': ['temporary failure'], 'timed_out': True}
+                return {'ok': True, 'text': '{"answer":"Указан input.txt"}'}
+            return {'ok': True, 'text': '{"result":"Файл сверён"}' if role == 'research' else '{"accepted":true}'}
+
+        with patch('bootstrap.find_cli', return_value='gigacode'), \
+                patch('general_assignment.run_session', side_effect=session), \
+                patch.object(WebUI, 'poll_answer') as ask:
+            self.assertEqual(perform(folder), 2)
+            ask.assert_not_called()
+        self.assertEqual(calls, ['decision', 'decision', 'decision', 'research', 'review'])
+        state = read(folder/'state.json')
+        self.assertEqual(state['status'], 'blocked')
+        self.assertIsNone(state['question'])
+        plan = read(folder/'general-plan.json')
+        self.assertEqual([answer['question'] for answer in plan['answers']], [independent['question']])
+        self.assertEqual([step['status'] for step in plan['steps']], ['blocked', 'pending', 'done'])
+        self.assertEqual([event['failure'] for event in plan['steps'][0]['recovery_history']], [1, 2])
+        self.assertTrue(self.workspace.view(key, self.project)['detail']['general']['resume_label'])
+        report = read_sections(collect_general(folder, folder/'diagnostics.txt'))
+        self.assertIn('Проверка шага заблокирована', json.loads(report['summary.json'])['error'])
+        self.assertEqual(json.loads(report['run/state.json'])['blocked_audits'][0]['phase'], 'decision')
+        self.workspace.command(dict(action='attach-general-evidence', task=key, project=self.project,
+                                    step='write', name='receipt.txt', text='Квитанция сохранена'))
+        self.workspace.command(dict(action='resume-general', task=key, project=self.project, id=uuid.uuid4().hex))
+        calls.clear()
+
+        def resumed(cli, cwd, prompt, log, *, approval_mode, **kwargs):
+            role = log.name.partition('-')[0]
+            calls.append(role)
+            if FINAL in prompt:
+                return {'ok': True, 'text': '{"result":"Проверено"}'}
+            data = next(json.loads(line) for line in prompt.splitlines() if line.startswith('{"step":'))
+            if role == 'decision':
+                self.assertEqual(data['saved_evidence'][0]['text'], 'Квитанция сохранена')
+                return {'ok': True, 'text': '{"answer":"Квитанция в receipt.txt"}'}
+            if role == 'execution':
+                self.assertEqual(data['step']['id'], 'next')
+                return {'ok': True, 'text': '{"result":"Выполнено"}'}
+            if data['step']['status'] == 'reconcile':
+                self.assertEqual(approval_mode, 'plan')
+                return {'ok': True, 'text': '{"result":"Запись уже подтверждена"}'}
+            return {'ok': True, 'text': '{"accepted":true}'}
+
+        with patch('bootstrap.find_cli', return_value='gigacode'), \
+                patch('general_assignment.run_session', side_effect=resumed):
+            self.assertEqual(perform(folder), 0, read(folder/'state.json'))
+        self.assertEqual(calls, ['decision', 'review', 'review', 'execution', 'review', 'review'])
+        self.assertEqual(read(folder/'general-plan.json')['steps'][2], plan['steps'][2])
+
     def test_general_browser_request_plans_direct_action_before_mcp_diagnostics(self):
         from operator_worker import perform
 

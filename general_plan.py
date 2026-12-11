@@ -8,7 +8,7 @@ import uuid
 
 from controller import Blocked, Interrupted, parse_json, read, save
 from platform_support import FileLock
-from general_recovery import SessionFailure, SessionReply, advice
+from general_recovery import AuditBlocked, SessionFailure, SessionReply, advice
 import general_evidence
 import general_workflows
 from project_checks import CRITERIA, MODES, TITLES
@@ -57,6 +57,11 @@ REVIEW_STEP = ('Проверь критерий шага и результат �
 DECISION = """Найди ответ в инструкциях, материалах и исходном запросе. Верни {"answer":"ответ с источником"}
 или {"needs_user":true}, если необходимы выбор, сведения или разрешение самого пользователя.
 Явную просьбу согласовать план обязан выполнить человек."""
+STEP_DECISION = """Разбери вопрос текущего шага. Сначала используй его критерий, сохранённые ответы
+и доказательства зависимостей. Не ищи по всем каталогам запусков и не вызывай shell.
+Если принятая штатная проверка в registered_check_reports уже подтверждает нужное условие,
+верни {"use_check":"id проверки"}. Контроллер вернёт шаг на проверку его исходного критерия.
+Если вопрос требует согласия или выбора пользователя, этот исход недопустим."""
 RECONCILE = """Предыдущая попытка записи могла выполниться частично. Проверь фактическое состояние
 только чтением. Верни {"result":"доказанный готовый результат"}, {"retry":"что именно осталось безопасно
 выполнить, на основании какой проверки"} или {"question":"что нельзя установить и какое решение требуется"}.
@@ -81,6 +86,7 @@ REGISTERED_EVIDENCE = (
 REGISTERED_CONTEXT_LIMIT = 96_000
 FOCUSED_CONTEXT_LIMIT = 24_000
 READ_WORKERS = 3
+AUDIT_ATTEMPTS = 2
 
 
 def string(value):
@@ -190,6 +196,7 @@ class GeneralPlan:
         self.checks = checks
         self.reused_answers = set()
         self.resuming = self.path.exists()
+        self.restore_audits = self.resuming
         self.state = read(self.path) if self.resuming else dict(steps=[], sources=[], answers=[])
         self.persist()
 
@@ -255,10 +262,32 @@ class GeneralPlan:
                     self.reused_answers.add(key)
                     owner.pop('question')
                     return matches[0]
-            verdict = self.ask_model('decision', DECISION, dict(question=question, plan=self.state))
-            if string(verdict.get('answer')):
+            if scope:
+                raw = self.request_step(owner, 'decision', 'decision', STEP_DECISION + '\n' + DECISION)
+                if isinstance(raw, SessionReply):
+                    self.record_attempt(owner, 'decision', raw.receipt)
+                verdict = self.decode(raw)
+            else:
+                verdict = self.ask_model('decision', DECISION, dict(question=question, plan=self.state))
+            if set(verdict) == {'answer'} and string(verdict['answer']):
                 answer = dict(question=question, auditor=verdict['answer'])
-            elif verdict.get('needs_user') is True:
+            elif scope and set(verdict) == {'use_check'} and string(verdict['use_check']):
+                direct = [step for step in self.state['steps'] if step['id'] in owner['depends_on']]
+                check = next((step for step in self.evidence_dependencies(direct)
+                              if step['id'] == verdict['use_check'] and step['status'] == 'done'
+                              and step.get('operation') and step['mode'] == 'read'), None)
+                if check is None:
+                    raise ValueError('Аудитор сослался на непроверенную предпосылку этого шага.')
+                receipt = self.accepted_check(check)
+                if any(item.get('check_attempt') == receipt['attempt'] and
+                       all(item.get(key) == value for key, value in scope.items())
+                       for item in self.state['answers']):
+                    raise ValueError('Эта квитанция уже использовалась для повторной проверки шага.')
+                answer = dict(question=question, auditor=(
+                    'Сверь критерий по принятой штатной проверке ' + check['id'] +
+                    ' (квитанция ' + receipt['attempt'] + '). Она подтверждает только собственный критерий.'),
+                    check_attempt=receipt['attempt'])
+            elif verdict == {'needs_user': True}:
                 owner['decision'] = uuid.uuid4().hex
                 self.persist()
             else:
@@ -525,6 +554,7 @@ class GeneralPlan:
                 else:
                     step['status'] = 'pending'
                 step.pop('recovery', None)
+                step.pop('audit_blocked_phase', None)
                 step.pop('resume_phase', None)
                 step.pop('recovery_note', None)
                 step.pop('remaining', None)
@@ -597,7 +627,8 @@ class GeneralPlan:
 
     def prepare_step_request(self, step, phase, role, prompt, mode='plan'):
         recovery = step.get('recovery', {}).get(phase)
-        data = self.data(step, focused=bool(recovery and recovery.get('cause') == 'context-limit'))
+        data = self.data(step, focused=bool(recovery and (
+            phase == 'decision' or recovery.get('cause') == 'context-limit')))
         if data.get('step_answers'):
             prompt += ('\nВ step_answers сохранены ответы на вопросы этого шага. Используй их сразу '
                        'и продолжай работу. Задавай вопрос только для сведений, которых в ответах нет.')
@@ -688,6 +719,37 @@ class GeneralPlan:
         self.ui.notify(message)
         self.ui.write(failure=None)
 
+    def recover_audit(self, step, phase, error):
+        self.check_cancel()
+        cause = error.cause if isinstance(error, SessionFailure) else 'response'
+        receipt = error.receipt if isinstance(error, SessionFailure) else {}
+        self.record_attempt(step, phase, receipt)
+        if cause == 'cleanup':
+            raise PermissionDenied(str(error)) from error
+        instructions = list(error.instructions) if isinstance(error, SessionFailure) else []
+        recovery = step.setdefault('recovery', {})
+        failures = recovery.get(phase, {}).get('failures', 0) + 1
+        retry = (failures < AUDIT_ATTEMPTS
+                 and (cause != 'tool-permission' or bool(instructions))
+                 and not isinstance(error, Blocked))
+        if retry and not instructions:
+            instructions = ['Начни с сохранённых доказательств. Проверь только критерий и вопрос '
+                            'текущего шага по точным источникам и верни один JSON-объект.']
+        recovery[phase] = dict(cause=cause, instructions=instructions, failures=failures)
+        label = 'Повторяю проверку в новой сессии' if retry else 'Проверка шага заблокирована'
+        message = f'{label} «{step["title"]}». {error}'
+        if not retry:
+            step.update(status='blocked', audit_blocked_phase=phase)
+        step.update(recovery_note=message, updated_at=time.time())
+        history = step.setdefault('recovery_history', [])
+        history.append(dict(at=time.time(), phase=phase, cause=cause, detail=message,
+                            failure=failures, budget=AUDIT_ATTEMPTS, session=receipt.get('session')))
+        del history[:-8]
+        self.state['recovery'] = True
+        self.persist()
+        self.ui.notify(message)
+        self.ui.write(failure=None)
+
     def complete_step(self, step, phase, get_reply, apply):
         try:
             raw = get_reply()
@@ -695,7 +757,10 @@ class GeneralPlan:
                 self.record_attempt(step, phase, raw.receipt)
             apply(step, self.decode(raw))
         except (ValueError, OSError) as exc:
-            self.recovering(step, phase, exc)
+            if phase in ('review', 'reconcile'):
+                self.recover_audit(step, phase, exc)
+            else:
+                self.recovering(step, phase, exc)
         else:
             step.get('recovery', {}).pop(phase, None)
             step.pop('recovery_note', None)
@@ -805,7 +870,18 @@ class GeneralPlan:
         for step in eligible:
             if step['status'] == 'question':
                 step_phase = step.get('resume_phase') or step['mode']
-                if self.answer(step, step['question'], blocking=False, step_phase=step_phase) is None:
+                try:
+                    answer = self.answer(step, step['question'], blocking=False, step_phase=step_phase)
+                except (Interrupted, PermissionDenied):
+                    raise
+                except (Blocked, ValueError, OSError) as exc:
+                    self.recover_audit(step, 'decision', exc)
+                    return
+                recovered = step.get('recovery', {}).pop('decision', None)
+                step.pop('recovery_note', None)
+                if answer is None:
+                    if recovered:
+                        self.persist()
                     break
                 phase = step.pop('resume_phase', None)
                 step.get('recovery', {}).pop(phase, None)
@@ -828,6 +904,8 @@ class GeneralPlan:
         if any(s['status'] in ('question','external') for s in eligible):
             time.sleep(.5)
             return
+        if blocked := [s for s in eligible if s['status'] == 'blocked']:
+            raise AuditBlocked('\n'.join(step['recovery_note'] for step in blocked))
         raise ValueError('В плане нет доступного шага.')
 
     def accept_external(self, step, verdict):
@@ -920,7 +998,9 @@ class GeneralPlan:
                 raise ValueError('Аудитор не указал шаг для исправления.')
             self.correct(step, verdict)
         except (ValueError, OSError) as exc:
-            self.recovering(audit, 'review', exc)
+            self.recover_audit(audit, 'review', exc)
+            if audit.get('status') == 'blocked':
+                raise AuditBlocked(audit['recovery_note']) from exc
         else:
             audit.pop('recovery', None)
             audit.pop('recovery_note', None)
@@ -936,6 +1016,14 @@ class GeneralPlan:
             for step in self.state['steps']:
                 if step['status'] == 'running':
                     step['status'] = 'reconcile' if step['mode']=='write' and not step.get('operation') else 'pending'
+            if self.restore_audits:
+                for step in [*self.state['steps'], self.state.get('final_review', {})]:
+                    phase = step.pop('audit_blocked_phase', None)
+                    if phase:
+                        step['status'] = 'question' if phase == 'decision' else phase
+                        # Retain the last diagnosis, with a fresh bounded budget.
+                        step.get('recovery', {}).get(phase, {}).pop('failures', None)
+                self.restore_audits = False
             self.persist()
         self.ui.write(phase='execution')
         while True:

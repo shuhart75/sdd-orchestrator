@@ -168,7 +168,7 @@ class Actions:
                              time.time()-state.get('launched_at', read(folder/'request.json')['created_at']) > 30)
                 if automatic and (not abandoned or (folder/'cancel.json').exists()):
                     return {'saved': False}
-                if state['status'] not in ('stopped','failed') and not abandoned:
+                if state['status'] not in ('stopped','failed','blocked') and not abandoned:
                     raise ValueError('Поручение уже выполняется или завершено.')
                 (folder/'cancel.json').unlink(missing_ok=True)
                 # The child acquires the same worker lock after the launcher releases it.

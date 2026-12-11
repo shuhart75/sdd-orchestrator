@@ -691,8 +691,9 @@ def collect_general(root, destination):
     from prior_context import redact
     out = Export(root, None)
     state = json.loads(out.read(root/'state.json') or '{}')
-    status = describe(state, root)
+    status = describe(state, root, diagnostics=True)
     plan = status.pop('plan', None)
+    audit_sessions = set()
     _add_general_assignment_context(out, state, redact)
     if plan:
         status['steps'] = [
@@ -700,6 +701,11 @@ def collect_general(root, destination):
              **{key:step[key] for key in ('parent_step', 'substep_ids') if key in step}}
             for step in plan['steps']]
         status['recovery_attempted'] = bool(plan.get('recovery'))
+        audits = [step for step in [*plan['steps'], plan.get('final_review', {})] if step.get('audit_blocked_phase')]
+        status['blocked_audits'] = [
+            {'step': step.get('id'), 'phase': step['audit_blocked_phase'],
+             'history': step.get('recovery_history', [])[-2:]} for step in audits]
+        audit_sessions = {item.get('session') for audit in status['blocked_audits'] for item in audit['history']}
         steps = [step for step in plan['steps'] if step.get('operation') and
                  any(isinstance(step.get(key), str) for key in ('check_attempt', 'procedure_attempt'))]
         steps.sort(key=lambda step: step.get('updated_at', 0), reverse=True)
@@ -718,7 +724,7 @@ def collect_general(root, destination):
                         out.skip('run/' + directory + '/' + path.name, 'malformed operation receipt')
                     else:
                         out.add('compact/' + directory + '/' + path.name, encoded(_redact_values(receipt, redact)))
-    if state.get('status') == 'failed':
+    if state.get('status') in ('blocked', 'failed'):
         out.error = clip((status['failure'] or {}).get('message') or
                          redact(state.get('error', 'Поручение прервано.'))[0])
     out.add('run/state.json', encoded(_redact_values(
@@ -728,7 +734,7 @@ def collect_general(root, destination):
         folders = newest([path for path in sessions.iterdir() if not path.is_symlink() and path.is_dir()
                           and re.fullmatch('(?:' + '|'.join(ROLES) + ')-[a-f0-9]{32}', path.name)])
         failed = (status['failure'] or {}).get('session')
-        folders.sort(key=lambda path: path.name != failed)
+        folders.sort(key=lambda path: (path.name != failed, path.name not in audit_sessions))
         for folder in folders[:MAX_SESSIONS]:
             receipt = out.read(folder/'session-status.json') if (folder/'session-status.json').exists() else None
             if receipt:

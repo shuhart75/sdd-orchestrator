@@ -28,7 +28,7 @@ def attach(folder, key, name, content):
         raise ValueError('Выберите текстовый отчёт размером до 256 КБ.')
     try:
         with FileLock(folder/'worker.lock'):
-            if read(folder/'state.json')['status'] not in ('failed', 'stopped'):
+            if read(folder/'state.json')['status'] not in ('blocked', 'failed', 'stopped'):
                 raise ValueError('Материалы можно добавить к остановленному поручению.')
             path = folder/'general-plan.json'
             plan = read(path)

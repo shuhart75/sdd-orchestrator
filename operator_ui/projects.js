@@ -287,6 +287,7 @@ function assignmentStatus(row, detail, questions, waits) {
     return {state:'active', label:'В работе', text:current?.title ||
       (finalAcceptance ? 'Итоговая приёмка' : 'Подготовка')};
   }
+  if (status === 'blocked') return {state:'failed', label:'Проверка заблокирована'};
   if (status === 'failed') return {state:'failed', label:'Ошибка',
     text:general?.failure?.role === 'decision' ? 'Согласование плана' : ''};
   if (['stopped','interrupted'].includes(status)) return {state:'stopped', label:'Остановлено'};
@@ -550,7 +551,8 @@ function drawDetail(container,d,questions,waits,completedAt) {
       if (plan?.steps.length) {
         const stages = node('ol','','general-steps');
         const states = {pending:'В очереди',running:'Выполняется',review:'Проверка результата',
-          question:'Нужен ответ',external:'Ожидание внешнего события',reconcile:'Проверка после прерывания',done:'Принято'};
+          question:'Нужен ответ',external:'Ожидание внешнего события',reconcile:'Проверка после прерывания',
+          blocked:'Проверка заблокирована',done:'Принято'};
         for (const step of plan.steps) {
           const row = node('li','',step.status);
           row.dataset.scrollAnchor = 'step:'+step.id;
@@ -569,6 +571,7 @@ function drawDetail(container,d,questions,waits,completedAt) {
           const details = disclosure('step-details:'+step.id,'Критерий и результат');
           details.append(node('p',step.check));
           if (step.result || step.candidate) details.append(node('p',step.result || step.candidate));
+          if (step.recovery_note) details.append(node('p',step.recovery_note));
           if (step.attached_evidence) details.append(node('p','Отчёт для проверки · '+step.attached_evidence.name));
           if (d.general.resume_label && step.status !== 'done')
             details.append(button('Прикрепить отчёт к шагу',()=>attachStepEvidence(step)));
