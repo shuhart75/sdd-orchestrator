@@ -706,7 +706,8 @@ def collect_general(root, destination):
             {'step': step.get('id'), 'phase': step['audit_blocked_phase'],
              'history': step.get('recovery_history', [])[-2:]} for step in audits]
         audit_sessions = {item.get('session') for audit in status['blocked_audits'] for item in audit['history']}
-        steps = [step for step in plan['steps'] if step.get('operation') and
+        operations = [operation for step in plan['steps'] for operation in (step, *step.get('evidence_reads', []))]
+        steps = [step for step in operations if step.get('operation') and
                  any(isinstance(step.get(key), str) for key in ('check_attempt', 'procedure_attempt'))]
         steps.sort(key=lambda step: step.get('updated_at', 0), reverse=True)
         for step in steps[:MAX_SESSIONS]:

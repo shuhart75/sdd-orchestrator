@@ -13,6 +13,7 @@ import general_evidence
 import general_workflows
 from project_checks import CRITERIA, MODES, TITLES
 import project_reads
+import read_resolution
 
 
 PLANNING = """Сначала прочитай применимые инструкции LLM (AGENTS.md, GIGACODE.md и ссылки из них),
@@ -29,6 +30,8 @@ PLANNING = """Сначала прочитай применимые инстру�
 Дай каждому подшагу уникальный id, узкую область и проверяемый критерий. Укажи зависимости между
 подшагами только при необходимости. Родительский шаг получает принятые результаты и собирает итог.
 Изменения и штатные команды, способные менять состояние, относятся к write.
+Включай проверку прежнего состояния, только если оно влияет на запрошенную работу
+или его требует правило проекта. Укажи эту связь в критерии шага.
 Для каждого шага укажи проверяемый результат. Приведи реальные источники (путь и найденное правило).
 Верни JSON {"sources":["источник и правило"],"steps":[{"id":"a","title":"действие",
 "mode":"read|write","depends_on":[],"check":"как проверить результат"}]}.
@@ -383,7 +386,7 @@ class GeneralPlan:
         if step.get('parent_step'):
             parent = next(item for item in self.state['steps'] if item['id'] == step['parent_step'])
             data['parent_step'] = {key:parent[key] for key in ('id', 'title', 'check')}
-        checks = self.evidence_dependencies(dependencies)
+        checks = [*step.get('evidence_reads', []), *self.evidence_dependencies(dependencies)]
         if step.get('registered_recovery') and step['status'] == 'review':
             checks.insert(0, step)
         reports = self.check_reports(checks, focused=focused)
@@ -413,7 +416,8 @@ class GeneralPlan:
     def check_reports(self, steps, *, focused=False):
         reports = {}
         remaining = min(FOCUSED_CONTEXT_LIMIT, REGISTERED_CONTEXT_LIMIT) if focused else REGISTERED_CONTEXT_LIMIT
-        for step in steps:
+        operations = [item for step in steps for item in (step, *step.get('evidence_reads', []))]
+        for step in operations:
             has_receipt = (step['status'] == 'done' or
                            (step['status'] == 'review' and step.get('registered_recovery')))
             if not has_receipt or not step.get('operation'):
@@ -469,7 +473,7 @@ class GeneralPlan:
             self.check_cancel()
             self.accept_registered_step(step, receipt)
 
-    def prepare_registered_step(self, step):
+    def prepare_registered_step(self, step, *, restore=None):
         name = step['operation']
         revision = step.get('operation_revision')
         config = self.checks.read_config(name, revision) if self.checks and revision else None
@@ -499,10 +503,14 @@ class GeneralPlan:
                     raise Blocked('Квитанция относится к другой проверке.')
                 if receipt.get('reason') == 'cleanup-unconfirmed':
                     raise Blocked('Завершение процесса проверки не подтверждено.')
-                if (receipt['after'] == fingerprint and receipt['status'] == 'passed'
-                        and (config or step['mode'] == 'write' or 0 <= time.time() - receipt['finished_at'] < 30)):
-                    self.accept_registered_step(step, receipt)
-                    return
+                reusable = config or step['mode'] == 'write' or 0 <= time.time() - receipt['finished_at'] < 30
+                if receipt['after'] == fingerprint and reusable:
+                    if restore:
+                        restore(receipt)
+                        return
+                    if receipt['status'] == 'passed':
+                        self.accept_registered_step(step, receipt)
+                        return
         attempt = uuid.uuid4().hex
         step.update(status='running', check_attempt=attempt, updated_at=time.time())
         self.persist()
@@ -569,6 +577,10 @@ class GeneralPlan:
                 step['correction'] = reason
                 step.pop('candidate', None)
                 step.pop('response_details', None)
+                step.pop('scope_proposal', None)
+                step.pop('resolving_read', None)
+                if step['id'] != step_id:
+                    step.pop('evidence_reads', None)
                 step.pop('wait', None)
                 step.pop('next_check', None)
                 step.pop('question', None)
@@ -576,6 +588,13 @@ class GeneralPlan:
         self.persist()
 
     def accept_output(self, step, output):
+        if set(output) == {'operation', 'arguments'}:
+            if (step['mode'] != 'read' or step['status'] != 'running'
+                    or step.get('operation') or self.state.get('workflow')):
+                raise ValueError('Дополнительный источник доступен при выполнении обычного шага чтения.')
+            read_resolution.apply(step, output, self.checks)
+            self.persist()
+            return
         if 'substeps' in output:
             if set(output) != {'substeps'} or not self.can_split(step) or step['status'] != 'running':
                 raise ValueError('Разделение доступно для обычного шага чтения до приёмки.')
@@ -629,6 +648,7 @@ class GeneralPlan:
         child_ids = [child['id'] for child in child_plan]
         index = self.state['steps'].index(step)
         self.state['steps'][index:index] = child_plan
+        step.pop('resolving_read', None)
         step.update(status='pending', substep_ids=child_ids, depends_on=[*step['depends_on'], *child_ids],
                     updated_at=time.time())
         self.persist()
@@ -637,6 +657,14 @@ class GeneralPlan:
         recovery = step.get('recovery', {}).get(phase)
         data = self.data(step, focused=bool(recovery and (
             phase == 'decision' or recovery.get('cause') == 'context-limit')))
+        if step.get('resolving_read') or step.get('scope_proposal'):
+            data['consumers'] = [{key: item[key] for key in ('id', 'title', 'mode', 'check')}
+                                 for item in self.state['steps'] if step['id'] in item['depends_on']]
+            if phase == 'decision':
+                data['read_operations'] = ({} if read_resolution.sources_exhausted(step)
+                                           else read_resolution.available(self.checks))
+                if self.can_split(step):
+                    prompt += '\n' + SPLIT_READ
         if data.get('step_answers'):
             prompt += ('\nВ step_answers сохранены ответы на вопросы этого шага. Используй их сразу '
                        'и продолжай работу. Задавай вопрос только для сведений, которых в ответах нет.')
@@ -646,6 +674,11 @@ class GeneralPlan:
         if mode == 'plan' and data.get('registered_check_reports'):
             prompt += '\n' + REGISTERED_EVIDENCE
         if phase == 'read':
+            operations = read_resolution.available(self.checks)
+            if operations and not self.state.get('workflow'):
+                data['read_operations'] = operations
+                prompt += ('\nЕсли для получения факта нужен зарегистрированный источник из read_operations, '
+                           'верни {"operation":"id источника","arguments":{...}}. Контроллер получит квитанцию.')
             if self.can_split(step):
                 prompt += '\n' + SPLIT_READ
             elif step.get('substep_ids'):
@@ -713,6 +746,9 @@ class GeneralPlan:
                 recovery[phase] = {'cause':cause, 'instructions':instructions}
                 step['status'] = 'pending' if phase == 'read' else phase
                 message = 'Повторяю только эту проверку. ' + ' '.join(instructions)
+            elif phase == 'read' and not self.state.get('workflow') and not step.get('operation'):
+                step.update(status='pending', resolving_read=str(error))
+                message = 'Ищу доступный источник и сверяю необходимость проверки «' + step['title'] + '».'
             else:
                 step.update(status='question', decision=uuid.uuid4().hex, resume_phase=phase)
                 message = ('Нужны данные для шага «' + step['title'] + '». ' + str(error) +
@@ -793,7 +829,7 @@ class GeneralPlan:
                 self.record_attempt(step, phase, raw.receipt)
             apply(step, self.decode(raw))
         except (ValueError, OSError) as exc:
-            if phase in ('review', 'reconcile'):
+            if phase in ('decision', 'review', 'reconcile'):
                 self.recover_audit(step, phase, exc)
             else:
                 self.recovering(step, phase, exc)
@@ -811,16 +847,56 @@ class GeneralPlan:
         return sorted(reads, key=lambda step: step['status'] != 'review')
 
     def read_job(self, step):
+        if step['status'] == 'review':
+            prompt = read_resolution.SCOPE_REVIEW if step.get('scope_proposal') else REVIEW_STEP
+            return 'review', self.prepare_step_request(step, 'review', 'review', prompt)
         if step.get('operation'):
             return 'registered', self.prepare_registered_step(step)
-        if step['status'] == 'review':
-            return 'review', self.prepare_step_request(step, 'review', 'review', REVIEW_STEP)
+        if step.get('resolving_read'):
+            probes = step.get('evidence_reads', [])
+            if probes and probes[-1]['status'] in ('pending', 'running'):
+                restore = partial(self.accept_evidence_read, step)
+                return 'evidence', self.prepare_registered_step(probes[-1], restore=restore)
+            return 'decision', self.prepare_step_request(step, 'decision', 'decision', read_resolution.DECIDE)
         step.update(status='running', updated_at=time.time())
         self.persist()
         return 'read', self.prepare_step_request(step, 'read', 'research', STEP)
 
+    def resolve_read(self, step, verdict):
+        if set(verdict) == {'substeps'} and self.can_split(step):
+            self.split_running_read(step, verdict['substeps'])
+            return
+        read_resolution.apply(step, verdict, self.checks)
+        if 'question' in verdict:
+            # Let answer() replay an applicable saved reply before opening a new dialogue.
+            binding = general_evidence.step_binding(step)
+            if any(item.get('step_binding') == binding and item.get('phase') == 'read'
+                   and item['question'].strip() == verdict['question'].strip() for item in self.state['answers']):
+                step.pop('decision')
+
+    def accept_evidence_read(self, step, receipt):
+        probe = step['evidence_reads'][-1]
+        if receipt['status'] == 'passed':
+            self.accept_registered_step(probe, receipt)
+        elif receipt.get('reason') == 'cleanup-unconfirmed':
+            raise Blocked('Завершение процесса проверки не подтверждено.')
+        else:
+            probe.update(status='failed', reason=receipt.get('reason', receipt['status']),
+                         exit_code=receipt.get('exit_code'))
+            detail = receipt.get('stderr') or receipt.get('question')
+            if detail:
+                probe['diagnostic'] = general_evidence.report_context(detail)[:1200]
+            self.persist()
+            self.ui.notify('Источник «' + probe['title'] + '» не подтвердил результат. Ищу другой способ проверки.')
+
     def finish_read_job(self, step, phase, result):
-        if phase == 'registered':
+        if phase == 'decision':
+            self.complete_step(step, phase, result, self.resolve_read)
+        elif phase == 'evidence':
+            receipt = result()
+            self.check_cancel()
+            self.accept_evidence_read(step, receipt)
+        elif phase == 'registered':
             receipt = result()
             self.check_cancel()
             self.accept_registered_step(step, receipt)
@@ -960,7 +1036,8 @@ class GeneralPlan:
         step['updated_at'] = now
 
     def accept_review(self, step, verdict):
-        if verdict == {'accepted':True}:
+        approval = 'scope_accepted' if step.get('scope_proposal') else 'accepted'
+        if set(verdict) == {approval} and verdict[approval] is True:
             step.update(status='done', result=step.pop('candidate'), updated_at=time.time())
             self.persist()
         elif set(verdict) == {'question'} and string(verdict['question']):
@@ -1054,16 +1131,17 @@ class GeneralPlan:
                     step['status'] = 'reconcile' if step['mode']=='write' and not step.get('operation') else 'pending'
             if self.restore_audits:
                 for step in self.state['steps']:
-                    question = step.get('decision')
-                    if (step['status'] == 'question' and step.get('resume_phase') == 'read'
-                            and step.get('question') == step.get('recovery_note')
-                            and isinstance(question, str) and re.fullmatch('[a-f0-9]{32}', question)
-                            and not (self.path.parent/('reply-' + question + '.json')).exists()):
-                        self.recover_registered_check(step)
+                    if read_resolution.unanswered_technical_read(self.path.parent, step):
+                        if not self.recover_registered_check(step) and not self.state.get('workflow'):
+                            step.update(status='pending', resolving_read=step.pop('question'))
+                            step.pop('decision')
+                            step.pop('resume_phase', None)
                 for step in [*self.state['steps'], self.state.get('final_review', {})]:
                     phase = step.pop('audit_blocked_phase', None)
                     if phase:
-                        step['status'] = 'question' if phase == 'decision' else phase
+                        step['status'] = phase
+                        if phase == 'decision':
+                            step['status'] = 'pending' if step.get('resolving_read') else 'question'
                         # Retain the last diagnosis, with a fresh bounded budget.
                         step.get('recovery', {}).get(phase, {}).pop('failures', None)
                 self.restore_audits = False

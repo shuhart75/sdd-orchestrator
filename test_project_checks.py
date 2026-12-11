@@ -74,6 +74,8 @@ class RegisteredProjectChecksTests(unittest.TestCase):
 
         def denied(cli, cwd, prompt, log, **kwargs):
             self.assertEqual(kwargs['approval_mode'], 'plan')
+            if log.name.startswith('decision-'):
+                raise Interrupted('Stopped after the denied reads')
             self.assertTrue(log.name.startswith('research-'))
             denied_calls.append(log.name)
             rows = [
@@ -98,8 +100,11 @@ class RegisteredProjectChecksTests(unittest.TestCase):
         with patch.object(GeneralPlan, 'recover_registered_check', return_value=False), \
                 patch.object(WebUI, 'poll_answer', side_effect=Interrupted('Stopped at old question')):
             self.assertEqual(self.run_assignment(registry, denied), 130)
-        parked = read(self.folder/'general-plan.json')['steps'][1]
-        self.assertEqual(parked['status'], 'question')
+        legacy_plan = read(self.folder/'general-plan.json')
+        parked = legacy_plan['steps'][1]
+        failure = parked.pop('resolving_read')
+        parked.update(status='question', decision='f'*32, resume_phase='read', question=failure, recovery_note=failure)
+        save(self.folder/'general-plan.json', legacy_plan)
         self.assertEqual(len(denied_calls), 2)
 
         calls = []
