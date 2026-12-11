@@ -825,6 +825,43 @@ class ProjectWorkspaceTests(unittest.TestCase):
         self.assertEqual(read(folder/'state.json')['result'], 'Источник input')
         self.assertEqual(read(folder/'state.json')['answers'][0]['operator'], 'Вариант Б')
 
+    def test_general_browser_request_plans_direct_action_before_mcp_diagnostics(self):
+        from operator_worker import perform
+
+        task = uuid.uuid4().hex
+        url = 'https://example.org/'
+        self.workspace.command(dict(action='new', id=task, project=self.project,
+                                    text=f'Открой {url} через Playwright в видимом окне.'))
+        folder = self.root/'control'/task
+        roles = []
+
+        def session(cli, cwd, prompt, log, *, approval_mode, **kwargs):
+            role = log.name.partition('-')[0]
+            roles.append(role)
+            if role == 'planning':
+                self.assertIn(url, prompt)
+                self.assertIn('запланируй вызов самого инструмента', prompt)
+                self.assertIn('Отдельную проверку конфигурации MCP добавляй\nтолько по явному запросу', prompt)
+                response = {'sources':[], 'steps':[{
+                    'id':'open', 'mode':'write', 'depends_on':[], 'title':'Открыть страницу через Playwright',
+                    'check':'Нужная страница открыта в видимом окне'}]}
+            elif role == 'execution':
+                self.assertEqual(approval_mode, 'auto-edit')
+                self.assertIn('начни с самого запрошенного действия', prompt)
+                self.assertIn('при конкретном сбое вызова', prompt)
+                response = {'result':'Страница открыта в видимом окне.'}
+            elif 'Проверь критерий шага' in prompt:
+                response = {'accepted':True}
+            else:
+                self.assertIn('Независимо проверь', prompt)
+                response = {'result':'Открытие страницы подтверждено.'}
+            return {'ok':True, 'text':json.dumps(response)}
+
+        with patch('bootstrap.find_cli', return_value='gigacode'), patch(
+                'general_assignment.run_session', side_effect=session):
+            self.assertEqual(perform(folder), 0, read(folder/'state.json'))
+        self.assertEqual(roles, ['planning', 'execution', 'review', 'review'])
+
     def test_assignment_archive_is_scoped_durable_and_reversible(self):
         task = self.new_task()
         command = dict(task=task, project=self.project, action='archive-task')
