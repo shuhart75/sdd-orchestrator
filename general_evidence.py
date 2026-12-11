@@ -18,6 +18,8 @@ def step_binding(step):
         value.append(step['operation'])
     if 'operation_revision' in step:
         value.extend((step['operation_revision'], step['arguments']))
+    if 'required_tools' in step:
+        value.append({'required_tools': step['required_tools']})
     return hashlib.sha256(json.dumps(value, ensure_ascii=False).encode()).hexdigest()
 
 

@@ -6,7 +6,7 @@ from pathlib import Path
 
 from controller import Blocked, digest, read
 from session_outcome import classify
-from transport import parse_events, plan_shell_refusal
+from transport import execution_result_usable, parse_events, plan_shell_refusal
 
 
 @dataclass(frozen=True)
@@ -68,7 +68,11 @@ def failure(role, mode, log, result, message):
                                     'Подтверди, что найденный отчёт относится к проверяемой попытке.')
         if cause in ('timeout', 'context-limit', 'transport'):
             instructions.append('Используй сохранённые факты и повтори только незавершённое чтение.')
-    return SessionFailure(message, cause, instructions, receipt(role, log, result))
+    evidence = receipt(role, log, result)
+    if (role in ('execution', 'research') and cause in ('tool-permission', 'tool-errors')
+            and event_path == str(log/'stdout.jsonl') and execution_result_usable(result)):
+        evidence['completed_transport'] = True
+    return SessionFailure(message, cause, instructions, evidence)
 
 
 def advice(record):
