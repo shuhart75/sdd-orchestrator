@@ -8,7 +8,7 @@ import uuid
 
 from controller import Blocked, Interrupted, parse_json, read, save
 from platform_support import FileLock
-from general_recovery import AuditBlocked, SessionFailure, SessionReply, advice
+from general_recovery import AuditBlocked, SessionFailure, SessionReply, advice, refused_plan_shell_input
 import general_evidence
 import general_workflows
 from project_checks import CRITERIA, MODES, TITLES
@@ -383,7 +383,10 @@ class GeneralPlan:
         if step.get('parent_step'):
             parent = next(item for item in self.state['steps'] if item['id'] == step['parent_step'])
             data['parent_step'] = {key:parent[key] for key in ('id', 'title', 'check')}
-        reports = self.check_reports(self.evidence_dependencies(dependencies), focused=focused)
+        checks = self.evidence_dependencies(dependencies)
+        if step.get('registered_recovery') and step['status'] == 'review':
+            checks.insert(0, step)
+        reports = self.check_reports(checks, focused=focused)
         if reports:
             data['registered_check_reports'] = reports
         return data
@@ -411,7 +414,9 @@ class GeneralPlan:
         reports = {}
         remaining = min(FOCUSED_CONTEXT_LIMIT, REGISTERED_CONTEXT_LIMIT) if focused else REGISTERED_CONTEXT_LIMIT
         for step in steps:
-            if step['status'] != 'done' or not step.get('operation'):
+            has_receipt = (step['status'] == 'done' or
+                           (step['status'] == 'review' and step.get('registered_recovery')))
+            if not has_receipt or not step.get('operation'):
                 continue
             report = self.accepted_check(step)
             evidence = {key: report[key] for key in ('operation', 'attempt', 'finished_at', 'exit_code', 'probes')
@@ -521,7 +526,10 @@ class GeneralPlan:
 
     def accept_registered_step(self, step, receipt):
         if receipt['status'] == 'passed':
-            step.update(status='done', result=receipt['result'], updated_at=time.time())
+            if step.get('registered_recovery'):
+                step.update(status='review', candidate=receipt['result'], updated_at=time.time())
+            else:
+                step.update(status='done', result=receipt['result'], updated_at=time.time())
             step.pop('recovery_note', None)
             self.persist()
             self.ui.notify(receipt['result'])
@@ -690,6 +698,9 @@ class GeneralPlan:
             self.record_attempt(step, phase, error.receipt)
         if cause == 'cleanup':
             raise PermissionDenied(str(error)) from error
+        if phase == 'read' and cause == 'tool-permission' and self.recover_registered_check(step):
+            self.ui.write(failure=None)
+            return
         instructions = (error.instructions if isinstance(error, SessionFailure) else
                         ['Верни один JSON-объект в запрошенном формате и уточни неподтверждённые факты.'])
         if phase == 'write':
@@ -718,6 +729,31 @@ class GeneralPlan:
         self.persist()
         self.ui.notify(message)
         self.ui.write(failure=None)
+
+    def recover_registered_check(self, step):
+        if (not self.checks or step['mode'] != 'read'
+                or any(step.get(key) for key in ('operation', 'substep_ids', 'attached_evidence'))):
+            return False
+        attempts = step.get('attempts', [])
+        if not attempts:
+            return False
+        latest = attempts[-1]
+        call = refused_plan_shell_input(self.path.parent, latest)
+        operation = self.checks.recovery_operation(step['check'], call) if call else None
+        if not operation:
+            return False
+        message = 'Передаю проверку «' + step['title'] + '» контроллеру (' + operation + ').'
+        step.update(operation=operation, mode=MODES[operation], status='pending',
+                    registered_recovery=True, updated_at=time.time())
+        for key in ('question', 'decision', 'resume_phase', 'recovery_note', 'recovery'):
+            step.pop(key, None)
+        history = step.setdefault('recovery_history', [])
+        history.append(dict(at=time.time(), phase='read', detail=message, session=latest['session']))
+        del history[:-8]
+        self.state['recovery'] = True
+        self.persist()
+        self.ui.notify(message)
+        return True
 
     def recover_audit(self, step, phase, error):
         self.check_cancel()
@@ -1017,6 +1053,13 @@ class GeneralPlan:
                 if step['status'] == 'running':
                     step['status'] = 'reconcile' if step['mode']=='write' and not step.get('operation') else 'pending'
             if self.restore_audits:
+                for step in self.state['steps']:
+                    question = step.get('decision')
+                    if (step['status'] == 'question' and step.get('resume_phase') == 'read'
+                            and step.get('question') == step.get('recovery_note')
+                            and isinstance(question, str) and re.fullmatch('[a-f0-9]{32}', question)
+                            and not (self.path.parent/('reply-' + question + '.json')).exists()):
+                        self.recover_registered_check(step)
                 for step in [*self.state['steps'], self.state.get('final_review', {})]:
                     phase = step.pop('audit_blocked_phase', None)
                     if phase:

@@ -1,11 +1,12 @@
 """Session evidence and bounded recovery instructions for general assignments."""
+import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from controller import Blocked, digest
+from controller import Blocked, digest, read
 from session_outcome import classify
-from transport import plan_shell_refusal
+from transport import parse_events, plan_shell_refusal
 
 
 @dataclass(frozen=True)
@@ -76,3 +77,45 @@ def advice(record):
 
 def session_name(value):
     return isinstance(value, str) and re.fullmatch(r'[a-z]+-[0-9a-f]{32}', value)
+
+
+def refused_plan_shell_input(folder, attempt):
+    """Find the single unexecuted shell call in a saved research receipt."""
+    session = attempt.get('session')
+    if (attempt.get('phase') != 'read' or attempt.get('role') != 'research'
+            or attempt.get('terminal') is not True or attempt.get('returncode') != 0
+            or not session_name(session) or not session.startswith('research-')):
+        return None
+    sessions = folder/'sessions'
+    log = sessions/session
+    events = log/'stdout.jsonl'
+    status_file = log/'session-status.json'
+    if any(path.is_symlink() for path in (sessions, log, events, status_file)):
+        return None
+    try:
+        if attempt.get('events_sha256') != digest(events):
+            return None
+        status = read(status_file)
+        if (status.get('role') != 'research' or status.get('outcome') != 'failed'
+                or status.get('returncode') != 0 or status.get('timed_out') is not False
+                or status.get('cancelled') is not False):
+            return None
+        result = dict(parse_events(events), returncode=0)
+        denials = result['permission_denials']
+        if len(denials) != 1 or not plan_shell_refusal(result):
+            return None
+        denial, = denials
+        calls = []
+        with events.open(encoding='utf-8-sig') as stream:
+            for line in stream:
+                if not line.strip():
+                    continue
+                message = json.loads(line).get('message')
+                content = message.get('content') if isinstance(message, dict) else None
+                for item in content if isinstance(content, list) else ():
+                    if (isinstance(item, dict) and item.get('type') == 'tool_use'
+                            and item.get('id') == denial['tool_use_id'] and item.get('name') == 'run_shell_command'):
+                        calls.append(item.get('input'))
+        return calls[0] if len(calls) == 1 and isinstance(calls[0], dict) else None
+    except (OSError, ValueError, AttributeError):
+        return None
