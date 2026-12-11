@@ -7,6 +7,7 @@ import time
 import uuid
 
 from controller import Blocked, Interrupted, Runner, digest, read, save
+from general_recovery import AuditBlocked
 from platform_support import FileLock
 import bootstrap
 import operator_control
@@ -178,6 +179,9 @@ def perform(folder, *, check_registry=None):
     except (Interrupted, WizardCancelled) as exc:
         ui.write(status='stopped', phase='finished', question=None, notice=str(exc))
         return 130
+    except AuditBlocked as exc:
+        ui.write(status='blocked', phase='execution', question=None, failure=None, error=str(exc))
+        return 2
     except (Exception, KeyboardInterrupt) as exc:
         ui.write(status='failed', phase='finished', question=None, error=str(exc))
         return 2

@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 
 from controller import Blocked, Interrupted, read
 from general_plan import FINAL, GeneralPlan, validate_plan
-from general_recovery import SessionFailure, SessionReply
+from general_recovery import AuditBlocked, SessionFailure, SessionReply
 from operator_worker import WebUI
 
 
@@ -308,6 +308,34 @@ class GeneralPlanTests(unittest.TestCase):
                 return '{"result":"commit verified"}'
             return '{"result":"done"}' if prompt.startswith(FINAL) else '{"accepted":true}'
         self.assertEqual(self.controller(session).run(),'done')
+
+    def test_audit_tool_denial_leaves_candidate_and_does_not_repeat_the_denied_call(self):
+        error = SessionFailure('Доступ к источнику запрещён', 'tool-permission', [], {'session':'review-fixture'})
+        session = Mock(side_effect=error)
+        controller = self.controller(session)
+        step, = validate_plan(proposal())
+        step.update(status='review', candidate='Сохранённый результат записи')
+        controller.state['steps'] = [step]
+        with self.assertRaisesRegex(AuditBlocked, 'Доступ к источнику запрещён'):
+            controller.run()
+        session.assert_called_once()
+        self.assertEqual(session.call_args.args[::2], ('review', 'plan'))
+        self.assertEqual(step['status'], 'blocked')
+        self.assertEqual(step['candidate'], 'Сохранённый результат записи')
+        self.assertNotIn('decision', step)
+
+    def test_decision_cannot_use_an_unrelated_receipt_to_unlock_a_write(self):
+        session = Mock(return_value='{"use_check":"other"}')
+        controller = self.controller(session)
+        step, unrelated = validate_plan({'sources': [], 'steps': [proposal()['steps'][0], read_step('other')]})
+        step.update(status='question', question='Подтверждено ли предусловие?')
+        unrelated.update(status='done', operation='fixture.read', result='Проверено')
+        controller.state['steps'] = [step, unrelated]
+        with self.assertRaisesRegex(AuditBlocked, 'непроверенную предпосылку'):
+            controller.run()
+        self.assertEqual(session.call_count, 2)
+        self.assertEqual(step['status'], 'blocked')
+        self.assertFalse(controller.state['answers'])
 
     def test_step_result_with_additional_fields_is_reviewed_without_rerun(self):
         calls = []

@@ -7,7 +7,7 @@ import time
 
 import bootstrap
 from controller import Interrupted, read, save
-from general_plan import GeneralPlan, PermissionDenied
+from general_plan import STEP_DECISION, GeneralPlan, PermissionDenied
 import general_recovery
 import general_workflows
 from project_checks import ProjectChecks
@@ -52,7 +52,7 @@ def failure_message(errors, denied=False, *, terminal=False, timed_out=False):
     return 'GigaCode не подтвердил завершение сессии.'
 
 
-def describe(operation, folder):
+def describe(operation, folder, *, diagnostics=False):
     """Project auditable roles for new and already saved general assignments."""
     status = operation.get('status')
     error = operation.get('error', '')
@@ -79,13 +79,14 @@ def describe(operation, folder):
     plan = read(path) if path.is_file() else None
     if plan:
         plan.pop('step_journal', None)
-        plan.pop('final_review', None)
+        if not diagnostics:
+            plan.pop('final_review', None)
         plan.pop('procedure_cursor', None)
         plan.pop('procedure_answer', None)
         plan.pop('procedure_batch', None)
         for step in plan['steps']:
             step.pop('procedure_item', None)
-    resume_label = 'Продолжить с сохранённого шага' if plan and status in ('failed', 'stopped') else None
+    resume_label = 'Продолжить с сохранённого шага' if plan and status in ('blocked', 'failed', 'stopped') else None
     return {'status': status, 'roles': roles, 'failure': failure, 'plan': plan, 'resume_label': resume_label}
 
 
@@ -136,6 +137,7 @@ def run(ui, brief, binding, *, check_registry=None):
     role_sessions = {}
 
     def session(role, instruction, mode):
+        step_decision = role == 'decision' and instruction.startswith(STEP_DECISION)
         if mode == 'plan':
             instruction += ('\nЧитай через зарегистрированные файловые инструменты. Отсутствие файла, '
                             'который создаётся только при активном импорте, слиянии или блокировке, '
@@ -156,8 +158,8 @@ def run(ui, brief, binding, *, check_registry=None):
             instruction += ('\nИспользуй файловые инструменты чтения, поиска и просмотра каталогов. '
                             'Учитывай отсутствие файлов в вердикте. Если обязательный факт остался '
                             'неподтверждённым, сообщи об этом в предусмотренном формате ответа.')
-        can_retry = mode == 'plan' and role in ('planning', 'decision')
-        result = run_attempt(role, instruction, mode, retry_plan=can_retry)
+        can_retry = mode == 'plan' and role in ('planning', 'decision') and not step_decision
+        result = run_attempt(role, instruction, mode, retry_plan=can_retry, step_decision=step_decision)
         if result is not None:
             return result
         if role == 'decision':
@@ -168,7 +170,7 @@ def run(ui, brief, binding, *, check_registry=None):
             recovery = PLAN_READ_RECOVERY
         return run_attempt(role, instruction + '\n' + recovery, mode)
 
-    def run_attempt(role, instruction, mode, *, retry_plan=False):
+    def run_attempt(role, instruction, mode, *, retry_plan=False, step_decision=False):
         if cancel.is_set():
             raise Interrupted('Поручение остановлено.')
         prompt = prefix + instruction + '\n' + json.dumps(context, ensure_ascii=False)
@@ -205,7 +207,8 @@ def run(ui, brief, binding, *, check_registry=None):
                                       terminal=result.get('terminal_result'), timed_out=result.get('timed_out'))
             with lock:
                 ui.write(failure={'role': role, 'message': message, 'session': log.name})
-            if mode == 'plan' and role in ('planning', 'decision') and result.get('permission_denials'):
+            if (mode == 'plan' and role in ('planning', 'decision') and not step_decision
+                    and result.get('permission_denials')):
                 raise PermissionDenied(message)
             raise general_recovery.failure(role, mode, log, result, message)
         finally:

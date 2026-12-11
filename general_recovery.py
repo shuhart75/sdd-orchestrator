@@ -3,7 +3,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from controller import digest
+from controller import Blocked, digest
 from session_outcome import classify
 from transport import plan_shell_refusal
 
@@ -20,6 +20,10 @@ class SessionFailure(ValueError):
         self.cause = cause
         self.instructions = instructions
         self.receipt = receipt
+
+
+class AuditBlocked(Blocked):
+    """Required audit still has no verdict after recovery."""
 
 
 def receipt(role, log, result):
@@ -45,7 +49,7 @@ def failure(role, mode, log, result, message):
              'tool-permission' if result.get('permission_denials') else 'session')
     instructions = []
     if mode == 'plan':
-        refused_by_plan = plan_shell_refusal(result)
+        refused_by_plan = plan_shell_refusal(result, allow_other_shell_refusals=role == 'decision')
         if refused_by_plan:
             instructions.append('Используй файловые инструменты. Отклонённые команды не повторяй.')
         if refused_by_plan or (not result.get('permission_denials') and result.get('terminal_result')):

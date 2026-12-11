@@ -179,7 +179,7 @@ class Monitor:
                             if key in previous:
                                 facts[key] = signal('execution', CLOSED, 'Поручение завершено',
                                                     'Аудитор подтвердил результат.', None)
-            if op and op['status'] == 'failed' and (op.get('workspace') or {}).get('source_mode') == 'folder':
+            if op and op['status'] in ('failed', 'blocked') and (op.get('workspace') or {}).get('source_mode') == 'folder':
                 state = describe(op, self.workspace.server.actions.path(op['id']))
                 if op.get('worker_missing') and state['plan']:
                     # One automatic relaunch. A repeated process loss remains visible for manual recovery.
@@ -189,7 +189,9 @@ class Monitor:
                             'Исполнитель проверит результаты по сохранённому плану.', op.get('updated_at'))
                         return facts
                 problem = (state['failure'] or {}).get('message') or op.get('error') or 'Исполнитель завершился с ошибкой.'
-                facts['general-failed'] = signal('execution', ATTENTION, 'Поручение остановилось с ошибкой',
+                title = ('Проверка поручения заблокирована' if op['status'] == 'blocked'
+                         else 'Поручение остановилось с ошибкой')
+                facts['general-failed'] = signal('execution', ATTENTION, title,
                                                   problem, op.get('updated_at'))
             return facts
         root = Path(t['config']).parent
