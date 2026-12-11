@@ -10,6 +10,7 @@ from controller import Interrupted, read, save
 from general_plan import STEP_DECISION, GeneralPlan, PermissionDenied
 import general_recovery
 import general_workflows
+import read_resolution
 from project_checks import ProjectChecks
 from project_procedure import run_if_selected
 from transport import missing_read_paths_only, plan_shell_refusal, planning_search_timeout_only, run_session
@@ -137,7 +138,7 @@ def run(ui, brief, binding, *, check_registry=None):
     role_sessions = {}
 
     def session(role, instruction, mode):
-        step_decision = role == 'decision' and instruction.startswith(STEP_DECISION)
+        step_decision = role == 'decision' and instruction.startswith((STEP_DECISION, read_resolution.DECIDE))
         if mode == 'plan':
             instruction += ('\nЧитай через зарегистрированные файловые инструменты. Отсутствие файла, '
                             'который создаётся только при активном импорте, слиянии или блокировке, '
