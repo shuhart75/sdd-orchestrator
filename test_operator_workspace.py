@@ -843,6 +843,25 @@ class ProjectWorkspaceTests(unittest.TestCase):
         reopened.command({**command, 'action':'restore-task'})
         self.assertFalse(reopened.view(None)['tasks'][0]['archived'])
 
+    def test_live_work_projection_distinguishes_execution_from_waits(self):
+        key = self.new_task()
+        folder = self.workspace.server.actions.path(key)
+        statuses = {'running': True, 'queued': False, 'waiting': False,
+                    'stopped': False, 'failed': False, 'succeeded': False}
+        for status, working in statuses.items():
+            with self.subTest(status=status):
+                save(folder/'state.json', {'status': status, 'general': True})
+                row, = self.workspace.view(None)['tasks']
+                self.assertIs(row['working'], working)
+        save(folder/'state.json', {'status':'running', 'general':True})
+        waiting = {'id':'external', 'status':'external', 'wait':'Ждём внешний результат'}
+        save(folder/'general-plan.json', {'steps':[waiting]})
+        row, = self.workspace.view(None)['tasks']
+        self.assertFalse(row['working'])
+        save(folder/'general-plan.json', {'steps':[waiting, {'id':'review', 'status':'review'}]})
+        row, = self.workspace.view(None)['tasks']
+        self.assertTrue(row['working'])
+
     def test_completion_notification_is_sent_once_without_replaying_old_results(self):
         import time
 

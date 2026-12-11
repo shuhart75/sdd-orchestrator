@@ -360,6 +360,9 @@ class Workspace:
             status = 'waiting' if needs_answer else t['status']
             if root and not needs_answer and status == 'running' and not operator_control.active(root):
                 status = 'interrupted'
+            working = status in ('running', 'planning')
+            if external_steps:
+                working = working and any(step['status'] in ('running', 'review', 'reconcile') for step in progress)
             records = self.monitor.signals(t['id'])
             monitor = self.monitor.health(t['id'], records=health_records)
             diagnostic = dict(monitor.get('diagnostics', {}))
@@ -397,6 +400,7 @@ class Workspace:
             owner['last_activity'] = max(owner['last_activity'], stamp)
             rows.append(dict(archived=t['id'] in archived.get(t['project'], {}), last_activity=stamp,
                              attention=attention,id=t['id'], project=t['project'], name=t['name'], status=status,
+                             working=working,
                              accepted=accepted, total=len(progress), parent=t.get('parent'),
                              completed_at=completed_at, ready=bool(root and completed_at)))
         chats = []
