@@ -183,6 +183,7 @@ class GeneralPlan:
         self.path = ui.folder/'general-plan.json'
         self.project_lock = ui.folder.parent/('general-write-' + binding['project'] + '.lock')
         self.checks = checks
+        self.reused_answers = set()
         self.resuming = self.path.exists()
         self.state = read(self.path) if self.resuming else dict(steps=[], sources=[], answers=[])
         self.persist()
@@ -233,8 +234,22 @@ class GeneralPlan:
         if self.cancel.is_set():
             raise Interrupted('Поручение остановлено.')
 
-    def answer(self, owner, question, *, blocking=True):
+    def answer(self, owner, question, *, blocking=True, step_phase=None):
+        scope = {}
+        if step_phase is not None:
+            scope = {'step_binding': general_evidence.step_binding(owner), 'phase': step_phase}
         if 'decision' not in owner:
+            if scope:
+                matches = [item for item in self.state['answers']
+                           if all(item.get(key) == value for key, value in scope.items())
+                           and item['question'].strip() == question.strip()]
+                if len(matches) == 1:
+                    key = (scope['step_binding'], step_phase, question.strip())
+                    if key in self.reused_answers:
+                        raise Blocked('Шаг «' + owner['title'] + '» снова запросил уже сохранённый ответ.')
+                    self.reused_answers.add(key)
+                    owner.pop('question')
+                    return matches[0]
             verdict = self.ask_model('decision', DECISION, dict(question=question, plan=self.state))
             if string(verdict.get('answer')):
                 answer = dict(question=question, auditor=verdict['answer'])
@@ -251,6 +266,7 @@ class GeneralPlan:
                 if response is None:
                     return None
             answer = dict(question=question, operator=response)
+        answer.update(scope)
         if answer in self.state['answers']:
             raise ValueError('Повторился вопрос с уже сохранённым ответом: ' + question)
         self.state['answers'].append(answer)
@@ -321,6 +337,11 @@ class GeneralPlan:
         dependencies = [item for item in self.state['steps'] if item['id'] in step['depends_on']]
         data = dict(step=step, sources=self.state['sources'], answers=self.state['answers'],
                     dependencies={item['id']:item.get('result') for item in dependencies})
+        binding = general_evidence.step_binding(step)
+        step_answers = [{key:value for key, value in item.items() if key != 'step_binding'}
+                        for item in data['answers'] if item.get('step_binding') == binding]
+        if step_answers:
+            data['step_answers'] = step_answers
         substep_evidence = {item['id']: item['response_details'] for item in dependencies
                             if item['status'] == 'done' and item.get('parent_step') and item.get('response_details')}
         if substep_evidence:
@@ -572,6 +593,12 @@ class GeneralPlan:
     def prepare_step_request(self, step, phase, role, prompt, mode='plan'):
         recovery = step.get('recovery', {}).get(phase)
         data = self.data(step, focused=bool(recovery and recovery.get('cause') == 'context-limit'))
+        if data.get('step_answers'):
+            prompt += ('\nВ step_answers сохранены ответы на вопросы этого шага. Используй их сразу '
+                       'и продолжай работу. Задавай вопрос только для сведений, которых в ответах нет.')
+        elif data['answers']:
+            prompt += ('\nСначала сверься с сохранёнными ответами в answers. '
+                       'Используй ответ, если он относится к текущему вопросу.')
         if mode == 'plan' and data.get('registered_check_reports'):
             prompt += '\n' + REGISTERED_EVIDENCE
         if phase == 'read':
@@ -767,7 +794,8 @@ class GeneralPlan:
                 return
         for step in eligible:
             if step['status'] == 'question':
-                if self.answer(step, step['question'], blocking=False) is None:
+                step_phase = step.get('resume_phase') or step['mode']
+                if self.answer(step, step['question'], blocking=False, step_phase=step_phase) is None:
                     break
                 phase = step.pop('resume_phase', None)
                 step.get('recovery', {}).pop(phase, None)

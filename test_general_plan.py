@@ -5,7 +5,7 @@ from threading import Event
 import unittest
 from unittest.mock import Mock, patch
 
-from controller import Interrupted, read
+from controller import Blocked, Interrupted, read
 from general_plan import FINAL, GeneralPlan, validate_plan
 from general_recovery import SessionFailure, SessionReply
 from operator_worker import WebUI
@@ -140,6 +140,68 @@ class GeneralPlanTests(unittest.TestCase):
             return '{"accepted":true}' if role == 'review' else '{"result":"checked"}'
 
         self.assertEqual(self.controller(resumed).run(), 'complete')
+
+    def test_resumed_read_reuses_the_saved_answer_without_another_decision(self):
+        question = 'Какую контрольную фразу добавить?'
+        reply = 'Продолжаем с сохранённого шага'
+        self.ui.poll_answer = Mock(return_value=reply)
+        calls = []
+
+        def interrupted(role, prompt, mode):
+            calls.append(role)
+            if role == 'planning':
+                return json.dumps({'sources': [], 'steps': [read_step('report')]})
+            if role == 'decision':
+                return '{"needs_user":true}'
+            data = json.loads(prompt.rsplit('\n', 1)[-1])
+            if 'step_answers' in data:
+                self.assertEqual(data['step_answers'][0]['operator'], reply)
+                raise Interrupted('read interrupted after receiving the answer')
+            return json.dumps({'question':question})
+
+        with self.assertRaises(Interrupted):
+            self.controller(interrupted).run()
+        self.assertEqual(calls, ['planning', 'research', 'decision', 'research'])
+        before = read(self.operation/'general-plan.json')
+        calls.clear()
+
+        def resumed(role, prompt, mode):
+            calls.append(role)
+            if prompt.startswith(FINAL):
+                return json.dumps({'result': reply})
+            if role == 'review':
+                return '{"accepted":true}'
+            data = json.loads(prompt.rsplit('\n', 1)[-1])
+            self.assertEqual(data['step_answers'], [{'question':question, 'operator':reply, 'phase':'read'}])
+            if calls == ['research']:
+                return json.dumps({'question':' ' + question + ' '})
+            return json.dumps({'result': data['step_answers'][0]['operator']})
+
+        self.assertEqual(self.controller(resumed).run(), reply)
+        self.assertEqual(calls, ['research', 'research', 'review', 'review'])
+        self.ui.poll_answer.assert_called_once()
+        self.assertEqual(read(self.operation/'general-plan.json')['answers'], before['answers'])
+
+    def test_reuse_is_limited_to_one_replay_for_the_same_step_phase_and_question(self):
+        session = Mock(return_value='{"answer":"Ответ аудитора"}')
+        controller = self.controller(session)
+        first, second = validate_plan({'sources':[], 'steps':[read_step('first'), read_step('second')]})
+        question = 'Какой ответ?'
+        self.ui.poll_answer = Mock(return_value='Ответ пользователя')
+        first.update(question=question, decision='a'*32)
+        controller.answer(first, question, blocking=False, step_phase='read')
+        for step, text, phase in ((second, question, 'read'), (first, question, 'review'),
+                                  (first, 'Какое другое решение?', 'read')):
+            step['question'] = text
+            answer = controller.answer(step, text, blocking=False, step_phase=phase)
+            self.assertEqual(answer['auditor'], 'Ответ аудитора')
+        self.assertEqual(session.call_count, 3)
+        first['question'] = question
+        self.assertEqual(controller.answer(first, question, step_phase='read')['operator'], 'Ответ пользователя')
+        first['question'] = question
+        with self.assertRaisesRegex(Blocked, 'снова запросил уже сохранённый ответ'):
+            controller.answer(first, question, step_phase='read')
+        self.assertEqual(session.call_count, 3)
 
     def test_read_group_preserves_prerequisites_and_rejects_unsafe_or_cyclic_children(self):
         before = read_step('before')
