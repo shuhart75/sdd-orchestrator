@@ -89,6 +89,7 @@ function navigate(p,t=null,showActive=false) {
   if (activeView) query.set('view','active');
   history.replaceState(null,'','/?' + query);
   $('entry').value = sessionStorage.getItem(draftKey()) || '';
+  $('currentAssignments').hidden=true;
   $('assignments').hidden=true;
   $('diagnosticControls').hidden = true;
   toggleChat(false); notice(''); $('view').replaceChildren(); $('messages').replaceChildren();
@@ -194,13 +195,12 @@ function observeTaskCompletions(tasks) {
   lastTaskSample = Date.now()/1000;
 }
 function toolsBox() { return node('div','','tools'); }
-function taskCard(t, projectName=null) {
+function taskCard(t) {
   const row = button('',()=>navigate(t.project,t.id),'task');
-  const completed = t.completed_at && !projectName;
+  const completed = t.completed_at;
   const status = completed ? 'Завершено' : labels[t.status] || t.status;
   const style = completed ? ' done' : t.status === 'waiting' ? ' wait' : '';
   row.append(node('strong',t.name));
-  if (projectName) row.append(node('small',projectName,'task-project'));
   row.append(node('span',status,'pill' + style));
   if (t.attention?.length) row.append(node('span','Требует внимания · '+t.attention[0],'step-count'));
   if (t.total) row.append(node('small','Принято задач: ' + t.accepted + ' из ' + t.total,'step-count'));
@@ -808,14 +808,42 @@ function needsAttention(task) {
 function inWork(task) {
   return !task.archived && task.working;
 }
-$('inWork').onclick = () => navigate(null, null, true);
+function isCompleted(task) {
+  return !!task.completed_at || ['complete','succeeded'].includes(task.status);
+}
+const stoppedStatuses = ['stopped','interrupted','blocked','failed'];
+const currentFilters = [
+  ['current', 'Все текущие', row => !isCompleted(row)],
+  ['active', 'В работе', inWork],
+  ['attention', 'Требуют внимания', row => !isCompleted(row) &&
+    (needsAttention(row) || ['blocked','failed'].includes(row.status))],
+  ['waiting', 'Ожидают', row => ['queued','waiting'].includes(row.status) ||
+    (row.status === 'running' && !row.working)],
+  ['stopped', 'Остановлены и с ошибкой', row => stoppedStatuses.includes(row.status)],
+  ['done', 'Завершены', isCompleted],
+];
+let currentFilter = sessionStorage.getItem('sdd-current-assignment-filter') || 'current';
+if (!currentFilters.some(([key]) => key === currentFilter)) currentFilter = 'current';
+const currentFilterButtons = currentFilters.map(([key]) => {
+  const filter = node('button');
+  filter.type = 'button';
+  filter.onclick = () => {
+    currentFilter = key;
+    sessionStorage.setItem('sdd-current-assignment-filter',key);
+    drawCurrentAssignments();
+  };
+  $('currentAssignmentFilters').append(filter);
+  return filter;
+});
+$('currentAssignmentSearch').oninput = drawCurrentAssignments;
+$('currentAssignmentsNav').onclick = () => navigate(null, null, true);
 function drawProjects() {
   if (!model) return;
   const nav=$('projects');
   nav.replaceChildren();
-  const active = model.tasks.filter(inWork).length;
-  $('inWork').textContent = active ? 'В работе · ' + active : 'В работе';
-  $('inWork').setAttribute('aria-current',String(activeView));
+  const current = model.tasks.filter(row => !row.archived && !isCompleted(row)).length;
+  $('currentAssignmentsNav').textContent = 'Текущие поручения' + (current ? ' · ' + current : '');
+  $('currentAssignmentsNav').setAttribute('aria-current',String(activeView));
   const query = $('projectSearch').value.trim().toLocaleLowerCase('ru');
   const order = $('projectSort').value;
   const projects = model.projects.filter(item=>
@@ -832,15 +860,50 @@ function drawProjects() {
   if (!projects.length && query) nav.append(node('small','Проекты не найдены'));
   nav.append(button('+ Создать проект',()=>$('creator').showModal()));
 }
-function drawActiveAssignments(container) {
+function drawCurrentAssignments() {
+  if (!model || !activeView) return;
   const names = new Map(model.projects.map(item=>[item.id,item.name]));
-  const rows = model.tasks.filter(inWork).sort((a,b)=>
+  const query = $('currentAssignmentSearch').value.trim().toLocaleLowerCase('ru');
+  const matching = model.tasks.filter(row =>
+    !row.archived && [row.name, names.get(row.project) || '', row.id]
+      .some(value => value.toLocaleLowerCase('ru').includes(query)));
+  let rows = [];
+  currentFilters.forEach(([key, label, matches], index) => {
+    const filtered = matching.filter(matches);
+    const selected = key === currentFilter;
+    const filter = currentFilterButtons[index];
+    filter.textContent = label + ' · ' + filtered.length;
+    filter.setAttribute('aria-pressed',String(selected));
+    if (selected) rows = filtered;
+  });
+  rows.sort((a,b)=>
     b.last_activity-a.last_activity || a.name.localeCompare(b.name,'ru') || a.id.localeCompare(b.id));
-  const list = node('section');
-  list.setAttribute('aria-label','Поручения в работе');
-  for (const row of rows) list.append(taskCard(row,names.get(row.project)));
-  if (!rows.length) list.append(node('p','Сейчас нет поручений в работе.'));
-  container.append(list);
+  const list = $('currentAssignmentRows');
+  const focused = list.contains(document.activeElement) ? document.activeElement.dataset.assignment : null;
+  let restoreFocus;
+  list.replaceChildren(...rows.map(row => {
+    const item = node('li');
+    const open = button('',()=>navigate(row.project,row.id),'current-assignment');
+    open.dataset.assignment = row.id;
+    if (row.id === focused) restoreFocus = open;
+    const description = node('span','','current-assignment-description');
+    description.append(node('strong',row.name),node('small',names.get(row.project)));
+    if (row.attention?.length) description.append(node('small',row.attention[0],'current-assignment-attention'));
+    const details = node('span','','current-assignment-details');
+    const done = isCompleted(row);
+    const external = row.status === 'running' && !row.working;
+    const status = done ? 'Завершено' : external ? 'Ожидает внешнего условия' : labels[row.status] || row.status;
+    const style = done || inWork(row) ? ' done' : stoppedStatuses.includes(row.status) ? ' stopped' :
+      row.status === 'waiting' || external ? ' wait' : '';
+    details.append(node('span',status,'pill' + style));
+    if (row.total) details.append(node('small','Принято '+row.accepted+' из '+row.total));
+    open.append(description,details);
+    item.append(open);
+    return item;
+  }));
+  restoreFocus?.focus({preventScroll:true});
+  const summary = rows.length ? 'Найдено поручений: ' + rows.length : 'Таких поручений нет.';
+  if ($('currentAssignmentCount').textContent !== summary) $('currentAssignmentCount').textContent = summary;
 }
 $('projectSearch').oninput = drawProjects;
 $('projectSort').value = localStorage.getItem('sdd-project-sort') || 'activity';
@@ -858,7 +921,7 @@ function drawAssignmentRows() {
     if (filter === 'attention') return needsAttention(t);
     if (filter === 'active') return inWork(t);
     if (filter === 'done') return ['complete','succeeded'].includes(t.status);
-    if (filter === 'stopped') return ['stopped','interrupted','blocked','failed'].includes(t.status);
+    if (filter === 'stopped') return stoppedStatuses.includes(t.status);
     return true;
   });
   rows.sort((a,b)=>($('assignmentSort').value === 'activity' && b.last_activity-a.last_activity) ||
@@ -1017,13 +1080,12 @@ function render() {
   document.querySelector('.shell').classList.toggle('active-view',activeView);
   $('breadcrumb').replaceChildren(t ? button('‹ '+p.name,()=>navigate(project),'link') : node('span','Рабочее пространство'));
   if (!activeView) content.append(node('small',p ? (t ? 'Поручение · '+p.name : 'Проект · '+p.kind) : 'Проекты'));
-  content.append(node('h1',activeView ? 'В работе' : t?.name || p?.name || 'Ваши проекты',
+  content.append(node('h1',activeView ? 'Текущие поручения' : t?.name || p?.name || 'Ваши проекты',
     t ? 'assignment-title' : null));
   if (t && d) drawAssignmentStatus(content,t,d,questions,waits);
   if (p) content.append(node('p',p.source,t ? 'assignment-source muted' : 'muted'));
   const list=model.tasks.filter(row=>row.project===project);
-  if (activeView) drawActiveAssignments(content);
-  else if (t && d) drawDetail(content,d,questions,waits,completedAt);
+  if (t && d) drawDetail(content,d,questions,waits,completedAt);
   else if (p) {
     content.append(button('Удалить из списка',async()=>{
       if (window.confirm('Удалить проект «'+p.name+'» из списка? Папка и сохранённые поручения останутся на диске.'))
@@ -1037,7 +1099,7 @@ function render() {
       for (const row of waiting) attention.append(button(row.name,()=>navigate(project,row.id)));
       content.append(attention);
     }
-  } else content.append(button('Создать проект',()=>$('creator').showModal(),'primary'));
+  } else if (!activeView) content.append(button('Создать проект',()=>$('creator').showModal(),'primary'));
   let replacementSummary;
   for (const details of content.querySelectorAll('details[data-disclosure]')) {
     const key = details.dataset.disclosure;
@@ -1045,6 +1107,8 @@ function render() {
     if (key === focusedDisclosure) replacementSummary = details.querySelector('summary');
   }
   view.replaceChildren(content);
+  $('currentAssignments').hidden = !activeView;
+  if (activeView) drawCurrentAssignments();
   updateDiagnosticButton(t ? d : null);
   const assignments = $('assignments');
   assignments.hidden = !p || !!t;
