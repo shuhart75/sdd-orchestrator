@@ -27,7 +27,12 @@ SCOPE_REVIEW = """Проверь предложение scope по исходн�
 {"correction":"какое условие осталось и почему"}. Только при подтверждении всех этих условий
 верни {"scope_accepted":true}. Внешние факты, исключённые из проверки, остаются неподтверждёнными."""
 
-MAX_READS = 3
+MAX_FAILED_READS = 3
+
+
+def sources_exhausted(step):
+    recent = step.get('evidence_reads', [])[-MAX_FAILED_READS:]
+    return len(recent) == MAX_FAILED_READS and all(probe['status'] == 'failed' for probe in recent)
 
 
 def unanswered_technical_read(folder, step):
@@ -65,7 +70,7 @@ def propose_read(step, verdict, checks):
     config = reads[operation]
     project_reads.validate_arguments(config['parameters'], arguments)
     probes = step.get('evidence_reads', [])
-    if len(probes) >= MAX_READS or any(
+    if sources_exhausted(step) or any(
             item['operation'] == operation and item.get('arguments', {}) == arguments for item in probes):
         raise ValueError('Эта операция уже использована или исчерпаны попытки. Изучите полученные данные и файлы.')
     probe = dict(id='evidence-' + uuid.uuid4().hex, title=config['title'], check=config['check'],

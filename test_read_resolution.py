@@ -153,6 +153,15 @@ class AutonomousReadTests(unittest.TestCase):
             read_resolution.apply(step, proposal, self.checks)
         self.assertEqual(len(step['evidence_reads']), 1)
 
+    def test_distinct_successful_reads_continue_and_failed_reads_are_bounded(self):
+        step = dict(self.step)
+        for number in range(8):
+            read_resolution.propose_read(step, dict(operation='fixture.order', arguments={'order':f'Q-{number}'}),
+                                         self.checks)
+            step['evidence_reads'][-1]['status'] = 'done' if number < 5 else 'failed'
+        with self.assertRaises(ValueError):
+            read_resolution.propose_read(step, dict(operation='fixture.order', arguments={'order':'Q-8'}), self.checks)
+
     def test_real_question_and_saved_reply_survive_restart(self):
         self.step.update(status='question', resume_phase='read', question='Read failed', decision='a'*32,
                          recovery_note='Read failed')

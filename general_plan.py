@@ -661,8 +661,8 @@ class GeneralPlan:
             data['consumers'] = [{key: item[key] for key in ('id', 'title', 'mode', 'check')}
                                  for item in self.state['steps'] if step['id'] in item['depends_on']]
             if phase == 'decision':
-                remaining = read_resolution.MAX_READS - len(step.get('evidence_reads', []))
-                data['read_operations'] = read_resolution.available(self.checks) if remaining > 0 else {}
+                data['read_operations'] = ({} if read_resolution.sources_exhausted(step)
+                                           else read_resolution.available(self.checks))
                 if self.can_split(step):
                     prompt += '\n' + SPLIT_READ
         if data.get('step_answers'):
@@ -881,7 +881,11 @@ class GeneralPlan:
         elif receipt.get('reason') == 'cleanup-unconfirmed':
             raise Blocked('Завершение процесса проверки не подтверждено.')
         else:
-            probe.update(status='failed', reason=receipt.get('reason', receipt['status']))
+            probe.update(status='failed', reason=receipt.get('reason', receipt['status']),
+                         exit_code=receipt.get('exit_code'))
+            detail = receipt.get('stderr') or receipt.get('question')
+            if detail:
+                probe['diagnostic'] = general_evidence.report_context(detail)[:1200]
             self.persist()
             self.ui.notify('Источник «' + probe['title'] + '» не подтвердил результат. Ищу другой способ проверки.')
 
