@@ -7,6 +7,8 @@ button:hover, .stand-link:hover { background:#edf4ee; }
 .stand-link { color:inherit; text-decoration:none; }
 :focus-visible { outline:3px solid #397f91; outline-offset:3px; }
 .shell { height:100vh; height:100dvh; display:grid; grid-template-columns:clamp(180px,17vw,250px) minmax(0,1fr) clamp(310px,31vw,500px); grid-template-rows:minmax(0,1fr); }
+.shell.active-view { grid-template-columns:clamp(180px,17vw,250px) minmax(0,1fr); }
+.shell.active-view .chat, .shell.active-view #chatToggle { display:none; }
 aside, main, #messages { overflow:auto; overscroll-behavior:contain; }
 #chatToggle { display:none; }
 aside { background:#183b37; color:#eef7ee; padding:28px 16px; }
@@ -76,6 +78,7 @@ section { margin-top:26px; }
 .panel, .task { background:#fff; border:1px solid #d4ddd5; border-radius:13px; padding:18px 22px; }
 .task { display:block; width:100%; margin-bottom:9px; }
 .task strong { display:block; font-size:18px; }
+.task-project { display:block; margin-bottom:4px; }
 .pill { display:inline-block; border-radius:20px; font-weight:600; font-size:13px; padding:4px 10px; background:#edf0f2; color:#3d5662; }
 .pill.done { background:#e1f0e4; color:#235544; }
 .step-count { display:block; margin-top:8px; font-size:14px; }
@@ -191,7 +194,7 @@ ol { padding-left:22px; }
 li + li { margin-top:6px; }
 [hidden] { display:none !important; }
 @media(max-width:880px) {
-.shell { grid-template-columns:minmax(0,1fr); grid-template-rows:auto minmax(0,1fr); }
+.shell, .shell.active-view { grid-template-columns:minmax(0,1fr); grid-template-rows:auto minmax(0,1fr); }
 #chatToggle { display:block; float:right; width:auto; margin:0; padding:4px 12px; border-color:#78978a; }
 .chat { display:none; }
 .shell.chat-open .chat { display:grid; }
