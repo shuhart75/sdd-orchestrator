@@ -278,7 +278,7 @@ class ProjectWorkspaceTests(unittest.TestCase):
 
     def test_general_task_uses_selected_folder_and_independent_review(self):
         from operator_worker import perform
-        (self.source/'AGENTS.md').write_text('Local rules', encoding='utf-8')
+        (self.source/'AGENTS.md').write_text('Local rules. Пример: открой страницу через Playwright.', encoding='utf-8')
         try:
             (self.source/'Prototipes').symlink_to(self.source/'absent')
         except OSError:
@@ -288,6 +288,7 @@ class ProjectWorkspaceTests(unittest.TestCase):
         def session(cli, cwd, prompt, log, *, approval_mode, **kwargs):
             self.assertEqual(cwd, self.source)
             self.assertIn('AGENTS.md', prompt)
+            self.assertFalse((cwd/'.gigacode/settings.json').exists())
             self.assertTrue(log.is_relative_to(folder))
             role = log.name.split('-')[0]
             if role == 'planning':
@@ -969,14 +970,23 @@ class ProjectWorkspaceTests(unittest.TestCase):
         task = uuid.uuid4().hex
         url = 'https://example.org/'
         self.workspace.command(dict(action='new', id=task, project=self.project,
-                                    text=f'Открой {url} через Playwright в видимом окне.'))
+                                    text=f'Через MCP Playwright открой {url} в видимом окне.'))
         folder = self.root/'control'/task
         roles = []
+        settings = self.source/'.gigacode/settings.json'
+        initial = {
+            'mcpServers': {'playwright': {'command': 'existing-command'}},
+            'permissions': {'allow': ['Read'], 'ask': ['mcp__playwright__browser_close'],
+                            'deny': ['mcp__playwright__browser_evaluate']},
+        }
+        save(settings, initial)
+        original = settings.read_bytes()
 
         def session(cli, cwd, prompt, log, *, approval_mode, **kwargs):
             role = log.name.partition('-')[0]
             roles.append(role)
             if role == 'planning':
+                self.assertEqual(settings.read_bytes(), original)
                 self.assertIn(url, prompt)
                 self.assertIn('запланируй вызов самого инструмента', prompt)
                 self.assertIn('Отдельную проверку конфигурации MCP добавляй\nтолько по явному запросу', prompt)
@@ -987,6 +997,12 @@ class ProjectWorkspaceTests(unittest.TestCase):
                 self.assertEqual(approval_mode, 'auto-edit')
                 self.assertIn('начни с самого запрошенного действия', prompt)
                 self.assertIn('при конкретном сбое вызова', prompt)
+                prepared = read(settings)
+                self.assertEqual(prepared['mcpServers'], initial['mcpServers'])
+                self.assertEqual(prepared['permissions'], {
+                    **initial['permissions'],
+                    'allow': ['Read', 'mcp__playwright__browser_navigate', 'mcp__playwright__browser_snapshot'],
+                })
                 response = {'result':'Страница открыта в видимом окне.'}
             elif 'Проверь критерий шага' in prompt:
                 response = {'accepted':True}
@@ -999,6 +1015,7 @@ class ProjectWorkspaceTests(unittest.TestCase):
                 'general_assignment.run_session', side_effect=session):
             self.assertEqual(perform(folder), 0, read(folder/'state.json'))
         self.assertEqual(roles, ['planning', 'execution', 'review', 'review'])
+        self.assertEqual(settings.with_name('settings.json.before-sdd-runner').read_bytes(), original)
 
     def test_assignment_archive_is_scoped_durable_and_reversible(self):
         task = self.new_task()

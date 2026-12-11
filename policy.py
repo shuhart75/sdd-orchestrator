@@ -22,8 +22,9 @@ READ_ALLOW = (
 )
 # Explicit browser observation and interaction; no wildcard dispatcher, scripting or uploads.
 # Existing ask/deny rules remain authoritative. Auditors and reviewers do not receive these grants.
-BROWSER_OBSERVATION_ALLOW = tuple("mcp__playwright__browser_" + name for name in
-                                  ("navigate", "snapshot", "find", "take_screenshot", "close"))
+BROWSER_NAVIGATION_ALLOW = ("mcp__playwright__browser_navigate", "mcp__playwright__browser_snapshot")
+BROWSER_OBSERVATION_ALLOW = BROWSER_NAVIGATION_ALLOW + tuple("mcp__playwright__browser_" + name for name in
+                                                           ("find", "take_screenshot", "close"))
 BROWSER_INTERACTION_ALLOW = tuple("mcp__playwright__browser_" + name for name in
     ("resize", "click", "type", "fill_form", "press_key", "select_option", "hover",
      "tabs", "wait_for", "console_messages", "network_requests"))
@@ -88,19 +89,29 @@ def prepare_permissions(workspace: Path, role="execute", extra_allow=()):
     this function cannot impose filesystem read-only access on shell commands.
     """
     _role(role)
+    if isinstance(extra_allow, str) or not all(isinstance(r, str) and r.strip() for r in extra_allow):
+        raise ValueError("extra_allow must contain explicit rule strings")
+    desired = READ_ALLOW + (WRITE_ALLOW + BROWSER_OBSERVATION_ALLOW + BROWSER_INTERACTION_ALLOW
+                            if role == "execute" else ()) + tuple(extra_allow)
+    return _prepare_allow(workspace, desired, role)
+
+
+def prepare_browser_navigation(workspace: Path):
+    """Prepare navigation and page observation in a user-selected project."""
+    return _prepare_allow(workspace, BROWSER_NAVIGATION_ALLOW, "execute")
+
+
+def _prepare_allow(workspace, desired, role):
     workspace = Path(os.path.abspath(os.path.expanduser(str(workspace))))
     _no_symlink_ancestors(workspace)
     if not workspace.is_dir():
         raise ValueError("Permission workspace must exist")
-    if isinstance(extra_allow, str) or not all(isinstance(r, str) and r.strip() for r in extra_allow):
-        raise ValueError("extra_allow must contain explicit rule strings")
-    desired = tuple(dict.fromkeys(READ_ALLOW + (WRITE_ALLOW + BROWSER_OBSERVATION_ALLOW + BROWSER_INTERACTION_ALLOW if role == "execute" else ()) + tuple(extra_allow)))
     path = workspace / ".gigacode" / "settings.json"
     before, data = _settings(path)
     restrictions = _restriction_report(workspace, data)
     permissions = data.setdefault("permissions", {})
     allow = permissions.setdefault("allow", [])
-    added = [rule for rule in desired if rule not in allow]
+    added = [rule for rule in dict.fromkeys(desired) if rule not in allow]
     if added:
         allow.extend(added)
         path.parent.mkdir(mode=0o700, exist_ok=True)
