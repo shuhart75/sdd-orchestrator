@@ -10,8 +10,10 @@ import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 from bootstrap import app_root, find_cli
-from controller import digest, read, save
+from controller import digest, read as read_json, save
 import managed_reads
+import headless
+import read_discovery
 from managed_reads import checked
 from platform_support import FileLock, launch_process
 import read_advice
@@ -26,6 +28,20 @@ DIRECTIVE = (
     "Ответь по фактам, укажи источники и непроверенные условия. Если выполнение "
     "невозможно, объясни причину. Задание руководителя:\n"
 )
+
+
+def read(path):
+    # A Windows reader can briefly lose access while the owner replaces state.json.
+    # Never substitute empty state, retry a JSON error or reissue the underlying job.
+    if path.name != 'state.json':
+        return read_json(path)
+    for delay in (.01, .02, .04, .08, None):
+        try:
+            return read_json(path)
+        except (PermissionError, FileNotFoundError):
+            if delay is None:
+                raise
+            time.sleep(delay)
 
 
 def emit(data):
@@ -71,8 +87,8 @@ def enqueue(project, request):
         binding = digest(path)
         state = dict(key=key, binding=binding, status='queued', created=time.time(),
                      tasks={name: 'pending' for name in request.get('tasks', {})}, events=[])
-        if request['version'] == 2:
-            state.update(stage='plan', generation=1)
+        if request['version'] in (2, 3):
+            state.update(stage='plan' if request['version'] == 2 else 'prepare', generation=1)
         return launch(project, folder, state)
 
 
@@ -92,15 +108,24 @@ def launch(project, folder, state):
     return state
 
 
-def resume(project, key, after):
+def managed_task(project, folder, request, state):
+    task = headless.Goal if request['version'] == 3 else managed_reads.Task
+    return task(project, folder, request, state)
+
+
+def resume(project, key, after, answer=None):
     folder = folder_for(project, key)
     with FileLock(checked(folder / 'submit.lock')):
         with FileLock(checked(folder / 'worker.lock')):
             request, state = load_run(folder, project, key)
-            if (request['version'] != 2 or state['status'] != 'paused'
+            if (request['version'] not in (2, 3) or state['status'] != 'paused'
                     or after != len(state['events']) or Cancellation(folder).is_set()):
                 raise ValueError('Продолжить можно только текущую паузу по последнему номеру события.')
-            managed_reads.Task(project, folder, request, state)
+            task = managed_task(project, folder, request, state)
+            if request['version'] == 3 and task.questions:
+                headless.answer(folder, state, task, answer)
+            elif answer is not None:
+                raise ValueError('В этом запуске нет открытого вопроса.')
             state.update(generation=state['generation'] + 1, status='queued', queued=time.time())
             state.pop('reason', None)
         return launch(project, folder, state)
@@ -111,10 +136,10 @@ def load_run(folder, project, key):
     request = read(path)
     state = read(checked(folder / 'state.json'))
     if (request['project'] != str(project) or request['key'] != key or state['key'] != key
-            or request['version'] not in (1, 2) or digest(path) != state['binding']):
+            or request['version'] not in (1, 2, 3) or digest(path) != state['binding']):
         raise ValueError('Нарушена привязка к сохранённому поручению.')
-    if request['version'] == 2:
-        managed_reads.validate_state(state)
+    if request['version'] in (2, 3):
+        managed_reads.validate_state(state, discovery=request['version'] == 3)
         return request, state
     if set(request['tasks']) != set(state['tasks']):
         raise ValueError('Состав заданий изменился.')
@@ -183,14 +208,16 @@ def terminal_reason(reply):
     return None
 
 
-def perform(cli, project, prompt, log, timeout, cancel, *, managed=False):
+def perform(cli, project, prompt, log, timeout, cancel, *, managed=False, fetch=False):
     if cancel.is_set():
         return dict(status='cancelled', reason='cancelled')
     reply = run_session(cli, project, prompt if managed else DIRECTIVE + prompt, log, approval_mode='plan',
                         timeout_seconds=timeout, stop_event=cancel)
     reason = terminal_reason(reply)
-    if managed and (reply.get('tool_calls') or reply.get('tool_results')) and reason != 'denied':
+    if managed and not fetch and (reply.get('tool_calls') or reply.get('tool_results')) and reason != 'denied':
         reason = 'unexpected_tool'
+    if fetch and reason == 'session_error' and reply.get('tool_calls'):
+        reason = 'mcp_error'
     if reason or not reply['ok'] or reply['returncode'] != 0:
         failure = dict(status='cancelled' if reason == 'cancelled' else 'failed',
                        reason=reason or 'process_error')
@@ -212,15 +239,17 @@ def worker(project, key, binding, generation=1):
         save(folder / 'state.json', state)
         cancel = Cancellation(folder)
         cli = find_cli()
-        if request['version'] == 2:
+        if request['version'] in (2, 3):
             def run(prompt, log):
                 if not cli:
                     return dict(status='failed', reason='cli_missing')
-                return perform([cli], project, prompt, log, request['timeout'], cancel, managed=True)
+                return perform([cli], project, prompt, log, request['timeout'], cancel, managed=True,
+                               fetch=request['version'] == 3 and prompt.startswith(headless.FETCH))
 
             try:
-                task = managed_reads.Task(project, folder, request, state)
-                managed_reads.Runner(task, run, cancel).run()
+                task = managed_task(project, folder, request, state)
+                runner = headless.Supervisor if request['version'] == 3 else managed_reads.Runner
+                runner(task, run, cancel).run()
             except (OSError, ValueError, KeyError, TypeError, RecursionError):
                 state.update(status='failed', reason='evidence_error')
                 save(folder / 'state.json', state)
@@ -269,8 +298,8 @@ def worker(project, key, binding, generation=1):
 
 def result_for(folder, project, key, label):
     request, state = load_run(folder, project, key)
-    if request['version'] == 2:
-        task = managed_reads.Task(project, folder, request, state)
+    if request['version'] in (2, 3):
+        task = managed_task(project, folder, request, state)
         if label not in task.answers or label in task.problems:
             raise ValueError('Нет готового ответа для проверки.')
         return dict(key=key, task=label, status=task.progress()[label], **task.answers[label])
@@ -336,13 +365,18 @@ def main():
                 cmd.add_argument('--task', nargs=2, action='append', required=True, metavar=('ID', 'PROMPT'))
             else:
                 cmd.add_argument('--goal', required=True)
-                cmd.add_argument('--source', action='append', required=True)
+                cmd.add_argument('--source', action='append', help='Фиксированные материалы для проверки')
+                cmd.add_argument('--scope', action='append', help='Каталог исследования внутри проекта')
+                cmd.add_argument('--mcp-read', action='append', default=[], metavar='NAME',
+                                 help='Точное имя доверенного MCP-инструмента только для чтения')
                 cmd.add_argument('--profile', default='default')
                 cmd.add_argument('--advice', action='append', default=[])
             cmd.add_argument('--jobs', type=int, default=2)
             cmd.add_argument('--timeout', type=int, default=900)
         elif name in ('watch', 'resume'):
             cmd.add_argument('--after', type=int, default=0, required=name == 'resume')
+            if name == 'resume':
+                cmd.add_argument('--answer')
         elif name == 'result':
             cmd.add_argument('task')
         elif name == '_worker':
@@ -358,17 +392,22 @@ def main():
     if args.command == 'start':
         emit(submit(project, key, args.task, args.jobs, args.timeout))
     elif args.command == 'plan':
-        request = read_contract.request_for(project, key, args.goal, args.source, args.jobs,
-                                            args.timeout, args.profile, args.advice)
+        if args.source and (args.scope or args.mcp_read):
+            parser.error('--scope и --mcp-read используются только без --source.')
+        limits = args.jobs, args.timeout, args.profile, args.advice
+        if args.source:
+            request = read_contract.request_for(project, key, args.goal, args.source, *limits)
+        else:
+            request = read_discovery.request_for(project, key, args.goal, args.scope, args.mcp_read, *limits)
         emit(enqueue(project, request))
     elif args.command == 'resume':
-        emit(resume(project, key, args.after))
+        emit(resume(project, key, args.after, args.answer))
     elif args.command == 'report':
         request, state = load_run(folder, project, key)
-        if request['version'] != 2:
+        if request['version'] not in (2, 3):
             raise ValueError('Отчёт доступен для поручений delegate plan.')
         state = snapshot(folder, project, key)
-        emit(managed_reads.Task(project, folder, request, state).report())
+        emit(managed_task(project, folder, request, state).report())
     elif args.command == '_worker':
         worker(project, key, args.binding, args.generation)
     elif args.command == 'watch':

@@ -19,6 +19,9 @@ import transport
 
 def response(packet):
     role = packet['role']
+    if role == 'prepare':
+        return dict(jobs=2, add=[dict(id=label, goal='Check', check='Cite the source', sources=[name])
+                                for label, name in zip('AB', packet['catalog'])], next='review')
     if role == 'plan':
         return dict(jobs=2, parts=[
             dict(id=label, goal='Check ' + path, check='Find fact', sources=[path])
@@ -337,3 +340,10 @@ print(json.dumps(dict(type="result", session_id=uuid.uuid4().hex, subtype="succe
         self.assertEqual(feed[-1]['status'], 'finished', feed)
         self.assertEqual(call('report', 'example')[0]['review']['summary'], 'Verified both files')
         self.assertEqual(call('result', 'example', 'A')[0]['status'], 'reviewed')
+        call('plan', 'goal', '--goal', 'Проверка')
+        feed = call('watch', 'goal')
+        self.assertEqual(feed[-1]['status'], 'finished', feed)
+        self.assertEqual(feed[0]['role'], 'prepare')
+        self.assertEqual(call('watch', 'goal', '--after', '2'), feed[2:])
+        self.assertEqual(set(call('report', 'goal')[0]['sources']), set(self.files))
+        self.assertEqual(call('result', 'goal', 'B')[0]['status'], 'reviewed')

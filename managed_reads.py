@@ -20,15 +20,20 @@ def checked(path):
     return path
 
 
-def validate_state(state):
+def validate_state(state, *, discovery=False):
+    roles = set(INSTRUCTIONS)
+    extra = set()
+    if discovery:
+        roles.update(("prepare", "fetch", "operator"))
+        extra.update(("added", "waiting", "ready", "captured", "question", "answered"))
     require(state['status'] in {'queued', 'running', 'finished', 'paused', 'failed', 'cancelled',
                                 'launch_failed'} and type(state['generation']) is int
             and state['generation'] >= 1 and isinstance(state['tasks'], dict))
     for seq, event in enumerate(state['events'], 1):
-        require(event['seq'] == seq and event['role'] in INSTRUCTIONS
+        require(event['seq'] == seq and event['role'] in roles
                 and read_advice.NAME.fullmatch(event['task'])
                 and event['status'] in {'planned', 'candidate', 'reviewed', 'changes', 'redirected',
-                                        'stopped', 'failed', 'cancelled'}
+                                        'stopped', 'failed', 'cancelled'} | extra
                 and re.fullmatch('[0-9a-f]{32}', event['attempt']))
     if state['status'] == 'finished':
         require(state['events'] and state['events'][-1]['status'] == 'reviewed')
@@ -122,9 +127,14 @@ class Task:
         if payload['packet'] != self.packet(event['role'], event['task']):
             raise InvalidEvidence('Подмена входных данных или версии кандидата.')
         reply = parse_events(stream)
-        if (not reply['ok'] or reply['tool_calls'] or reply['tool_results'] or not reply['session_id']
+        if (not reply['ok'] or not reply['session_id']
                 or sha(reply['session_id'].encode()) != event['session_hash']):
             raise InvalidEvidence('Нарушена привязка сессии.')
+        return self.response(event, stream, reply)
+
+    def response(self, event, stream, reply):
+        if reply['tool_calls'] or reply['tool_results']:
+            raise InvalidEvidence('Непредусмотренный вызов инструмента.')
         return decode(reply['text'])
 
     def failure(self, event):
@@ -208,8 +218,9 @@ def attempt(folder, project, request, cancel, perform, intent, prompt, queued):
             return dict(event, **outcome)
     except InvalidEvidence:
         return dict(event, status='failed', reason='inputs_changed')
-    except (OSError, ValueError, RuntimeError):
-        return dict(event, status='failed', reason='worker_error')
+    except (OSError, ValueError, RuntimeError) as exc:
+        return dict(event, status='failed', reason='worker_error', error_type=type(exc).__name__,
+                    errno=getattr(exc, 'errno', None), winerror=getattr(exc, 'winerror', None))
 
 
 class Runner:
@@ -227,7 +238,7 @@ class Runner:
             event.update(status='failed', reason='session_reused')
         if event['status'] == 'candidate' and event['role'] == 'review':
             # Check the original packet again after the reviewer exits, before publishing a verdict.
-            self.task = Task(self.task.project, self.task.folder, self.task.request, self.state)
+            self.task = type(self.task)(self.task.project, self.task.folder, self.task.request, self.state)
             if self.cancel.is_set():
                 event.update(status='cancelled', reason='cancelled')
         if event['status'] == 'candidate':
@@ -256,7 +267,9 @@ class Runner:
             intent = dict(task=label, role=role, attempt=uuid.uuid4().hex, advice=advice,
                           generation=self.state['generation'], prompt_hash=sha(prompt.encode()))
             pending.append((intent, prompt))
-        self.save(stage=role, outstanding={i['attempt']: i for i, _ in pending})
+        outstanding = dict(self.state.get('outstanding', {}))
+        outstanding.update({i['attempt']: i for i, _ in pending})
+        self.save(stage=role, outstanding=outstanding)
         failures = []
         with ThreadPoolExecutor(max_workers=jobs) as pool:
             futures = []
@@ -307,7 +320,7 @@ class Runner:
                 if self.task.problems:
                     continue
             # Rebuild before and after review, including when only review is retried.
-            self.task = Task(self.task.project, self.task.folder, self.task.request, self.state)
+            self.task = type(self.task)(self.task.project, self.task.folder, self.task.request, self.state)
             if not self.phase('review', ['reviewer']):
                 return
             if self.task.reviewed():
