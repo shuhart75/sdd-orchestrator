@@ -1,5 +1,6 @@
 """Project-scoped, detached GigaCode reads with a replayable Monitor feed."""
 import argparse
+from collections import Counter
 import hashlib
 import json
 import os
@@ -47,6 +48,36 @@ def read(path):
 def emit(data):
     # One line per event, also when stdout is a pipe to Monitor on Windows.
     print(json.dumps(data, ensure_ascii=False, separators=(',', ':')), flush=True)
+
+
+def report_for(folder, project, key, *, brief=False):
+    started_at_ms = time.time_ns() // 1_000_000
+    started = time.monotonic()
+    request, state = load_run(folder, project, key)
+    if request['version'] not in (2, 3):
+        raise ValueError('Отчёт доступен для поручений delegate plan.')
+    state = snapshot(folder, project, key)
+    loaded = time.monotonic()
+    task = managed_task(project, folder, request, state)
+    if not brief:
+        return task.report()
+    brief_report = dict(key=key, status=state['status'], reason=state.get('reason'),
+                        stage=state.get('stage'), last_seq=len(state['events']),
+                        task_counts=dict(Counter(task.progress().values())),
+                        problems=task.problems, questions=getattr(task, 'questions', []),
+                        review_passed=task.reviewed())
+    if task.reviewed():
+        summary = task.verdict['summary'].encode()
+        brief_report['summary'] = summary[:1200].decode(errors='ignore')
+        if len(summary) > 1200:
+            brief_report['summary_truncated'] = True
+    if task.stop:
+        brief_report['stop'] = task.stop.encode()[:600].decode(errors='ignore')
+    verified = time.monotonic()
+    brief_report['timing'] = dict(started_at_ms=started_at_ms, verified_at_ms=time.time_ns() // 1_000_000,
+                                  load_ms=round((loaded - started) * 1000, 1),
+                                  verify_ms=round((verified - loaded) * 1000, 1))
+    return brief_report
 
 
 def folder_for(project, key):
@@ -379,6 +410,8 @@ def main():
                 cmd.add_argument('--answer')
         elif name == 'result':
             cmd.add_argument('task')
+        elif name == 'report':
+            cmd.add_argument('--brief', action='store_true', help='Краткий проверенный итог и время его подготовки')
         elif name == '_worker':
             cmd.add_argument('binding')
             cmd.add_argument('generation', type=int, nargs='?', default=1)
@@ -403,11 +436,7 @@ def main():
     elif args.command == 'resume':
         emit(resume(project, key, args.after, args.answer))
     elif args.command == 'report':
-        request, state = load_run(folder, project, key)
-        if request['version'] not in (2, 3):
-            raise ValueError('Отчёт доступен для поручений delegate plan.')
-        state = snapshot(folder, project, key)
-        emit(managed_task(project, folder, request, state).report())
+        emit(report_for(folder, project, key, brief=args.brief))
     elif args.command == '_worker':
         worker(project, key, args.binding, args.generation)
     elif args.command == 'watch':
