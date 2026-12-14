@@ -27,8 +27,12 @@ PREPARE = (
     '"arguments":{}}. Только одно чтение на часть в границах цели после обязательных проверок '
     'проекта. Не выдумывай права, ключи и параметры. Не повторяй полученные чтения. '
     'Если есть pending, можно дождаться их через {"wait":true}. '
-    'Когда pending пуст, для готовых результатов верни {"review":true}. '
-    'Для неудачных частей можно вернуть {"retry":{"A":"как устранить проблему"}}. '
+    'Когда pending и problems пусты, для готовых результатов верни {"review":true}. '
+    'Используй retry только для ID из retry_options. Верни {"retry":{"A":"как устранить проблему"}}. '
+    'Для доработки по ревью можно добавить уже доступные источники к той же части: '
+    '{"retry":{"A":{"instructions":"как устранить замечание","sources":["дополнительный путь"]}}}. '
+    'Добавление новых частей через add оставляет замечания к исходным частям открытыми. '
+    'Повтор после технического сбоя и доработка по ревью имеют отдельные лимиты. '
     'Если MCP отклонил чтение, при наличии равноценного локального первоисточника верни '
     '{"fallback":{"A":["путь"]}}. Критерий остаётся прежним. Повторять отказ в правах нельзя. '
     'Используй сохранённые данные, другие разрешённые источники и советы. '
@@ -100,6 +104,11 @@ class Goal(managed_reads.Task):
         if role == 'review':
             instructions += REVIEW
         payload = dict(packet=packet, suggestions=advice, previous_error=retry)
+        if role == 'prepare':
+            payload['retry_options'] = {
+                name: self.retry_kind(name) for name in self.problems
+                if self.retry_kind(name) and self.retry_key(self.state['generation'], name) not in self.retries
+            }
         return RULES + instructions + '\n' + json.dumps(payload, ensure_ascii=False), {
             card['topic']: card['version'] for card in advice}
 
@@ -175,7 +184,8 @@ class Goal(managed_reads.Task):
             return 'waiting'
         require(not self.pending())
         if value == {'review': True}:
-            require(self.parts and not self.problems)
+            if not self.parts or self.problems:
+                raise managed_reads.DecisionRejected('review_prerequisites_incomplete')
             self.next = 'review'
             return 'ready'
         if set(value) == {'fallback'}:
@@ -195,16 +205,7 @@ class Goal(managed_reads.Task):
             self.next = 'all'
             return 'redirected'
         if set(value) == {'retry'}:
-            updates = value['retry']
-            require(isinstance(updates, dict) and updates and set(updates) <= set(self.problems)
-                    and all(description(x) for x in updates.values()))
-            for name in updates:
-                require(self.problems[name] not in ('denied', 'unexpected_tool', 'evidence_changed')
-                        and (event['generation'], name) not in self.retries)
-            self.retries.update((event['generation'], name) for name in updates)
-            self.instructions.update(updates)
-            self.next = 'all'
-            return 'redirected'
+            return self.retry(event, value['retry'])
         if set(value) == {'questions'}:
             questions = value['questions']
             require(isinstance(questions, list) and 1 <= len(questions) <= 5
@@ -214,6 +215,47 @@ class Goal(managed_reads.Task):
         require(set(value) == {'stop'} and description(value['stop']))
         self.stop = value['stop']
         return 'stopped'
+
+    def retry_kind(self, name):
+        reason = self.problems[name]
+        if reason in ('denied', 'unexpected_tool', 'evidence_changed'):
+            return None
+        return 'revision' if reason == 'revision' else 'technical'
+
+    def retry_key(self, generation, name):
+        return generation, name, self.retry_kind(name)
+
+    def retry(self, event, updates):
+        require(isinstance(updates, dict) and updates)
+        if not set(updates) <= set(self.problems):
+            raise managed_reads.DecisionRejected('retry_no_open_problem')
+        keys = {self.retry_key(event['generation'], name) for name in updates}
+        if any(kind is None for _, _, kind in keys):
+            raise managed_reads.DecisionRejected('retry_not_permitted')
+        if keys & self.retries:
+            raise managed_reads.DecisionRejected('retry_budget_exhausted')
+        paths = set(self.local)
+        instructions, additions = {}, {}
+        for name, update in updates.items():
+            if isinstance(update, dict):
+                require(self.retry_kind(name) == 'revision' and set(update) == {'instructions', 'sources'})
+                extra = update['sources']
+                require(isinstance(extra, list) and extra
+                        and all(isinstance(p, str) and (p in self.request['catalog'] or p in self.contents)
+                                for p in extra))
+                additions[name] = list(dict.fromkeys([*self.parts[name]['sources'], *extra]))
+                paths.update(p for p in extra if p in self.request['catalog'])
+                update = update['instructions']
+            require(description(update))
+            instructions[name] = update
+        if additions:
+            self.pin(event, paths)
+            for name, files in additions.items():
+                self.parts[name]['sources'] = files
+        self.retries.update(keys)
+        self.instructions.update(instructions)
+        self.next = 'all'
+        return 'redirected'
 
     def apply(self, event, value):
         role, name = event['role'], event['task']

@@ -14,6 +14,10 @@ from read_contract import (INSTRUCTIONS, RULES, InvalidEvidence, decode, require
 from transport import parse_events
 
 
+class DecisionRejected(ValueError):
+    """A valid response requested a decision outside its current contract."""
+
+
 def checked(path):
     if path.is_symlink():
         raise InvalidEvidence('Ссылка в каталоге делегирования.')
@@ -247,6 +251,8 @@ class Runner:
                 event['status'] = self.task.apply(event, value)
             except InvalidEvidence:
                 event.update(status='failed', reason='evidence_changed')
+            except DecisionRejected as exc:
+                event.update(status='failed', reason=str(exc))
             except (ValueError, KeyError, TypeError, RecursionError):
                 event.update(status='failed', reason='invalid_response')
         if event['status'] in ('failed', 'cancelled'):

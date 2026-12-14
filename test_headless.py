@@ -246,6 +246,43 @@ class HeadlessTests(unittest.TestCase):
         self.assertEqual(self.count('read'), 2)
         self.assertEqual(self.count('review'), 0)
 
+    def test_review_revision_has_own_retry_and_can_add_evidence(self):
+        def decide(packet):
+            if not packet['parts']:
+                return add(part('A', self.a), part('B', self.b))
+            if packet['problems'].get('B') == 'invalid_response':
+                return dict(retry={'B': 'Fix the response format'})
+            if packet['problems'].get('B') == 'revision':
+                return dict(retry={'B': dict(instructions='Use both sources', sources=[self.a])})
+            return dict(review=True)
+
+        def respond(packet, value):
+            if packet['task'] == 'B' and self.count('read', 'B') == 1:
+                return {}
+            if packet['role'] == 'review':
+                if self.count('review') == 1:
+                    value['checks']['B'].update(passed=False, reason='Need evidence from A')
+                else:
+                    self.assertEqual(packet['parts']['B']['sources'], [self.b, self.a])
+                    self.assertEqual(len(packet['answers']['B']['references']), 2)
+            return value
+
+        self.control, self.override = decide, respond
+        self.assertEqual(self.execute()['status'], 'finished')
+        self.assertEqual(self.count('read', 'A'), 1)
+        self.assertEqual(self.count('read', 'B'), 3)
+        self.assertEqual([c['retry_options'] for c in self.calls if c.get('retry_options')],
+                         [{'B': 'technical'}, {'B': 'revision'}])
+        report = delegation.report_for(self.folder, self.project, 'run', brief=True)
+        self.assertTrue(report['review_passed'])
+        self.assertEqual(report['task_counts'], {'reviewed': 2})
+        self.assertGreater(report['timing']['started_at_ms'], 0)
+        self.assertNotIn('answers', report)
+        path = self.folder / self.report()['answers']['B']['attempt'] / 'stdout.jsonl'
+        path.write_bytes(path.read_bytes() + b' ')
+        with self.assertRaises(ValueError):
+            delegation.report_for(self.folder, self.project, 'run', brief=True)
+
     def test_recovered_approval_after_reviewer_error(self):
         self.override = lambda p, v: {} if p['role'] == 'review' and self.count('review') == 1 else v
         self.assertEqual(self.execute()['status'], 'finished')
