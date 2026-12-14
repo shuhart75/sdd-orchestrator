@@ -4,7 +4,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 import time
@@ -12,11 +11,15 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 from bootstrap import app_root, find_cli
 from controller import digest, read, save
+import managed_reads
+from managed_reads import checked
 from platform_support import FileLock, launch_process
+import read_advice
+from read_advice import NAME
+import read_contract
 from transport import parse_events, run_session
 
 
-NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,47}")
 DIRECTIVE = (
     "Выполни одно независимое поручение в режиме чтения. Соблюдай правила проекта. "
     "Не изменяй файлы и внешнее состояние, не делегируй дальше и не меняй разрешения. "
@@ -28,12 +31,6 @@ DIRECTIVE = (
 def emit(data):
     # One line per event, also when stdout is a pipe to Monitor on Windows.
     print(json.dumps(data, ensure_ascii=False, separators=(',', ':')), flush=True)
-
-
-def checked(path):
-    if path.is_symlink():
-        raise ValueError('Ссылка в каталоге делегирования.')
-    return path
 
 
 def folder_for(project, key):
@@ -54,13 +51,18 @@ def request_for(project, key, tasks, jobs, timeout):
 
 def submit(project, key, tasks, jobs, timeout):
     request = request_for(project, key, tasks, jobs, timeout)
+    return enqueue(project, request)
+
+
+def enqueue(project, request):
+    key = request['key']
     folder = folder_for(project, key)
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     with FileLock(checked(folder / 'submit.lock')):
         path = checked(folder / 'request.json')
         if path.exists():
             saved = read(path)
-            if saved != request or list(saved['tasks']) != list(request['tasks']):
+            if saved != request or list(saved.get('tasks', {})) != list(request.get('tasks', {})):
                 raise ValueError('Ключ уже используется для другого набора заданий.')
             return snapshot(folder, project, key)
         if not find_cli():
@@ -68,17 +70,40 @@ def submit(project, key, tasks, jobs, timeout):
         save(path, request)
         binding = digest(path)
         state = dict(key=key, binding=binding, status='queued', created=time.time(),
-                     tasks={name: 'pending' for name in request['tasks']}, events=[])
-        save(checked(folder / 'state.json'), state)
-        try:
-            argv = [sys.executable, str(Path(__file__).resolve()), '_worker', key, binding]
-            with checked(folder / 'worker.log').open('xb') as log:
-                launch_process(argv, cwd=project, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
-        except OSError:
-            state['status'] = 'launch_failed'
-            save(folder / 'state.json', state)
-            raise
-        return state
+                     tasks={name: 'pending' for name in request.get('tasks', {})}, events=[])
+        if request['version'] == 2:
+            state.update(stage='plan', generation=1)
+        return launch(project, folder, state)
+
+
+def launch(project, folder, state):
+    save(checked(folder / 'state.json'), state)
+    try:
+        generation = state.get('generation', 1)
+        argv = [sys.executable, str(Path(__file__).resolve()), '_worker', state['key'],
+                state['binding'], str(generation)]
+        filename = 'worker.log' if generation == 1 else f'worker-{generation}.log'
+        with checked(folder / filename).open('xb') as log:
+            launch_process(argv, cwd=project, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+    except OSError:
+        state['status'] = 'launch_failed'
+        save(folder / 'state.json', state)
+        raise
+    return state
+
+
+def resume(project, key, after):
+    folder = folder_for(project, key)
+    with FileLock(checked(folder / 'submit.lock')):
+        with FileLock(checked(folder / 'worker.lock')):
+            request, state = load_run(folder, project, key)
+            if (request['version'] != 2 or state['status'] != 'paused'
+                    or after != len(state['events']) or Cancellation(folder).is_set()):
+                raise ValueError('Продолжить можно только текущую паузу по последнему номеру события.')
+            managed_reads.Task(project, folder, request, state)
+            state.update(generation=state['generation'] + 1, status='queued', queued=time.time())
+            state.pop('reason', None)
+        return launch(project, folder, state)
 
 
 def load_run(folder, project, key):
@@ -86,9 +111,13 @@ def load_run(folder, project, key):
     request = read(path)
     state = read(checked(folder / 'state.json'))
     if (request['project'] != str(project) or request['key'] != key or state['key'] != key
-            or request['version'] != 1 or digest(path) != state['binding']
-            or set(request['tasks']) != set(state['tasks'])):
+            or request['version'] not in (1, 2) or digest(path) != state['binding']):
         raise ValueError('Нарушена привязка к сохранённому поручению.')
+    if request['version'] == 2:
+        managed_reads.validate_state(state)
+        return request, state
+    if set(request['tasks']) != set(state['tasks']):
+        raise ValueError('Состав заданий изменился.')
     completed = set()
     for seq, event in enumerate(state['events'], 1):
         label = event['task']
@@ -123,7 +152,7 @@ def snapshot(folder, project, key):
                     state['status'] = 'interrupted'
         except BlockingIOError:
             pass
-    elif state['status'] == 'queued' and time.time() - state['created'] > 60:
+    elif state['status'] == 'queued' and time.time() - state.get('queued', state['created']) > 60:
         state['status'] = 'launch_unconfirmed'
     if state['status'] in ('interrupted', 'launch_unconfirmed', 'launch_failed'):
         for label, status in state['tasks'].items():
@@ -154,29 +183,48 @@ def terminal_reason(reply):
     return None
 
 
-def perform(cli, project, prompt, log, timeout, cancel):
+def perform(cli, project, prompt, log, timeout, cancel, *, managed=False):
     if cancel.is_set():
-        return dict(status='cancelled')
-    reply = run_session(cli, project, DIRECTIVE + prompt, log, approval_mode='plan',
+        return dict(status='cancelled', reason='cancelled')
+    reply = run_session(cli, project, prompt if managed else DIRECTIVE + prompt, log, approval_mode='plan',
                         timeout_seconds=timeout, stop_event=cancel)
     reason = terminal_reason(reply)
+    if managed and (reply.get('tool_calls') or reply.get('tool_results')) and reason != 'denied':
+        reason = 'unexpected_tool'
     if reason or not reply['ok'] or reply['returncode'] != 0:
-        return dict(status='cancelled' if reason == 'cancelled' else 'failed',
-                    reason=reason or 'process_error')
+        failure = dict(status='cancelled' if reason == 'cancelled' else 'failed',
+                       reason=reason or 'process_error')
+        if managed and reply.get('session_id'):
+            failure['session_hash'] = hashlib.sha256(reply['session_id'].encode()).hexdigest()
+        return failure
     return dict(status='candidate', sha256=digest(log / 'stdout.jsonl'),
                 session_hash=hashlib.sha256(reply['session_id'].encode()).hexdigest())
 
 
-def worker(project, key, binding):
+def worker(project, key, binding, generation=1):
     folder = folder_for(project, key)
     with FileLock(checked(folder / 'worker.lock')):
         request, state = load_run(folder, project, key)
-        if state['status'] != 'queued' or binding != state['binding']:
+        if (state['status'] != 'queued' or binding != state['binding']
+                or generation != state.get('generation', 1)):
             raise ValueError('Запуск уже начат или изменён.')
         state['status'] = 'running'
         save(folder / 'state.json', state)
         cancel = Cancellation(folder)
         cli = find_cli()
+        if request['version'] == 2:
+            def run(prompt, log):
+                if not cli:
+                    return dict(status='failed', reason='cli_missing')
+                return perform([cli], project, prompt, log, request['timeout'], cancel, managed=True)
+
+            try:
+                task = managed_reads.Task(project, folder, request, state)
+                managed_reads.Runner(task, run, cancel).run()
+            except (OSError, ValueError, KeyError, TypeError, RecursionError):
+                state.update(status='failed', reason='evidence_error')
+                save(folder / 'state.json', state)
+            return
         pending = list(request['tasks'])
         active = {}
         sessions = set()
@@ -221,6 +269,11 @@ def worker(project, key, binding):
 
 def result_for(folder, project, key, label):
     request, state = load_run(folder, project, key)
+    if request['version'] == 2:
+        task = managed_reads.Task(project, folder, request, state)
+        if label not in task.answers or label in task.problems:
+            raise ValueError('Нет готового ответа для проверки.')
+        return dict(key=key, task=label, status=task.progress()[label], **task.answers[label])
     if not NAME.fullmatch(label) or state['tasks'].get(label) != 'candidate':
         raise ValueError('Нет готового ответа для проверки.')
     event, = [item for item in state['events'] if item['task'] == label]
@@ -244,13 +297,18 @@ def watch(folder, project, key, after):
             raise ValueError('Неверный номер последнего полученного события.')
         for event in state['events'][after:]:
             notice = dict(key=key, seq=event['seq'], task=event['task'], status=event['status'])
+            if 'role' in event:
+                notice['role'] = event['role']
             if 'reason' in event:
                 notice['reason'] = event['reason']
             emit(notice)
             after = event['seq']
             last = time.monotonic()
         if state['status'] not in ('queued', 'running'):
-            emit(dict(key=key, status=state['status'], last_seq=after))
+            final = dict(key=key, status=state['status'], last_seq=after)
+            if 'reason' in state:
+                final['reason'] = state['reason']
+            emit(final)
             return
         if time.monotonic() - last >= 180:
             # Monitor defaults to 300 seconds of silence. This is not task progress.
@@ -262,28 +320,57 @@ def watch(folder, project, key, after):
 def main():
     sys.stdout.reconfigure(encoding='utf-8')
     parser = argparse.ArgumentParser(description=__doc__)
-    actions = parser.add_subparsers(dest='command', required=True,
-                                    metavar='{start,status,watch,result,cancel}')
-    for name in ('start', 'status', 'watch', 'result', 'cancel', '_worker'):
+    names = ('start', 'plan', 'status', 'watch', 'result', 'report', 'resume', 'cancel', 'advice')
+    actions = parser.add_subparsers(dest='command', required=True, metavar='{' + ','.join(names) + '}')
+    for name in (*names, '_worker'):
         cmd = actions.add_parser(name)
+        if name == 'advice':
+            cmd.add_argument('--profile', default='default')
+            edits = cmd.add_mutually_exclusive_group()
+            edits.add_argument('--set', nargs=2, metavar=('TOPIC', 'TEXT'))
+            edits.add_argument('--disable', metavar='TOPIC')
+            continue
         cmd.add_argument('key')
-        if name == 'start':
-            cmd.add_argument('--task', nargs=2, action='append', required=True, metavar=('ID', 'PROMPT'))
+        if name in ('start', 'plan'):
+            if name == 'start':
+                cmd.add_argument('--task', nargs=2, action='append', required=True, metavar=('ID', 'PROMPT'))
+            else:
+                cmd.add_argument('--goal', required=True)
+                cmd.add_argument('--source', action='append', required=True)
+                cmd.add_argument('--profile', default='default')
+                cmd.add_argument('--advice', action='append', default=[])
             cmd.add_argument('--jobs', type=int, default=2)
             cmd.add_argument('--timeout', type=int, default=900)
-        elif name == 'watch':
-            cmd.add_argument('--after', type=int, default=0)
+        elif name in ('watch', 'resume'):
+            cmd.add_argument('--after', type=int, default=0, required=name == 'resume')
         elif name == 'result':
             cmd.add_argument('task')
         elif name == '_worker':
             cmd.add_argument('binding')
+            cmd.add_argument('generation', type=int, nargs='?', default=1)
     args = parser.parse_args()
+    if args.command == 'advice':
+        edit = (args.disable, None) if args.disable else args.set
+        emit(read_advice.catalog(app_root(), args.profile, edit=edit))
+        return
     project, key = Path.cwd().resolve(), args.key
     folder = folder_for(project, key)
     if args.command == 'start':
         emit(submit(project, key, args.task, args.jobs, args.timeout))
+    elif args.command == 'plan':
+        request = read_contract.request_for(project, key, args.goal, args.source, args.jobs,
+                                            args.timeout, args.profile, args.advice)
+        emit(enqueue(project, request))
+    elif args.command == 'resume':
+        emit(resume(project, key, args.after))
+    elif args.command == 'report':
+        request, state = load_run(folder, project, key)
+        if request['version'] != 2:
+            raise ValueError('Отчёт доступен для поручений delegate plan.')
+        state = snapshot(folder, project, key)
+        emit(managed_reads.Task(project, folder, request, state).report())
     elif args.command == '_worker':
-        worker(project, key, args.binding)
+        worker(project, key, args.binding, args.generation)
     elif args.command == 'watch':
         watch(folder, project, key, args.after)
     elif args.command == 'result':
