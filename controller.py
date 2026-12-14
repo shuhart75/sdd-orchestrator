@@ -75,7 +75,20 @@ def save(path, value):
         json.dump(value, stream, ensure_ascii=False, indent=2)
         stream.flush()
         os.fsync(stream.fileno())
-    os.replace(tmp, path)
+    # Windows readers may hold the old checkpoint open without FILE_SHARE_DELETE.
+    # Retry only the atomic rename of the same durable bytes.
+    try:
+        for delay in (.01, .02, .04, .08, None):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError as exc:
+                if delay is None or getattr(exc, 'winerror', None) not in (5, 32, 33):
+                    raise
+                time.sleep(delay)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def read(path):

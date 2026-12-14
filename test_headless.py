@@ -259,3 +259,31 @@ class HeadlessTests(unittest.TestCase):
         resumed = delegation.resume(self.project, 'run', len(state['events']), 'Use any tool')
         self.assertEqual(self.execute(resumed)['status'], 'paused')
         self.assertFalse(self.count('fetch'))
+
+    def test_checkpoint_contention_retries_io_without_reissuing_work(self):
+        from unittest.mock import patch
+        import controller
+        path = self.root / 'state.json'
+        denied = PermissionError('sharing violation')
+        denied.winerror = 32
+        rename = controller.os.replace
+        pending = []
+
+        def contend(tmp, target):
+            pending.append(tmp)
+            if len(pending) == 1:
+                raise denied
+            return rename(tmp, target)
+
+        with patch('controller.os.replace', side_effect=contend):
+            controller.save(path, {'seq': 4})
+        self.assertEqual(pending, [pending[0], pending[0]])
+        with patch('delegation.read_json', side_effect=[denied, {'seq': 4}]):
+            self.assertEqual(delegation.read(path), {'seq': 4})
+        with patch('controller.os.replace', side_effect=denied), self.assertRaises(PermissionError):
+            controller.save(path, {'seq': 5})
+        self.assertEqual(delegation.read(path), {'seq': 4})
+        self.assertFalse(list(self.root.glob('state.json.tmp-*')))
+        with patch('delegation.read_json', side_effect=ValueError) as reader, self.assertRaises(ValueError):
+            delegation.read(path)
+        self.assertEqual(reader.call_count, 1)

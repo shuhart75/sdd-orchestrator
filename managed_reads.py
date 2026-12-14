@@ -218,8 +218,9 @@ def attempt(folder, project, request, cancel, perform, intent, prompt, queued):
             return dict(event, **outcome)
     except InvalidEvidence:
         return dict(event, status='failed', reason='inputs_changed')
-    except (OSError, ValueError, RuntimeError):
-        return dict(event, status='failed', reason='worker_error')
+    except (OSError, ValueError, RuntimeError) as exc:
+        return dict(event, status='failed', reason='worker_error', error_type=type(exc).__name__,
+                    errno=getattr(exc, 'errno', None), winerror=getattr(exc, 'winerror', None))
 
 
 class Runner:

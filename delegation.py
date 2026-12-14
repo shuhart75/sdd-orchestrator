@@ -10,7 +10,7 @@ import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 from bootstrap import app_root, find_cli
-from controller import digest, read, save
+from controller import digest, read as read_json, save
 import managed_reads
 import headless
 import read_discovery
@@ -28,6 +28,20 @@ DIRECTIVE = (
     "Ответь по фактам, укажи источники и непроверенные условия. Если выполнение "
     "невозможно, объясни причину. Задание руководителя:\n"
 )
+
+
+def read(path):
+    # A Windows reader can briefly lose access while the owner replaces state.json.
+    # Never substitute empty state, retry a JSON error or reissue the underlying job.
+    if path.name != 'state.json':
+        return read_json(path)
+    for delay in (.01, .02, .04, .08, None):
+        try:
+            return read_json(path)
+        except (PermissionError, FileNotFoundError):
+            if delay is None:
+                raise
+            time.sleep(delay)
 
 
 def emit(data):
