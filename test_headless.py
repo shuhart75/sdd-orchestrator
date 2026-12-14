@@ -1,0 +1,261 @@
+import io
+import json
+from pathlib import Path
+import threading
+import unittest
+from contextlib import redirect_stdout
+
+import delegation
+import read_discovery
+import read_contract
+import test_managed_reads
+import transport
+
+
+TOOL = 'mcp__tracker__history_list'
+CALL = dict(name=TOOL, arguments=dict(key='demo'))
+
+
+def part(label, *sources):
+    return dict(id=label, goal='Check', check='Cite', sources=list(sources))
+
+
+def add(*parts, follow='review'):
+    return dict(add=list(parts), jobs=2, next=follow)
+
+
+def remote(label='M'):
+    return dict(id=label, goal='Read', check='Verify', mcp=CALL)
+
+
+class HeadlessTests(unittest.TestCase):
+    patch = test_managed_reads.ManagedReadTests.patch
+    execute = test_managed_reads.ManagedReadTests.execute
+    count = test_managed_reads.ManagedReadTests.count
+
+    def setUp(self):
+        self.build = lambda files: None
+        test_managed_reads.ManagedReadTests.setUp(self)
+        self.a, self.b = self.files
+        self.request = self.make()
+        self.control = lambda packet: add(part('A', self.a), part('B', self.b))
+        self.output = 'primary source'
+        self.actual = CALL
+
+    def make(self, scopes=None, tools=None):
+        return read_discovery.request_for(self.project, 'run', 'Compare', scopes, tools or [],
+                                          2, 15, 'fixture', [])
+
+    def report(self):
+        req, state = delegation.load_run(self.folder, self.project, 'run')
+        return delegation.managed_task(self.project, self.folder, req, state).report()
+
+    def fake(self, cli, cwd, prompt, log, **kwargs):
+        self.assertEqual(kwargs['approval_mode'], 'plan')
+        payload = json.loads(prompt.split('\n')[-1])
+        self.calls.append(payload)
+        p = payload['packet']
+        role = p['role']
+        events = []
+        if role == 'prepare':
+            value = self.control(p)
+        elif role == 'fetch':
+            events = [
+                dict(type='assistant', message=dict(content=[
+                    dict(type='tool_use', name='tool_call', input=self.actual, id='req')])),
+                dict(type='user', message=dict(content=[
+                    dict(type='tool_result', tool_use_id='req', content=self.output, is_error=False)]))]
+            value = 'summary that must not be used'
+        elif role == 'read':
+            value = dict(answer='Answer', references=[
+                dict(path=name, line=1, quote=lines[0][1]) for name, lines in p['files'].items()])
+        else:
+            value = test_managed_reads.response(p)
+        value = self.override(p, value)
+        result = dict(type='result', session_id=log.name, subtype='success',
+                      is_error=False, result=json.dumps(value))
+        if value == 'denied':
+            result['permission_denials'] = ['no']
+        (log / 'prompt.txt').write_bytes(prompt.encode())
+        stream = log / 'stdout.jsonl'
+        stream.write_bytes('\n'.join(json.dumps(v) for v in events + [result]).encode())
+        return transport.parse_events(stream) | dict(returncode=0)
+
+    def test_decision_and_followup_overlap_slow_read(self):
+        started, extended = threading.Event(), threading.Event()
+
+        def decide(p):
+            if not p['parts']:
+                return add(part('A', self.a), part('B', self.b), follow='first')
+            self.assertEqual(p['pending'], ['B'])
+            self.assertEqual(list(p['answers']), ['A'])
+            return add(part('C', self.a, self.b))
+
+        def delay(p, value):
+            if p['task'] == 'A':
+                self.assertTrue(started.wait(8))
+            if p['task'] == 'B':
+                started.set()
+                self.assertTrue(extended.wait(8))
+            if p['task'] == 'C':
+                extended.set()
+            return value
+
+        self.control, self.override = decide, delay
+        state = self.execute()
+        self.assertEqual(state['status'], 'finished')
+        self.assertEqual(self.count('prepare'), 2)
+        self.assertEqual(self.count('read'), 3)
+        self.assertEqual(self.report()['tasks'], dict(A='reviewed', B='reviewed', C='reviewed'))
+        (self.project / self.a).write_text('changed')
+        with self.assertRaises(ValueError):
+            self.report()
+
+    def test_question_and_reply_replay_keep_candidates(self):
+        def decide(p):
+            if not p['parts']:
+                return add(part('A', self.a), follow='all')
+            if not p['dialogue']:
+                return dict(questions=['What date?', 'Which scope?'])
+            self.assertEqual(p['dialogue'][0]['answer'], 'next week')
+            return add(part('B', self.b))
+        self.control = decide
+        state = self.execute()
+        seq = len(state['events'])
+        self.assertEqual(state['reason'], 'needs_input')
+        self.assertEqual(len(self.report()['questions']), 2)
+        with redirect_stdout(io.StringIO()) as stream:
+            delegation.watch(self.folder, self.project, 'run', 0)
+        self.assertIn('needs_input', stream.getvalue())
+        self.assertNotIn('What date?', stream.getvalue())
+        for position, reply in [(seq-1, 'answer'), (seq, None), (seq, ' ')]:
+            with self.assertRaises(ValueError):
+                delegation.resume(self.project, 'run', position, reply)
+        state = self.execute(delegation.resume(self.project, 'run', seq, 'next week'))
+        self.assertEqual(state['status'], 'finished')
+        self.assertEqual(self.count('read', 'A'), 1)
+        self.assertFalse(self.report()['questions'])
+        (self.folder / (state['events'][seq]['attempt'] + '.json')).write_text('{}')
+        with self.assertRaises(ValueError):
+            self.report()
+
+    def test_scope_excludes_hidden_secrets_and_build_artifacts(self):
+        for name in ('.env.local', 'credentials.json', '.git/config.json', '.workspace-state/read.md',
+                     '.codex/notes.md', 'node_modules/foo.js', 'report.md'):
+            p = self.project / name
+            p.parent.mkdir(exist_ok=True)
+            p.write_text('x')
+        self.assertEqual(set(self.make()['catalog']), {*self.files, 'report.md'})
+        self.assertEqual(list(self.make(['.workspace-state'])['catalog']), ['.workspace-state/read.md'])
+        for bad in ('..', '.git', '.codex', str(self.root)):
+            with self.assertRaises(ValueError):
+                self.make([bad])
+        with self.assertRaises(ValueError):
+            self.make(tools=['shell'])
+
+    def test_forbidden_path_cannot_be_added(self):
+        self.control = lambda p: add(part('bad', '../bad.md'))
+        self.assertEqual(self.execute()['status'], 'paused')
+        self.assertEqual(self.count('read'), 0)
+
+    def test_mcp_binding_and_reuse_after_review(self):
+        self.request = self.make(tools=[TOOL])
+
+        def decide(p):
+            if p['problems']:
+                return dict(retry={'M': 'revise'})
+            if p['answers']:
+                return dict(review=True)
+            return add(remote(), part('A', self.a))
+
+        def check(p, value):
+            if p['role'] == 'review':
+                self.assertEqual(p['files']['@mcp/M'], [self.output])
+                if self.count('review') == 1:
+                    value['checks']['M'].update(passed=False, reason='revise')
+            return value
+
+        self.control, self.override = decide, check
+        self.assertEqual(self.execute()['status'], 'finished')
+        self.assertEqual(self.count('fetch'), 1)
+        self.assertEqual(self.count('read', 'A'), 1)
+        self.assertEqual(self.count('read', 'M'), 2)
+        receipt = self.report()['receipts']['M']
+        self.assertEqual(receipt['sha256'], read_contract.sha(self.output.encode()))
+        path = self.folder / receipt['attempt'] / 'stdout.jsonl'
+        path.write_bytes(path.read_bytes() + b' ')
+        with self.assertRaises(ValueError):
+            self.report()
+
+    def test_mcp_requires_explicit_selection(self):
+        self.control = lambda p: add(remote())
+        self.assertEqual(self.execute()['status'], 'paused')
+        self.assertFalse(self.count('fetch'))
+
+    def test_wrong_arguments_block_review(self):
+        self.request = self.make(tools=[TOOL])
+        self.actual = dict(CALL, arguments=dict(key='other'))
+        self.control = lambda p: dict(stop='Wrong arguments') if p['problems'] else add(remote())
+        self.assertEqual(self.execute()['status'], 'paused')
+        self.assertEqual(self.count('review'), 0)
+        self.assertFalse(self.report()['receipts'])
+
+    def test_bad_page_does_not_erase_other_read(self):
+        self.request = self.make(tools=[TOOL])
+        self.output = 'History (page 0, has_next: True)'
+        self.control = lambda p: add(remote(), part('A', self.a))
+        self.assertEqual(self.execute()['status'], 'paused')
+        self.assertEqual(self.count('review'), 0)
+        self.assertEqual(set(self.report()['answers']), {'A'})
+
+    def test_deny_does_not_prompt_for_technical_permission_or_drop_other_read(self):
+        self.request = self.make(tools=[TOOL])
+        self.override = lambda p, value: 'denied' if p['role'] == 'fetch' else value
+        self.control = lambda p: dict(stop='Missing access') if p['problems'] else add(remote(), part('A', self.a))
+        self.assertEqual(self.execute()['reason'], 'controller_stop')
+        self.assertEqual(self.count('fetch'), 1)
+        self.assertEqual(self.report()['problems'], {'M': 'denied'})
+        self.assertIn('A', self.report()['answers'])
+
+    def test_review_cannot_skip_missing_or_failed_work(self):
+        self.control = lambda p: dict(review=True)
+        self.assertEqual(self.execute()['status'], 'paused')
+        self.assertEqual(self.count('review'), 0)
+
+    def test_local_fallback_preserves_criterion_and_denial(self):
+        self.request = self.make(tools=[TOOL])
+        self.override = lambda p, v: 'denied' if p['role'] == 'fetch' else v
+
+        def decide(p):
+            if not p['parts']:
+                return add(remote())
+            if p['problems']:
+                return dict(fallback={'M': [self.a]})
+            return dict(review=True)
+
+        self.control = decide
+        self.assertEqual(self.execute()['status'], 'finished')
+        self.assertEqual(self.count('fetch'), 1)
+        self.assertEqual(self.report()['alternatives']['M']['reason'], 'denied')
+        self.assertEqual(self.report()['plan']['parts'][0]['check'], 'Verify')
+
+    def test_one_repair_limit_on_repeated_invalid_answers(self):
+        self.override = lambda p, v: {} if p['role'] == 'read' else v
+        self.control = lambda p: dict(retry={'A': 'Retry'}) if p['problems'] else add(part('A', self.a))
+        self.assertEqual(self.execute()['status'], 'paused')
+        self.assertEqual(self.count('read'), 2)
+        self.assertEqual(self.count('review'), 0)
+
+    def test_recovered_approval_after_reviewer_error(self):
+        self.override = lambda p, v: {} if p['role'] == 'review' and self.count('review') == 1 else v
+        self.assertEqual(self.execute()['status'], 'finished')
+        self.assertEqual(self.count('review'), 2)
+        self.assertEqual(self.count('read'), 2)
+        self.assertEqual(delegation.result_for(self.folder, self.project, 'run', 'A')['status'], 'reviewed')
+
+    def test_scope_is_immutable_and_question_cannot_expand_it(self):
+        self.control = lambda p: (dict(questions=['What next?']) if not p['dialogue'] else add(remote()))
+        state = self.execute()
+        resumed = delegation.resume(self.project, 'run', len(state['events']), 'Use any tool')
+        self.assertEqual(self.execute(resumed)['status'], 'paused')
+        self.assertFalse(self.count('fetch'))
