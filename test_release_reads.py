@@ -69,11 +69,11 @@ class ReleaseReads(unittest.TestCase):
         self.assertEqual(options['approval_mode'], 'plan')
         call = json.loads(prompt.splitlines()[-1])
         (log / 'prompt.txt').write_bytes(prompt.encode())
-        if call.get('role') == 'recovery':
+        if call.get('role') in ('controller', 'recovery'):
             self.recovery_prompts.append(call)
             action = self.decisions.pop(0)
             events = dict(type='result', subtype='success', session_id=log.name,
-                          result=json.dumps(dict(action=action, reason='fixture')))
+                          result=json.dumps(action if isinstance(action, dict) else dict(action=action, reason='fixture')))
             (log / 'stdout.jsonl').write_bytes(json.dumps(events).encode())
             return dict(ok=True, returncode=0)
         self.calls.append(log)
@@ -220,6 +220,147 @@ class ReleaseReads(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     mcp_batch.original(body, 'req', self.out / 'spill')
                 self.assertFalse((self.out / 'spill').exists())
+
+    def controlled(self, jobs=2):
+        return mcp_batch.Batch(self.root, self.out, self.events.append, jobs, 5, controller=True)
+
+    def refusal(self, name, call=CALL, *, unknown=False):
+        log = self.out / ('a' * 32)
+        log.mkdir()
+        prompt = mcp_batch.PROMPT + json.dumps(call, ensure_ascii=False, sort_keys=True)
+        (log / 'prompt.txt').write_bytes(prompt.encode())
+        (log / 'process.json').write_text('{"success":false}')
+        refusal = {} if unknown else dict(tool_name=name, tool_use_id='tool')
+        events = [event('tool_use', id='tool', name=name, input={'command': 'private'}),
+                  event('tool_result', tool_use_id='tool', is_error=True, content='private error'),
+                  dict(type='result', subtype='success', session_id='old', result='OK',
+                       permission_denials=[refusal])]
+        (log / 'stdout.jsonl').write_bytes(b'\n'.join(json.dumps(e).encode() for e in events))
+
+    def test_controller_takes_over_legacy_queue_and_replays_without_sessions(self):
+        requests = [(f'item-{i}', dict(name=TOOL, arguments=dict(key=str(i))), len) for i in range(21)]
+        self.results = [BODY] * 21
+        self.batch().collect(requests[:15])
+        self.refusal('run_shell_command', requests[15][1])
+        note = 'Use the selected tool directly'
+        order = [k for k, _, _ in requests[15:]][::-1]
+        self.decisions = [dict(reason='Independent', order=order, jobs=2, instructions={'item-15': note})]
+        results = self.controlled().collect(requests)
+        packet, = self.recovery_prompts
+        self.assertEqual(len(packet['verified']), 15)
+        self.assertEqual(len(packet['pending']), 6)
+        last = packet['pending']['item-15']['last']
+        self.assertEqual(last['calls']['tool'], 'run_shell_command')
+        self.assertEqual(last['denials'][0]['tool_use_id'], 'tool')
+        self.assertNotIn('private', str(packet))
+        self.assertEqual(len(self.calls), 21)
+        self.assertEqual(len(results), 21)
+        log = self.out / results['item-15'][0]['attempt']
+        self.assertIn(note, (log / 'prompt.txt').read_text(encoding='utf-8'))
+        self.assertEqual(results, self.controlled().collect(requests))
+        self.assertEqual(results, self.batch().collect(requests))
+        self.assertEqual(len(self.calls), 21)
+        self.assertEqual(len(self.recovery_prompts), 1)
+        plan = self.out / results['item-15'][0]['dispatch']['controller'] / 'plan.json'
+        plan.write_bytes(b'{}')
+        with self.assertRaisesRegex(ValueError, 'dispatch_changed'):
+            self.controlled().collect(requests)
+
+    def test_controller_may_continue_other_tasks_but_not_repeat_denied_call(self):
+        self.refusal(TOOL)
+        self.results = [BODY]
+        self.decisions = [dict(reason='Independent', order=['B'], jobs=1), dict(stop='No grant')]
+        requests = [('A', CALL, len), ('B', dict(CALL, arguments={}), len)]
+        with self.assertRaisesRegex(ValueError, 'controller_stop'):
+            self.controlled().collect(requests)
+        self.assertEqual(len(self.calls), 1)
+        self.assertTrue((self.out / 'B.json').exists())
+        self.assertFalse(self.recovery_prompts[0]['pending']['A']['available'])
+        self.decisions = [dict(reason='try', order=['A'], jobs=1)]
+        with self.assertRaisesRegex(ValueError, 'invalid_dispatch'):
+            self.controlled().collect(requests)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_unattributed_refusal_remains_blocked(self):
+        self.refusal('another_tool', unknown=True)
+        self.decisions = [dict(reason='try', order=['A'], jobs=1)]
+        with self.assertRaisesRegex(ValueError, 'invalid_dispatch'):
+            self.controlled().collect([('A', CALL, len)])
+        self.assertFalse(self.calls)
+
+    def test_new_validation_problem_goes_back_to_controller(self):
+        def validate(text):
+            if text == 'bad':
+                raise mcp_batch.InvalidEvidence('unknown_format')
+            return len(text)
+        self.results = ['bad', BODY, BODY]
+        self.decisions = [dict(reason='first', order=['A', 'B'], jobs=1),
+                          dict(reason='new plan', order=['B', 'A'], jobs=1, instructions={'A': 'new idea'})]
+        result = self.controlled().collect([('A', CALL, validate), ('B', dict(CALL, arguments={}), len)])
+        new = self.recovery_prompts[-1]
+        self.assertEqual(new['pending']['A']['last']['problem'], 'unknown_format')
+        self.assertEqual(new['previous']['reason'], 'first')
+        self.assertEqual([e['task'] for e in self.events if e['status'] == 'reading'], ['A', 'B', 'A'])
+        self.assertEqual(len(result), 2)
+
+    def test_controller_candidate_requires_decision_and_replays(self):
+        preview, temp = self.clipped()
+        self.results = [preview]
+        self.decisions = [dict(reason='first', jobs=1, order=['A']), dict(stop='inspect')]
+        requests = [('A', CALL, release.cards)]
+        with patch.object(Path, 'home', return_value=self.root), self.assertRaisesRegex(
+                ValueError, 'controller_stop'):
+            self.controlled().collect(requests)
+        self.assertFalse((self.out / 'A.json').exists())
+        temp.unlink()
+        self.decisions = [dict(reason='use file', jobs=1, order=['A'])]
+        accepted = self.controlled().collect(requests)
+        self.assertEqual(len(accepted['A'][1]), 21)
+        self.assertEqual(accepted, self.controlled().collect(requests))
+        self.assertEqual(len(self.calls), 1)
+
+    def test_validated_data_is_not_a_transport_error(self):
+        self.results = [BODY + ' mentions 403 Forbidden']
+        self.decisions = [dict(reason='read', jobs=1, order=['A'])]
+        result = self.controlled().collect([('A', CALL, lambda value: release.history(value, 0))])
+        self.assertEqual(result['A'][1]['entries'], 1)
+
+    def test_controller_cannot_override_actual_call(self):
+        self.decisions = [dict(reason='read', jobs=1, order=['A']), dict(stop='wrong tool')]
+        self.results = [BODY]
+        def altered(cli, project, prompt, log, **options):
+            reply = self.fake(cli, project, prompt, log, **options)
+            if log in self.calls:
+                stream = log / 'stdout.jsonl'
+                stream.write_bytes(stream.read_bytes().replace(TOOL.encode(), b'mcp__demo__other'))
+            return reply
+        with patch.object(mcp_batch, 'run_session', side_effect=altered), self.assertRaisesRegex(
+                ValueError, 'controller_stop'):
+            self.controlled().collect([('A', CALL, len)])
+        self.assertFalse((self.out / 'A.json').exists())
+        self.assertFalse(self.recovery_prompts[-1]['pending']['A']['available'])
+
+    def test_dispatch_scope_parallel_limit_and_duplicate_ids(self):
+        for plan in [dict(order=['X']), dict(order=['A', 'A']), dict(jobs=3),
+                     dict(call=CALL), dict(instructions={'B': 'hello'})]:
+            self.decisions = [dict(reason='invalid', jobs=1, order=['A']) | plan]
+            with self.assertRaisesRegex(ValueError, 'invalid_dispatch'):
+                self.controlled().collect([('A', CALL, len)])
+        self.assertFalse(self.calls)
+
+    def test_guided_attempt_budget_and_resume(self):
+        self.results = ['[', '[']
+        plan = dict(reason='one', jobs=1, order=['A'], instructions={'A': 'idea'})
+        self.decisions = [plan, plan, plan]
+        requests = [('A', CALL, release.cards)]
+        with self.assertRaisesRegex(ValueError, 'invalid_dispatch'):
+            self.controlled().collect(requests)
+        self.assertEqual(len(self.calls), 2)
+        self.results = ['[]']
+        self.decisions = [plan]
+        self.controlled().collect(requests)
+        self.assertIn('last', self.recovery_prompts[-1]['pending']['A'])
+        self.assertEqual(len(self.calls), 3)
 
     def test_denial_stops_queue(self):
         self.results.append(dict(permission_denials=['no']))
