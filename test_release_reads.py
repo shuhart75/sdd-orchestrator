@@ -52,6 +52,8 @@ class ReleaseReads(unittest.TestCase):
         self.events = []
         self.calls = []
         self.results = []
+        self.decisions = []
+        self.recovery_prompts = []
         for name, value in [('app_root', self.root), ('find_cli', 'fake')]:
             change = patch.object(mcp_batch, name, return_value=value)
             change.start()
@@ -65,9 +67,16 @@ class ReleaseReads(unittest.TestCase):
 
     def fake(self, cli, project, prompt, log, **options):
         self.assertEqual(options['approval_mode'], 'plan')
-        self.calls.append(log)
         call = json.loads(prompt.splitlines()[-1])
         (log / 'prompt.txt').write_bytes(prompt.encode())
+        if call.get('role') == 'recovery':
+            self.recovery_prompts.append(call)
+            action = self.decisions.pop(0)
+            events = dict(type='result', subtype='success', session_id=log.name,
+                          result=json.dumps(dict(action=action, reason='fixture')))
+            (log / 'stdout.jsonl').write_bytes(json.dumps(events).encode())
+            return dict(ok=True, returncode=0)
+        self.calls.append(log)
         body = self.results.pop(0)
         if isinstance(body, dict):
             return body
@@ -79,6 +88,105 @@ class ReleaseReads(unittest.TestCase):
                   dict(type='result', subtype='success', session_id=log.name, result='OK')]
         (log / 'stdout.jsonl').write_bytes(b'\n'.join(json.dumps(e).encode() for e in events))
         return dict(ok=True, terminal_result=True, returncode=0)
+
+    def clipped(self):
+        rows = [dict(key=f'ABC-{i}', status='ok', summary='private' * 180) for i in range(21)]
+        cards = json.dumps(rows)
+        raw = envelope(cards) + '\n' + cards
+        preview = raw[:10085] + '\\\n[truncated]\n' + raw[-1000:]
+        temp = self.root / '.gigacode/tmp/local/tool-results/req.txt'
+        temp.parent.mkdir(parents=True, exist_ok=True)
+        temp.write_bytes(raw.encode())
+        return preview, temp
+
+    def test_legacy_stream_recovers_without_new_read_and_replays_without_cache(self):
+        preview, temp = self.clipped()
+        origin = self.out / ('a' * 32)
+        origin.mkdir()
+        prompt = mcp_batch.PROMPT + json.dumps(CALL, ensure_ascii=False, sort_keys=True)
+        self.results = [preview]
+        self.fake([], self.root, prompt, origin, approval_mode='plan')
+        self.calls.clear()
+        self.decisions = ['use_saved']
+        with patch.object(Path, 'home', return_value=self.root):
+            saved, value = self.batch().one('members', CALL, release.cards)
+        self.assertEqual(len(value), 21)
+        self.assertFalse(self.calls)
+        self.assertEqual(len(self.recovery_prompts), 1)
+        self.assertEqual(self.recovery_prompts[0]['problem'], 'invalid_json_at_10085')
+        self.assertEqual(self.recovery_prompts[0]['source']['candidate']['rows'], 21)
+        self.assertNotIn('private', str(self.recovery_prompts))
+        self.assertEqual(saved['recovery']['source_attempt'], origin.name)
+        entry = release.saved_entry(self.out, saved)
+        self.assertIn(origin.name, entry['call']['capability_source'])
+        self.assertEqual(entry['sha256'], saved['evidence']['sha256'])
+        self.assertNotIn('response', [p.name for p in origin.iterdir()])
+        temp.unlink()
+        self.assertEqual(self.batch().one('members', CALL, release.cards), (saved, value))
+        self.assertEqual(len(self.recovery_prompts), 1)
+        candidate = self.out / ('candidate-' + origin.name)
+        candidate.write_bytes(candidate.read_bytes() + b' ')
+        with self.assertRaises(ValueError):
+            self.batch().one('members', CALL, release.cards)
+        self.assertFalse(self.calls)
+
+    def test_controller_cannot_invent_a_source(self):
+        preview, temp = self.clipped()
+        temp.write_text('unrelated')
+        self.results = [preview]
+        self.decisions = ['use_saved']
+        with patch.object(Path, 'home', return_value=self.root), self.assertRaisesRegex(
+                ValueError, 'unavailable_recovery_action'):
+            self.batch().one('members', CALL, release.cards)
+        self.assertNotIn('use_saved', self.recovery_prompts[0]['options'])
+        self.assertFalse((self.out / 'members.json').exists())
+        self.assertEqual(len(self.calls), 1)
+
+    def test_pause_keeps_candidate_for_later_controller(self):
+        preview, temp = self.clipped()
+        self.results = [preview]
+        self.decisions = ['pause', 'use_saved']
+        with patch.object(Path, 'home', return_value=self.root), self.assertRaisesRegex(
+                ValueError, 'controller_pause'):
+            self.batch().one('members', CALL, release.cards)
+        self.assertFalse((self.out / 'members.json').exists())
+        temp.unlink()
+        receipt, rows = self.batch().one('members', CALL, release.cards)
+        self.assertEqual(len(rows), 21)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(receipt['recovery']['action'], 'use_saved')
+        controller = self.out / receipt['attempt'] / 'stdout.jsonl'
+        controller.write_bytes(controller.read_bytes() + b' ')
+        with self.assertRaises(ValueError):
+            self.batch().one('members', CALL, release.cards)
+
+    def test_retry_once_only_on_malformed_data(self):
+        self.results = ['[', '[']
+        self.decisions = ['retry']
+        with self.assertRaisesRegex(ValueError, 'invalid_json_at_'):
+            self.batch().one('members', CALL, release.cards)
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(len(self.recovery_prompts), 1)
+        self.assertFalse((self.out / 'members.json').exists())
+
+    def test_defer_preserves_independent_history_but_blocks_review(self):
+        from types import SimpleNamespace
+        args = SimpleNamespace(reuse=None, history_read=TOOL, cards_read=TOOL,
+                               relation='contains', release=RELEASE)
+        self.results = ['[', BODY]
+        self.decisions = ['defer']
+        with self.assertRaisesRegex(ValueError, 'membership_pending'):
+            release.retrieve(self.batch(), args, ['ABC-1'], set(), {'ABC-1': ['FE']})
+        self.assertTrue((self.out / 'history-ABC-1-0.json').is_file())
+        self.assertFalse((self.out / 'members.json').exists())
+        self.assertEqual(len(self.calls), 2)
+
+    def test_equivalent_json_tail_uses_original_and_conflicts_still_fail(self):
+        original = '[{"key":"ABC-1","status":"ok"}]'
+        tail = '[ { "status": "ok", "key": "ABC-1" } ]'
+        self.assertEqual(mcp_batch.unpack((envelope(original) + '\n' + tail).encode()), original)
+        with self.assertRaises(ValueError):
+            mcp_batch.unpack((envelope(original) + '\n' + tail.replace('ok', 'open')).encode())
 
     def test_duplicated_text_and_mismatched_preview(self):
         self.assertEqual(mcp_batch.unpack((envelope(BODY) + '\n' + BODY).encode()), BODY)
@@ -121,6 +229,7 @@ class ReleaseReads(unittest.TestCase):
         self.assertEqual(self.events[-1]['problems'], {'one': 'denied'})
 
     def test_timeout_fresh_session_and_resume_missing_page_only(self):
+        self.decisions.extend(['retry', 'retry'])
         self.results.extend([dict(timed_out=True), BODY.replace('False', 'True'),
                              dict(timed_out=True), dict(timed_out=True)])
         with self.assertRaises(ValueError):
@@ -230,11 +339,11 @@ print(json.dumps(dict(type='result', subtype='success', session_id=uuid.uuid4().
         cli.chmod(0o700)
         env = dict(os.environ, HOME=str(self.root), XDG_STATE_HOME=str(self.root / 'state'),
                    PATH=str(self.root) + os.pathsep + os.environ['PATH'])
-        for _ in range(2):
+        first = ['--release', RELEASE, '--run-id', RUN, '--cards-read', TOOL,
+                 '--relation', 'Contains', '--history-read', 'mcp__demo__history']
+        for options in (first, ['--resume']):
             result = subprocess.run([sys.executable, str(Path(__file__).with_name('sdd')), 'release-read',
-                                     'demo', '--release', RELEASE, '--run-id', RUN, '--cards-read', TOOL,
-                                     '--relation', 'Contains',
-                                     '--history-read', 'mcp__demo__history'], env=env, cwd=self.out,
+                                     'demo', *options], env=env, cwd=self.out,
                                     timeout=45, capture_output=True, encoding='utf-8')
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             report = json.loads(result.stdout.splitlines()[-1])
