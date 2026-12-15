@@ -9,7 +9,7 @@ import uuid
 from controller import digest, save
 from platform_support import FileLock
 import read_advice
-from read_contract import (INSTRUCTIONS, RULES, InvalidEvidence, decode, require, sha,
+from read_contract import (INSTRUCTIONS, RULES, InvalidEvidence, ResponseError, decode, require, sha,
                            sources, validate_answer, validate_plan, validate_repair, validate_review)
 from transport import parse_events
 
@@ -253,8 +253,10 @@ class Runner:
                 event.update(status='failed', reason='evidence_changed')
             except DecisionRejected as exc:
                 event.update(status='failed', reason=str(exc))
+            except ResponseError as exc:
+                event.update(status='failed', reason='invalid_response', detail=str(exc))
             except (ValueError, KeyError, TypeError, RecursionError):
-                event.update(status='failed', reason='invalid_response')
+                event.update(status='failed', reason='invalid_response', detail=event['role'] + '_contract')
         if event['status'] in ('failed', 'cancelled'):
             self.task.failure(event)
         event['seq'] = len(self.state['events']) + 1
@@ -298,7 +300,7 @@ class Runner:
                 return False
         if failures and role != 'read':
             if not retry:
-                return self.phase(role, labels, retry=failures[0])
+                return self.phase(role, labels, retry=self.state['events'][-1].get('detail', failures[0]))
             self.save(status='paused', reason=failures[0])
             return False
         return True

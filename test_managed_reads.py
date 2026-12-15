@@ -321,8 +321,11 @@ import json, sys, uuid
 sys.path.insert(0, ''' + repr(str(Path(__file__).resolve().parent)) + ''')
 from test_managed_reads import response
 packet = json.loads(sys.stdin.buffer.read().decode().split("\\n")[-1])["packet"]
+value = response(packet)
+if packet['goal'] == 'Pause' and packet['role'] == 'prepare' and not packet['dialogue']:
+    value = dict(questions=['Continue?'])
 print(json.dumps(dict(type="result", session_id=uuid.uuid4().hex, subtype="success",
-                      result=json.dumps(response(packet)), is_error=False)))
+                      result=json.dumps(value), is_error=False)))
 ''', encoding='utf-8')
         executable.chmod(0o700)
         env = dict(os.environ, HOME=str(self.root), XDG_STATE_HOME=str(self.root / 'state'),
@@ -347,3 +350,16 @@ print(json.dumps(dict(type="result", session_id=uuid.uuid4().hex, subtype="succe
         self.assertEqual(call('watch', 'goal', '--after', '2'), feed[2:])
         self.assertEqual(set(call('report', 'goal')[0]['sources']), set(self.files))
         self.assertEqual(call('result', 'goal', 'B')[0]['status'], 'reviewed')
+
+        initial = call('plan', 'follow', '--goal', 'Pause', '--follow')
+        self.assertEqual(initial[0]['status'], 'watching')
+        self.assertEqual(initial[-1]['questions'], ['Continue?'])
+        self.assertEqual(initial[-1]['last_seq'], 1)
+        resumed = call('resume', 'follow', '--after', '1', '--answer', 'Yes', '--follow')
+        self.assertEqual(resumed[1]['seq'], 2)
+        self.assertEqual(resumed[-1]['status'], 'finished')
+        self.assertTrue(resumed[-1]['review_passed'])
+        self.assertNotIn('answers', resumed[-1])
+        replay = call('watch', 'follow', '--after', '1', '--brief')
+        self.assertEqual(replay[:-1], resumed[1:-1])
+        self.assertEqual(replay[-1]['summary'], resumed[-1]['summary'])

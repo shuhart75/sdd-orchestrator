@@ -29,7 +29,8 @@ PREPARE = (
     'Если есть pending, можно дождаться их через {"wait":true}. '
     'Когда pending и problems пусты, для готовых результатов верни {"review":true}. '
     'Используй retry только для ID из retry_options. Верни {"retry":{"A":"как устранить проблему"}}. '
-    'Для доработки по ревью можно добавить уже доступные источники к той же части: '
+    'Для ID из retry_options с замечанием в findings можно добавить доступные источники '
+    'к той же части даже после технического сбоя: '
     '{"retry":{"A":{"instructions":"как устранить замечание","sources":["дополнительный путь"]}}}. '
     'Добавление новых частей через add оставляет замечания к исходным частям открытыми. '
     'Повтор после технического сбоя и доработка по ревью имеют отдельные лимиты. '
@@ -58,6 +59,7 @@ class Goal(managed_reads.Task):
     def __init__(self, *args):
         self.local = {}
         self.retries = set()
+        self.corrections = {}
         self.receipts = {}
         self.alternatives = {}
         self.dialogue = []
@@ -80,6 +82,8 @@ class Goal(managed_reads.Task):
             return dict(data, call=self.parts[label]['mcp'])
         else:
             data = super().packet(role, label)
+            if role == 'read' and label in self.corrections and not data['instructions']:
+                data['instructions'] = self.corrections[label]
             if role == 'review':
                 data.update(receipts=self.receipts, alternatives=self.alternatives,
                             truncated=self.request['truncated'])
@@ -101,10 +105,19 @@ class Goal(managed_reads.Task):
         if role == 'fetch':
             return FETCH + json.dumps(dict(packet=packet), ensure_ascii=False), {}
         instructions = PREPARE if role == 'prepare' else INSTRUCTIONS[role]
+        if role == 'read' and self.problems.get(label) == 'invalid_response':
+            retry = self.read_error(label)
+            instructions += (
+                ' Исправь предыдущую ошибку с учётом instructions и finding. '
+                'В previous_error после двоеточия указан номер ссылки, начиная с 1. '
+                'До 6000 символов в answer, от 1 до 64 ссылок. Проверь каждый путь, '
+                'целый номер строки и точное вхождение короткой цитаты. Ответ до 32000 символов.'
+            )
         if role == 'review':
             instructions += REVIEW
         payload = dict(packet=packet, suggestions=advice, previous_error=retry)
         if role == 'prepare':
+            payload['read_errors'] = self.read_errors()
             payload['retry_options'] = {
                 name: self.retry_kind(name) for name in self.problems
                 if self.retry_kind(name) and self.retry_key(self.state['generation'], name) not in self.retries
@@ -225,6 +238,21 @@ class Goal(managed_reads.Task):
     def retry_key(self, generation, name):
         return generation, name, self.retry_kind(name)
 
+    def read_error(self, name):
+        for event in reversed(self.state['events']):
+            if event['task'] == name and event['role'] == 'read':
+                return event.get('detail', self.problems[name])
+        return self.problems[name]
+
+    def read_errors(self):
+        return {name: self.read_error(name) for name, reason in self.problems.items()
+                if reason == 'invalid_response' and ('mcp' not in self.parts[name] or name in self.receipts)}
+
+    def correctable(self):
+        # Only repeat a controller-directed revision on already captured inputs.
+        return [name for name in self.corrections if name not in self.instructions
+                and self.retry_key(self.state['generation'], name) not in self.retries]
+
     def retry(self, event, updates):
         require(isinstance(updates, dict) and updates)
         if not set(updates) <= set(self.problems):
@@ -238,7 +266,7 @@ class Goal(managed_reads.Task):
         instructions, additions = {}, {}
         for name, update in updates.items():
             if isinstance(update, dict):
-                require(self.retry_kind(name) == 'revision' and set(update) == {'instructions', 'sources'})
+                require(name in self.feedback and set(update) == {'instructions', 'sources'})
                 extra = update['sources']
                 require(isinstance(extra, list) and extra
                         and all(isinstance(p, str) and (p in self.request['catalog'] or p in self.contents)
@@ -270,7 +298,9 @@ class Goal(managed_reads.Task):
             require(not self.questions)
             result = super().apply(event, value)
             if role == 'read':
-                self.instructions.pop(name, None)
+                self.corrections.pop(name, None)
+                if event.get('correction'):
+                    self.retries.add((event['generation'], name, 'technical'))
             return result
         require(event['session_hash'] not in self.sessions and not self.questions)
         self.sessions.add(event['session_hash'])
@@ -288,6 +318,15 @@ class Goal(managed_reads.Task):
         return 'captured'
 
     def failure(self, event):
+        if event['role'] == 'read':
+            name = event['task']
+            if event.get('correction'):
+                self.retries.add((event['generation'], name, 'technical'))
+            if event['reason'] == 'invalid_response' and name in self.feedback:
+                if name in self.instructions:
+                    self.corrections[name] = self.instructions[name]
+            else:
+                self.corrections.pop(name, None)
         super().failure(event)
         if event['role'] == 'fetch':
             name = event['task']
@@ -327,6 +366,8 @@ class Supervisor(managed_reads.Runner):
         prompt, advice = task.prompt(role, name, None)
         intent = dict(task=name, role=role, attempt=uuid.uuid4().hex, advice=advice,
                       generation=self.state['generation'], prompt_hash=sha(prompt.encode()))
+        if role == 'read' and name in task.correctable():
+            intent['correction'] = True
         self.state.setdefault('outstanding', {})[intent['attempt']] = intent
         self.save(stage=role)
         request = dict(task.request, sources=task.local.copy())
@@ -343,6 +384,10 @@ class Supervisor(managed_reads.Runner):
             while True:
                 if self.cancel.is_set():
                     blocked = 'cancelled'
+                if control and not blocked and not active and (corrections := self.task.correctable()):
+                    for name in corrections[:self.task.plan['jobs']]:
+                        active[self.dispatch(pool, name)] = name
+                    control = False
                 if control and not blocked:
                     if decisions >= 32:
                         blocked = 'decision_limit'
