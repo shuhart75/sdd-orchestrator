@@ -339,7 +339,7 @@ def execute(project, args):
                        cards_read=args.cards_read, history_read=args.history_read,
                        reuse=args.reuse, session=args.session, relation=args.relation)
         pin(folder / 'request.json', json.dumps(binding, sort_keys=True).encode())
-        batch = Batch(project, folder, delegation.emit, args.jobs, args.timeout)
+        batch = Batch(project, folder, delegation.emit, args.jobs, args.timeout, controller=args.controller)
         fresh, manifest = retrieve(batch, args, members, extra, histories)
         covered = [k for item in manifest['supplemental_responses'] for k in item['keys']]
         check(set(covered) == extra and len(covered) == len(extra), 'incomplete_supplements')
@@ -393,6 +393,8 @@ def main():
     parser = argparse.ArgumentParser(description='Сбор и сверка данных существующего релиза без записи в аналитику')
     parser.add_argument('key')
     parser.add_argument('--resume', action='store_true', help='Взять исходные параметры чтения по ключу')
+    parser.add_argument('--controller', action='store_true',
+                        help='Поручить GigaCode планирование очереди чтений и разбор попыток')
     parser.add_argument('--release')
     parser.add_argument('--run-id')
     parser.add_argument('--cards-read')

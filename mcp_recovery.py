@@ -6,6 +6,7 @@ import re
 
 from controller import digest
 from managed_reads import checked
+from mcp_control import GUIDANCE
 from read_contract import InvalidEvidence, decode, sha
 from transport import parse_events
 
@@ -42,7 +43,10 @@ def unfinished(folder):
                 or prompt.is_symlink() or stream.is_symlink() or not stream.is_file()
                 or not prompt.is_file() or prompt.stat().st_size > 65536):
             continue
-        key = digest(prompt)
+        data = prompt.read_bytes()
+        if data.startswith(GUIDANCE.encode()):
+            data = data.partition(b'\n')[2]
+        key = sha(data)
         stamp = stream.stat().st_mtime
         if key not in index or stamp > index[key][0]:
             index[key] = (stamp, directory)
