@@ -66,6 +66,14 @@ def report_for(folder, project, key, *, brief=False):
                         task_counts=dict(Counter(task.progress().values())),
                         problems=task.problems, questions=getattr(task, 'questions', []),
                         review_passed=task.reviewed())
+    if state.get('reason') and state['events']:
+        event = state['events'][-1]
+        if event.get('reason') == state['reason'] and 'detail' in event:
+            brief_report['detail'] = event['detail']
+    if request['version'] == 3:
+        errors = task.read_errors()
+        if errors:
+            brief_report['read_errors'] = errors
     if task.reviewed():
         summary = task.verdict['summary'].encode()
         brief_report['summary'] = summary[:1200].decode(errors='ignore')
@@ -349,7 +357,9 @@ def result_for(folder, project, key, label):
     return dict(key=key, **event, text=parsed['text'])
 
 
-def watch(folder, project, key, after):
+def watch(folder, project, key, after, *, brief=False):
+    if brief and load_run(folder, project, key)[0]['version'] == 1:
+        raise ValueError('Краткий итог доступен только для delegate plan.')
     last = time.monotonic()
     while True:
         state = snapshot(folder, project, key)
@@ -359,12 +369,20 @@ def watch(folder, project, key, after):
             notice = dict(key=key, seq=event['seq'], task=event['task'], status=event['status'])
             if 'role' in event:
                 notice['role'] = event['role']
-            if 'reason' in event:
-                notice['reason'] = event['reason']
+            for field in ('reason', 'detail', 'correction'):
+                if field in event:
+                    notice[field] = event[field]
             emit(notice)
             after = event['seq']
             last = time.monotonic()
         if state['status'] not in ('queued', 'running'):
+            if brief:
+                report = report_for(folder, project, key, brief=True)
+                # Another client may already have resumed the observed pause.
+                if report['last_seq'] != after or report['status'] != state['status']:
+                    continue
+                emit(report)
+                return
             final = dict(key=key, status=state['status'], last_seq=after)
             if 'reason' in state:
                 final['reason'] = state['reason']
@@ -391,6 +409,9 @@ def main():
             edits.add_argument('--disable', metavar='TOPIC')
             continue
         cmd.add_argument('key')
+        if name in ('plan', 'resume'):
+            cmd.add_argument('--follow', action='store_true',
+                             help='Выводить события до остановки и завершить кратким отчётом')
         if name in ('start', 'plan'):
             if name == 'start':
                 cmd.add_argument('--task', nargs=2, action='append', required=True, metavar=('ID', 'PROMPT'))
@@ -408,6 +429,8 @@ def main():
             cmd.add_argument('--after', type=int, default=0, required=name == 'resume')
             if name == 'resume':
                 cmd.add_argument('--answer')
+            else:
+                cmd.add_argument('--brief', action='store_true', help='Завершить кратким отчётом')
         elif name == 'result':
             cmd.add_argument('task')
         elif name == 'report':
@@ -432,15 +455,15 @@ def main():
             request = read_contract.request_for(project, key, args.goal, args.source, *limits)
         else:
             request = read_discovery.request_for(project, key, args.goal, args.scope, args.mcp_read, *limits)
-        emit(enqueue(project, request))
+        state = enqueue(project, request)
     elif args.command == 'resume':
-        emit(resume(project, key, args.after, args.answer))
+        state = resume(project, key, args.after, args.answer)
     elif args.command == 'report':
         emit(report_for(folder, project, key, brief=args.brief))
     elif args.command == '_worker':
         worker(project, key, args.binding, args.generation)
     elif args.command == 'watch':
-        watch(folder, project, key, args.after)
+        watch(folder, project, key, args.after, brief=args.brief)
     elif args.command == 'result':
         emit(result_for(folder, project, key, args.task))
     else:
@@ -448,6 +471,13 @@ def main():
         if args.command == 'cancel' and state['status'] in ('queued', 'running', 'launch_unconfirmed'):
             checked(folder / 'cancel').touch()
         emit(dict(state, cancellation_requested=Cancellation(folder).is_set()))
+    if args.command in ('plan', 'resume'):
+        if args.follow:
+            after = args.after if args.command == 'resume' else 0
+            emit(dict(key=key, status='watching', after=after))
+            watch(folder, project, key, after, brief=True)
+        else:
+            emit(state)
 
 
 if __name__ == '__main__':

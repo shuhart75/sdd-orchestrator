@@ -5,6 +5,7 @@ import threading
 import unittest
 from contextlib import redirect_stdout
 
+import headless
 import delegation
 import read_discovery
 import read_contract
@@ -282,6 +283,109 @@ class HeadlessTests(unittest.TestCase):
         path.write_bytes(path.read_bytes() + b' ')
         with self.assertRaises(ValueError):
             delegation.report_for(self.folder, self.project, 'run', brief=True)
+
+    def test_resume_old_failed_revision_preserves_other_candidates(self):
+        from unittest.mock import patch
+
+        def decide(p):
+            if self.count('prepare') == 1:
+                return {}
+            if not p['parts']:
+                return add(part('A', self.a), part('B', self.b))
+            if not p['problems']:
+                return dict(review=True)
+            if p['problems']['B'] == 'revision':
+                if 'C' not in p['parts']:
+                    return add(part('B2', self.a), part('C', self.b))
+                if len(self.calls) <= 13:
+                    return {}
+                return dict(retry={'B': 'Compare both rules'})
+            if self.count('review') == 0:
+                return dict(retry={'B': 'Fix citations'})
+            return {}
+
+        def respond(p, value):
+            if p['task'] == 'B' and self.count('read', 'B') in (1, 3):
+                return {}
+            if p['role'] == 'review' and self.count('review') == 1:
+                value['checks']['B'].update(passed=False, reason='Check conditions')
+            return value
+
+        self.control, self.override = decide, respond
+        # Old workers sent a failed revision back to the controller twice.
+        with patch.object(headless.Goal, 'correctable', return_value=[]):
+            state = self.execute()
+            self.assertEqual(len(state['events']), 13)
+            state = self.execute(delegation.resume(self.project, 'run', 13))
+        self.assertEqual(len(state['events']), 17)
+        self.assertEqual(state['reason'], 'invalid_response')
+        for event in state['events']:
+            event.pop('detail', None)
+        delegation.save(self.folder / 'state.json', state)
+        before = self.report()
+        self.assertEqual(before['problems'], {'B': 'invalid_response'})
+        state = self.execute(delegation.resume(self.project, 'run', 17))
+        self.assertEqual(state['status'], 'finished', state)
+        self.assertTrue(state['events'][17]['correction'])
+        self.assertEqual(self.calls[17]['packet']['instructions'], 'Compare both rules')
+        self.assertEqual(self.calls[17]['packet']['finding'], 'Check conditions')
+        self.assertEqual(self.calls[17]['previous_error'], 'invalid_response')
+        for name in ('A', 'B2', 'C'):
+            self.assertEqual(self.report()['answers'][name], before['answers'][name])
+        self.assertEqual(self.count('review'), 2)
+        with self.assertRaises(ValueError):
+            delegation.resume(self.project, 'run', 17)
+
+    def test_revision_can_still_add_sources_after_failed_read(self):
+        def decide(p):
+            if not p['parts']:
+                return add(part('B', self.b))
+            if p['problems'].get('B') == 'revision':
+                return dict(retry={'B': 'Revise'})
+            if p['problems']:
+                return dict(retry={'B': dict(instructions='Use both', sources=[self.a])})
+            return dict(review=True)
+
+        def respond(p, value):
+            if p['role'] == 'review' and self.count('review') == 1:
+                value['checks']['B'].update(passed=False, reason='Check both files')
+            if p['task'] == 'B' and self.count('read', 'B') == 2:
+                return {}
+            return value
+
+        from unittest.mock import patch
+        self.control, self.override = decide, respond
+        with patch.object(headless.Goal, 'correctable', return_value=[]):
+            self.assertEqual(self.execute()['status'], 'finished')
+        self.assertEqual(len(self.report()['answers']['B']['references']), 2)
+
+    def test_failed_correction_uses_technical_budget_and_diagnoses_quote(self):
+        def decide(p):
+            if not p['parts']:
+                return add(part('A', self.a), part('B', self.b))
+            return dict(retry={'B': 'Fix the missing evidence'})
+
+        def respond(p, value):
+            if p['role'] == 'review':
+                value['checks']['B'].update(passed=False, reason='Missing evidence')
+            if p['task'] == 'B' and self.count('read', 'B') > 1:
+                value['references'][0]['quote'] = 'untrusted output'
+            return value
+
+        self.control, self.override = decide, respond
+        state = self.execute()
+        self.assertEqual(state['reason'], 'retry_budget_exhausted')
+        self.assertEqual(self.count('read', 'B'), 3)
+        self.assertEqual(self.count('review'), 1)
+        self.assertEqual(self.calls[-3]['previous_error'], 'quote_mismatch:1')
+        self.assertEqual(self.calls[-1]['retry_options'], {})
+        with redirect_stdout(io.StringIO()) as stream:
+            delegation.watch(self.folder, self.project, 'run', 0, brief=True)
+        self.assertNotIn('untrusted output', stream.getvalue())
+        report = json.loads(stream.getvalue().splitlines()[-1])
+        self.assertEqual(report['read_errors'], {'B': 'quote_mismatch:1'})
+        self.assertFalse(report['review_passed'])
+        self.assertEqual(report['task_counts'], {'candidate': 1, 'revision': 1})
 
     def test_recovered_approval_after_reviewer_error(self):
         self.override = lambda p, v: {} if p['role'] == 'review' and self.count('review') == 1 else v

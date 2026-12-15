@@ -41,6 +41,10 @@ RULES = (
 )
 
 
+class ResponseError(ValueError):
+    """A bounded diagnostic, without any of the model's output."""
+
+
 class InvalidEvidence(ValueError):
     """The saved packet or the current input no longer matches the observation."""
 
@@ -88,17 +92,20 @@ def request_for(project, key, goal, files, jobs, timeout, profile, advice):
 def unique_fields(pairs):
     obj = dict(pairs)
     if len(obj) != len(pairs):
-        raise ValueError('Поле встречается дважды.')
+        raise ResponseError('duplicate_field')
     return obj
 
 
 def decode(text):
     if len(text) > 32000:
-        raise ValueError('Слишком большой ответ.')
+        raise ResponseError('response_too_long')
     fenced = re.fullmatch(r'\s*```(?:json)?\s*(\{.*\})\s*```\s*', text, re.DOTALL)
-    value = json.loads(fenced[1] if fenced else text, object_pairs_hook=unique_fields)
+    try:
+        value = json.loads(fenced[1] if fenced else text, object_pairs_hook=unique_fields)
+    except json.JSONDecodeError as exc:
+        raise ResponseError('invalid_json') from exc
     if not isinstance(value, dict):
-        raise ValueError('Ожидается один объект JSON.')
+        raise ResponseError('expected_object')
     return value
 
 
@@ -129,16 +136,24 @@ def validate_plan(value, request):
 
 
 def validate_answer(value, part, contents):
-    require(set(value) == {'answer', 'references'} and description(value['answer'])
-            and isinstance(value['references'], list) and 1 <= len(value['references']) <= 64)
+    if set(value) != {'answer', 'references'} or not description(value['answer']):
+        raise ResponseError('answer_fields_or_length')
+    if not isinstance(value['references'], list) or not 1 <= len(value['references']) <= 64:
+        raise ResponseError('reference_count')
     covered = set()
-    for ref in value['references']:
-        require(isinstance(ref, dict) and set(ref) == {'path', 'line', 'quote'}
-                and ref['path'] in part['sources'] and type(ref['line']) is int
-                and 1 <= ref['line'] <= len(contents[ref['path']]) and description(ref['quote'])
-                and ref['quote'] in contents[ref['path']][ref['line'] - 1])
+    for index, ref in enumerate(value['references'], 1):
+        if not isinstance(ref, dict) or set(ref) != {'path', 'line', 'quote'}:
+            raise ResponseError(f'reference_fields:{index}')
+        if ref['path'] not in part['sources']:
+            raise ResponseError(f'reference_path:{index}')
+        lines = contents[ref['path']]
+        if type(ref['line']) is not int or not 1 <= ref['line'] <= len(lines):
+            raise ResponseError(f'reference_line:{index}')
+        if not description(ref['quote']) or ref['quote'] not in lines[ref['line'] - 1]:
+            raise ResponseError(f'quote_mismatch:{index}')
         covered.add(ref['path'])
-    require(covered == set(part['sources']))
+    if covered != set(part['sources']):
+        raise ResponseError('missing_source_reference')
 
 
 def validate_review(value, parts):
