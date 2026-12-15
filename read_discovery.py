@@ -72,12 +72,18 @@ def tool_response(stream, expected, *, allow_lookup=False):
     """Match one root call and its original result. Never trust the model's transcription."""
     lookup = None
     lookup_id = None
+    session = None
     call_id = None
     body = None
     for raw in stream.read_bytes().splitlines():
         if not raw.strip():
             continue
         event = json.loads(raw.decode('utf-8-sig'), object_pairs_hook=unique_fields)
+        require(isinstance(event, dict))
+        if event.get('parent_tool_use_id') is None and 'session_id' in event:
+            sid = event['session_id']
+            require(isinstance(sid, str) and sid and (session is None or sid == session))
+            session = sid
         message = event.get('message')
         content = message.get('content') if isinstance(message, dict) else None
         for item in content if isinstance(content, list) else []:

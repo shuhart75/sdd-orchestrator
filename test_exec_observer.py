@@ -95,6 +95,18 @@ class NestedTests(unittest.TestCase):
             path.write_bytes(line(parent()))
             self.assertNotIn('exec', SessionActivity(path).poll())
 
+    def test_symlink_is_not_read(self):
+        self.obs.observe(parent())
+        outside = self.root/'other'
+        outside.write_bytes(line(child('one')))
+        try:
+            self.file.symlink_to(outside)
+        except OSError:
+            self.skipTest('symlinks unavailable')
+        summary = self.obs.poll(True)
+        self.assertEqual(summary['observed'], 0)
+        self.assertIn('journal_unavailable', summary['gaps'])
+
     def test_real_process_wrapped_exec_has_two_mcp_calls_only_in_journal(self):
         self.file.write_bytes(b''.join(line(child(k, tool='mcp__example__read')) for k in ['a','b']))
         source = self.root/'fake.py'

@@ -54,7 +54,10 @@ def call_details(part):
     details = {'tool': name}
     # Include the requested address, keeping other tool arguments private by default.
     if isinstance(arguments, dict) and isinstance(arguments.get('url'), str):
-        details['requested_url'] = redact(arguments['url'])[0][:MAX_RESULT_CHARS]
+        url = arguments['url']
+        details['requested_url'] = redact(url)[0][:MAX_RESULT_CHARS]
+        if details['requested_url'] != url:
+            details['address_hidden'] = True
     return details
 
 
@@ -100,7 +103,9 @@ def read_journal(path, expected_digest):
                     if calls[key]['tool'].startswith('mcp__playwright__browser_'):
                         actual = page_url(part.get('content'))
                         if actual:
-                            calls[key]['page_url'] = redact(actual)[0]
+                            calls[key]['page_url'] = redact(actual)[0][:MAX_RESULT_CHARS]
+                            if calls[key]['page_url'] != actual:
+                                calls[key]['address_hidden'] = True
                     returns[key] = {'line': number, 'result_position': position, 'status': 'failed' if error is True else
                                     'completed' if error is False and excerpt.strip() else 'unknown',
                                     'result': excerpt}
@@ -130,12 +135,12 @@ def coverage(required, actions, urls=()):
         if item['tool'] == NAV:
             current = None
             requested = item.get('requested_url')
-            if (item['status'] != 'completed' or not same_page(requested, item.get('page_url'))
+            if (item.get('address_hidden') or item['status'] != 'completed' or not same_page(requested, item.get('page_url'))
                     or (urls and not same_page(requested, urls[index % len(urls)]))):
                 continue
             current = requested
         elif item['tool'].startswith('mcp__playwright__browser_') and NAV in required:
-            if item['tool'].endswith('__browser_close') or (item.get('page_url')
+            if item.get('address_hidden') or item['tool'].endswith('__browser_close') or (item.get('page_url')
                     and not same_page(current, item['page_url'])):
                 current = None
             if not current:

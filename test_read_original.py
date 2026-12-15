@@ -98,6 +98,14 @@ class OriginalTests(unittest.TestCase):
         with self.assertRaises(InvalidEvidence):
             capture(stream, request(0))
 
+    def test_conflicting_session_cannot_supply_a_result(self):
+        fake([], self.root, json.dumps(request(1)), self.folder)
+        stream = self.folder/'stdout.jsonl'
+        stream.write_bytes(b'{"session_id":"foreign"}\n' + stream.read_bytes())
+        with self.assertRaises(ValueError):
+            mcp_batch.observation(self.folder, request(1))
+        self.assertFalse((self.folder/'original').exists())
+
     def test_exec_text_is_not_a_direct_source(self):
         fake([], self.root, json.dumps(request(1)), self.folder)
         stream = self.folder/'stdout.jsonl'
