@@ -83,7 +83,8 @@ def tool_response(stream, expected, *, allow_lookup=False):
         for item in content if isinstance(content, list) else []:
             if not isinstance(item, dict) or item.get('type') not in ('tool_use', 'tool_result'):
                 continue
-            require(event.get('parent_tool_use_id') is None)
+            require(all(obj.get(key) is None for obj in (event, item)
+                        for key in ('parent_tool_use_id', 'parent_call_id')))
             if item['type'] == 'tool_use':
                 name, args = item.get('name'), item.get('input')
                 if (allow_lookup and name == 'tool_search' and not lookup_id and not lookup
@@ -116,8 +117,31 @@ def tool_response(stream, expected, *, allow_lookup=False):
     return call_id, body
 
 
-def capture(stream, expected):
+def capture(stream, expected, *, event=None):
     call_id, body = tool_response(stream, expected)
+    if event is not None:
+        import read_original
+        require(0 < len(body.encode()) <= MAX_BYTES)
+        evidence = dict(call_id=call_id, stream_sha256=event['sha256'], session_hash=event['session_hash'])
+        stamp = read_original.archive(stream.parent, expected, evidence, body.encode(), replay='seq' in event)
+        if 'seq' in event:
+            require(event.get('original_receipt') == stamp)
+        else:
+            event['original_receipt'] = stamp
+            read_original.extraction(stream.parent, 'saved')
+        try:
+            value = extract(call_id, body)
+        except ValueError as exc:
+            if 'seq' not in event:
+                read_original.extraction(stream.parent, 'failed', exc)
+            raise
+        if 'seq' not in event:
+            read_original.extraction(stream.parent, 'validated')
+        return value
+    return extract(call_id, body)
+
+
+def extract(call_id, body):
     require(body and len(body.encode()) <= MAX_BYTES and '\0' not in body)
     if re.search(r'<persisted-output>|output was too large|has_next[\x22\x27]*\s*:\s*true|'
                  r'\b(?:401 unauthorized|429 too many requests)\b|"(?:isError|is_error)"\s*:\s*true',

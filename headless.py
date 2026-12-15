@@ -137,7 +137,8 @@ class Goal(managed_reads.Task):
 
     def response(self, event, stream, reply):
         if event['role'] == 'fetch':
-            return capture(stream, self.parts[event['task']]['mcp'])
+            return capture(stream, self.parts[event['task']]['mcp'],
+                           event=event if 'seq' not in event or 'original_receipt' in event else None)
         return super().response(event, stream, reply)
 
     def add(self, event, value):

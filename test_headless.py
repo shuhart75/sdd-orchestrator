@@ -184,6 +184,12 @@ class HeadlessTests(unittest.TestCase):
         receipt = self.report()['receipts']['M']
         self.assertEqual(receipt['sha256'], read_contract.sha(self.output.encode()))
         path = self.folder / receipt['attempt'] / 'stdout.jsonl'
+        raw = path.parent / 'original'
+        self.assertEqual(raw.read_bytes(), self.output.encode())
+        raw.write_bytes(b'changed')
+        with self.assertRaises(ValueError):
+            self.report()
+        raw.write_bytes(self.output.encode())
         path.write_bytes(path.read_bytes() + b' ')
         with self.assertRaises(ValueError):
             self.report()

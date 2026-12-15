@@ -10,6 +10,7 @@ import uuid
 import mcp_control as control
 import mcp_recovery as recovery
 import read_advice
+import read_original
 from bootstrap import app_root, find_cli
 from controller import digest, read, save
 from managed_reads import checked, reserve
@@ -48,8 +49,7 @@ def original(body, call_id, archive):
         with source.open('rb') as f:
             raw = f.read(MAX_RAW + 1)
         check(0 < len(raw) <= MAX_RAW and sha(raw) == match[2], 'spill_digest')
-        with archive.open('xb') as f:
-            f.write(raw)
+        read_original.preserve(archive, raw)
     check(archive.stat().st_size <= MAX_RAW and digest(archive) == match[2], 'spill_changed')
     return archive.read_bytes()
 
@@ -94,7 +94,7 @@ def envelope(log, call):
                       session_hash=sha(parsed['session_id'].encode()))
 
 
-def observation(log, call, *, selected=None):
+def observation(log, call, *, selected=None, replay=None):
     body, evidence = envelope(log, call)
     if selected is None:
         raw = original(body, evidence['call_id'], log / 'spill')
@@ -103,7 +103,15 @@ def observation(log, call, *, selected=None):
         check(archive.stat().st_size <= MAX_RAW, 'candidate_size')
         raw = archive.read_bytes()
         check(recovery.linked(raw, body.encode(), MAX_RAW) and sha(raw) == selected, 'candidate_changed')
+    if replay is None or 'original_receipt' in replay:
+        source = 'candidate' if selected else ('spill' if body.startswith('<persisted-output>') else 'direct')
+        check(0 < len(raw) <= MAX_RAW, 'invalid_size')
+        evidence['original_receipt'] = read_original.archive(
+            log, call, evidence, raw, source=source, replay=replay is not None)
+        if replay is None:
+            read_original.extraction(log, 'saved', candidate=bool(selected))
     text = unpack(raw)
+    check(not re.search(r'(?im)^\s*\[truncated\]\s*$|output was too large', text), 'truncated')
     return text, dict(evidence, raw_sha256=sha(raw), sha256=sha(text.encode()))
 
 
@@ -168,6 +176,7 @@ class Batch:
             if source['candidate']:
                 context['options'].insert(0, 'use_saved')
         prompt = recovery.INSTRUCTION + json.dumps(context, ensure_ascii=False)
+        check(cli, 'cli_missing')
         controller = self.folder / uuid.uuid4().hex
         controller.mkdir(mode=0o700)
         self.emit(dict(task=label, status='recovering', reason=reason, options=context['options']))
@@ -220,7 +229,7 @@ class Batch:
             check(saved['candidate']['stream_sha256'] == saved['evidence']['stream_sha256'], 'stream_changed')
             selected = saved['candidate']['sha256']
         check(checked(origin / 'prompt.txt').read_bytes() == prompt.encode(), 'prompt_changed')
-        text, evidence = observation(origin, call, selected=selected)
+        text, evidence = observation(origin, call, selected=selected, replay=saved['evidence'])
         check(saved['evidence'] == evidence and digest(checked(log / 'response')) == evidence['sha256'],
               'response_changed')
         self.bind(evidence)
@@ -232,7 +241,6 @@ class Batch:
         if path.exists():
             return self.replay(path, call, prompt, validate)
         cli = find_cli()
-        check(cli, 'cli_missing')
         previous = self.previous.get(sha(prompt.encode()))
         choice = None
         for number in range(2):
@@ -254,6 +262,7 @@ class Batch:
                     # Legacy timeouts or incomplete process logs are never evidence.
                     previous = None
             if number or not previous:
+                check(cli, 'cli_missing')
                 log = self.folder / uuid.uuid4().hex
                 log.mkdir(mode=0o700)
                 save(log / 'process.json', dict(success=False))
@@ -279,6 +288,10 @@ class Batch:
                 text, evidence = observation(log, call)
                 value = validate(text)
             except (ValueError, TypeError, KeyError) as exc:
+                if str(exc) == 'original_changed':
+                    raise
+                if (log/'original.json').is_file():
+                    read_original.extraction(log, 'failed', exc)
                 # Call identity, terminal success and permissions are mandatory even on recovery.
                 body, source = envelope(log, call)
                 if isinstance(exc, InvalidEvidence) and str(exc) in (
@@ -309,8 +322,10 @@ class Batch:
 
     def record(self, path, log, call, text, evidence, value, elapsed, captured, **extra):
         self.bind(evidence)
-        with (log / 'response').open('xb') as f:
-            f.write(text.encode())
+        read_original.preserve(log / 'response', text.encode())
+        origin = self.folder / extra['recovery']['source_attempt'] if extra.get(
+            'recovery', {}).get('action') == 'use_saved' else log
+        read_original.extraction(origin, 'validated', candidate=(origin != log or 'candidate' in extra))
         saved = dict(attempt=log.name, call=call, evidence=evidence, elapsed_ms=elapsed,
                      captured_at=captured, **extra)
         save(path, saved)
@@ -379,6 +394,10 @@ class Batch:
                 text, evidence = observation(log, call, selected=selected)
                 value = validate(text)
             except (ValueError, KeyError, TypeError) as exc:
+                if str(exc) == 'original_changed':
+                    raise
+                if (log/'original.json').is_file():
+                    read_original.extraction(log, 'failed', exc)
                 if selection:
                     raise
                 problem = str(exc) if isinstance(exc, InvalidEvidence) else type(exc).__name__
@@ -401,6 +420,9 @@ class Batch:
         if signal in ('rate_limit', 'denied') and not parsed['permission_denials']:
             last['signal'] = signal
             available = False
+        if (log / 'original.json').is_file():
+            last['original_saved'] = True
+            last['extraction'] = 'failed'
         state.update(available=available and (number < control.MAX_ATTEMPTS or 'candidate' in state), last=last)
         return None, state
 
@@ -408,6 +430,7 @@ class Batch:
         if self.controlled:
             return control.collect(self, requests, find_cli())
         results = {}
+        pending = {name for name, _, _ in requests}
         # A failed wave cannot trigger an entire queue of identical timeouts.
         for start in range(0, len(requests), self.jobs):
             with ThreadPoolExecutor(max_workers=self.jobs) as pool:
@@ -417,12 +440,13 @@ class Batch:
                     name = active[future]
                     try:
                         results[name] = future.result()
+                        pending.discard(name)
                         self.emit(dict(task=name, status='verified', completed=len(results), total=len(requests)))
                     except (ValueError, TypeError, KeyError, OSError, RuntimeError) as exc:
                         errors[name] = str(exc) if isinstance(exc, InvalidEvidence) else type(exc).__name__
                 if errors:
                     if len(requests) == 1 and set(errors.values()) == {'controller_defer'}:
                         raise recovery.Deferred('controller_defer')
-                    self.emit(dict(status='paused', problems=errors, completed=len(results), total=len(requests)))
+                    self.emit(dict(status='paused', problems=errors, completed=len(results), total=len(requests), remaining=sorted(pending)))
                     raise InvalidEvidence('batch_paused')
         return results
