@@ -216,7 +216,10 @@ if 'packet' in p:
         result = dict(checks=dict(A=dict(passed=True, reason='ok')),summary='verified'*300)
     text = json.dumps(result)
 else:
-    value = ('History (1 entry, page 0, has_next: False)\\n- **event**' if 'key' in p['arguments']
+    if 'linkedUnitsOf' in p['arguments'].get('query', ''):
+        value = json.dumps([dict(key='ABC-2', status='new')])
+    else:
+        value = ('History (1 entry, page 0, has_next: False)\\n- **event**' if 'key' in p['arguments']
              else json.dumps([dict(key='ABC-1',status='done')]))
     for item in (dict(type='tool_use', name='tool_call', id='id', input=p),
                  dict(type='tool_result', tool_use_id='id', content=value)):
@@ -230,11 +233,17 @@ print(json.dumps(dict(type='result', subtype='success', session_id=uuid.uuid4().
         for _ in range(2):
             result = subprocess.run([sys.executable, str(Path(__file__).with_name('sdd')), 'release-read',
                                      'demo', '--release', RELEASE, '--run-id', RUN, '--cards-read', TOOL,
+                                     '--relation', 'Contains',
                                      '--history-read', 'mcp__demo__history'], env=env, cwd=self.out,
                                     timeout=45, capture_output=True, encoding='utf-8')
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             report = json.loads(result.stdout.splitlines()[-1])
             self.assertEqual(report['status'], 'comparison_reviewed')
             self.assertFalse(report['history_reviewed'])
+            self.assertEqual(report['next_action'], 'verify-membership')
+            lines = list(map(json.loads, result.stdout.splitlines()))
+            membership, = [line for line in lines if line['status'] == 'membership_observed']
+            self.assertEqual(membership['new_keys'], ['ABC-2'])
+            self.assertEqual(membership['not_returned'], ['ABC-1'])
             self.assertEqual(report['summary'], 'verified' * 300)
-            self.assertEqual(len((self.root / 'calls').read_text().splitlines()), 5)
+            self.assertEqual(len((self.root / 'calls').read_text().splitlines()), 6)

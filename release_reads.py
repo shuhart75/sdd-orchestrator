@@ -96,11 +96,12 @@ def query(keys):
     return ' or '.join(f'unit = "{k}"' for k in keys)
 
 
-def cards(text, keys):
+def cards(text, keys=None):
     rows = json.loads(text, object_pairs_hook=unique_fields)
-    check(isinstance(rows, list) and len(rows) == len(keys)
-          and {r['key'] for r in rows} == set(keys) and all(r.get('status') for r in rows),
-          'incomplete_cards')
+    check(isinstance(rows, list) and all(isinstance(r, dict) and isinstance(r.get('key'), str)
+          and KEY.fullmatch(r['key']) and r.get('status') for r in rows), 'invalid_cards')
+    found = {r['key'] for r in rows}
+    check(len(found) == len(rows) and (keys is None or found == set(keys)), 'incomplete_cards')
     return [{k: row.get(k) for k in ('key', 'status', 'assignee', 'updated_at')} for row in rows]
 
 
@@ -223,7 +224,22 @@ def retrieve(batch, args, members, extra, histories):
     delegation.emit(dict(status='collecting', members=len(members), history_tasks=len(histories),
                          reused_supplemental=len(extra) - len(remaining), remaining_supplemental=len(remaining)))
     fresh, snapshots = [], []
-    for prefix, keys in (('current', members), ('extra', remaining)):
+    membership = None
+    missing = members
+    if args.relation:
+        selection = f'''unit IN linkedUnitsOf("unit = '{args.release}'", "{args.relation}")'''
+        call = dict(name=args.cards_read, arguments=dict(query=selection, fields=FIELDS, max_results=50))
+        receipt, rows = batch.collect([('members', call, cards)])['members']
+        observed = {row['key'] for row in rows}
+        missing = sorted(set(members) - observed)
+        membership = dict(saved_entry(batch.folder, receipt), observed=sorted(observed),
+                          new_keys=sorted(observed - set(members)), not_returned=missing,
+                          limit_reached=len(rows) >= 50, completeness_proven=False)
+        fresh.extend(rows)
+        delegation.emit(dict(status='membership_observed', observed=len(rows),
+                             new_keys=membership['new_keys'], not_returned=missing,
+                             limit_reached=membership['limit_reached']))
+    for prefix, keys in (('current', missing), ('extra', remaining)):
         for pos in range(0, len(keys), 25):
             group = keys[pos:pos + 25]
             selection = query(group)
@@ -239,7 +255,7 @@ def retrieve(batch, args, members, extra, histories):
                 supplements.append(item)
     history_sources = collect_history(batch, args.history_read, histories)
     return fresh, dict(release=args.release, run_id=args.run_id, provider='sbertrek',
-                       current_snapshots=snapshots, supplemental_responses=supplements,
+                       current_snapshots=snapshots, membership_check=membership, supplemental_responses=supplements,
                        history_sources=history_sources, history_reviewed=False, writes_performed=False)
 
 
@@ -251,11 +267,14 @@ def review_inputs(data, run, fresh, manifest):
             registry = target.get('registry_fields', {})
             rows.append(dict(key=item.get('sbertrek_key'), snapshot=item.get('source_status'),
                              source=target.get('registry'), row=target.get('row'),
-                             assignee=registry.get('Assignee') or registry.get('Исполнитель'),
+                             assignee=registry.get('Executor') or registry.get('Assignee') or registry.get('Исполнитель'),
                              task=target['task_id'], role=target['role'], feature=target['feature'],
                              registry={k: facts.get(k) for k in ('Status', 'Progress %', 'Actual Start',
                                                                 'Actual Finish')}))
-    evidence = [dict(release=manifest['release'], run_id=manifest['run_id'],
+    membership = manifest['membership_check'] or {}
+    evidence = [dict(observed_membership={k: membership[k] for k in
+                     ('new_keys', 'not_returned', 'limit_reached', 'completeness_proven') if k in membership},
+                     release=manifest['release'], run_id=manifest['run_id'],
                      membership=data.get('release_membership_evidence'), limitations=run.get('limitations'),
                      analytics_write_ready=data['analytics_write_gate']['ready'],
                      history_reviewed=False, qa=[(p['feature'], p.get('action')) for p in
@@ -293,6 +312,8 @@ def execute(project, args):
           and re.fullmatch(r'[a-zA-Z0-9_-]{1,48}', args.key)
           and MCP_NAME.fullmatch(args.history_read) and MCP_NAME.fullmatch(args.cards_read)
           and args.cards_read != args.history_read and 1 <= args.timeout <= 3600, 'arguments')
+    if args.relation:
+        check(re.fullmatch(r'[\w -]{1,96}', args.relation) and args.relation.strip(), 'relation')
     if args.reuse or args.session:
         check(args.reuse and re.fullmatch(r'[A-Za-z0-9_-]{1,96}', args.reuse)
               and args.session and re.fullmatch('[0-9a-f-]{36}', args.session), 'reuse_arguments')
@@ -306,7 +327,7 @@ def execute(project, args):
                        digest=run['reconciled_sha256'], members=members, extra=sorted(extra),
                        history={key: sorted(values) for key, values in histories.items()},
                        cards_read=args.cards_read, history_read=args.history_read,
-                       reuse=args.reuse, session=args.session)
+                       reuse=args.reuse, session=args.session, relation=args.relation)
         pin(folder / 'request.json', json.dumps(binding, sort_keys=True).encode())
         batch = Batch(project, folder, delegation.emit, args.jobs, args.timeout)
         fresh, manifest = retrieve(batch, args, members, extra, histories)
@@ -322,16 +343,21 @@ def execute(project, args):
         check(current_run['reconciled_sha256'] == binding['digest']
               and scope_for(current_preview, args.release) == (members, extra, histories)
               and review_inputs(current_preview, current_run, fresh, manifest) == inputs, 'preview_changed')
-        for item in [*manifest['current_snapshots'], *manifest['supplemental_responses'],
+        membership = manifest['membership_check']
+        sources = [membership] if membership else []
+        for item in [*sources, *manifest['current_snapshots'], *manifest['supplemental_responses'],
                      *(page for source in manifest['history_sources'] for page in source['pages'])]:
             check(digest(checked(Path(item['response_file']))) == item['sha256'], 'response_changed')
         save(folder / 'comparison.json', report)
         verified = report['status'] == 'finished'
+        needs_scope_check = membership and (membership['limit_reached'] or membership['new_keys']
+                                             or membership['not_returned'])
+        next_action = 'verify-membership' if needs_scope_check else 'prepare-history-review'
         delegation.emit(dict(status='comparison_reviewed' if verified else 'comparison_' + report['status'],
                              last_seq=report['last_seq'], problems=report['problems'],
                              summary=report['review']['summary'] if verified else None,
                              result=str(folder / 'comparison.json'), history_reviewed=False,
-                             next_action='prepare-history-review' if verified else 'inspect-comparison',
+                             next_action=next_action if verified else 'inspect-comparison',
                              writes_performed=False))
         return 0 if verified else 2
 
@@ -344,6 +370,7 @@ def main():
     parser.add_argument('--run-id', required=True)
     parser.add_argument('--cards-read', required=True)
     parser.add_argument('--history-read', required=True)
+    parser.add_argument('--relation', help='Проверенная связь участников для linkedUnitsOf')
     parser.add_argument('--reuse')
     parser.add_argument('--session')
     parser.add_argument('--resume-review', type=int)
