@@ -1,4 +1,5 @@
 """Bounded, incremental journal telemetry. Activity is not completion evidence."""
+from exec_observer import ExecObserver
 import json
 import os
 import re
@@ -9,6 +10,7 @@ from pathlib import Path
 class SessionActivity:
     def __init__(self, path, clock=time.monotonic):
         self.path = Path(path)
+        self.exec = ExecObserver(self.path.parent) if os.getenv('SDD_OBSERVE_EXEC') != '0' else None
         self.clock = clock
         self.started = self.last_event = clock()
         self.offset = 0
@@ -20,8 +22,18 @@ class SessionActivity:
         self.buffer = b''
         self.discarding = False
 
-    def poll(self):
+    def poll(self, final=False):
         # Never reread the whole growing log or retain tool arguments/results.
+        while self.read_block() and final:
+            pass
+        summary = self.summary()
+        if self.exec:
+            nested = self.exec.poll(final)
+            if nested:
+                summary['exec'] = nested
+        return summary
+
+    def read_block(self):
         with self.path.open('rb') as stream:
             stream.seek(self.offset)
             raw = stream.read(1024 * 1024)
@@ -45,7 +57,7 @@ class SessionActivity:
                     self.observe(event)
             self.buffer = b''
             self.discarding = False
-        return self.summary()
+        return len(raw) == 1024 * 1024
 
     def record(self, action, outcome='', tool=None):
         from prior_context import redact
@@ -59,6 +71,8 @@ class SessionActivity:
         self.recent = (self.recent + [item])[-8:]
 
     def observe(self, event):
+        if self.exec:
+            self.exec.observe(event)
         self.events += 1
         self.terminal |= event.get('type') == 'result' and not event.get('parent_tool_use_id')
         if event.get('type') == 'result' and not event.get('parent_tool_use_id'):

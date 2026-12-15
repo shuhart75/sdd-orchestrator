@@ -532,7 +532,7 @@ def run_session(cli: list[str], cwd: Path, prompt: str, log_dir: Path,
         raise
     result = parse_events(events_path)
     if activity is not None:
-        summary = activity.poll()
+        summary = activity.poll(final=True)
         activity.save(summary)
         result['activity'] = summary
     result.update(returncode=process.returncode if process is not None else None,
