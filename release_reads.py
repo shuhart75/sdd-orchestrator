@@ -10,6 +10,7 @@ import sys
 from bootstrap import app_root
 from controller import digest, read, save
 import delegation
+from mcp_recovery import Deferred
 from managed_reads import checked
 from mcp_batch import Batch, check, unpack, MAX_RAW
 from platform_support import FileLock
@@ -121,8 +122,10 @@ def entry(call, stamp, path, source):
 
 
 def saved_entry(folder, receipt):
+    decision = receipt.get('recovery') or {}
+    origin = decision['source_attempt'] if decision.get('action') == 'use_saved' else receipt['attempt']
     return entry(receipt['call'], receipt['captured_at'], folder / receipt['attempt'] / 'response',
-                 'Explicitly selected MCP read, verified tool_use in ' + receipt['attempt'] + '/stdout.jsonl')
+                 'Explicitly selected MCP read, verified tool_use in ' + origin + '/stdout.jsonl')
 
 
 def previous_exports(journal, session, project, tool, required, responses, folder):
@@ -229,7 +232,14 @@ def retrieve(batch, args, members, extra, histories):
     if args.relation:
         selection = f'''unit IN linkedUnitsOf("unit = '{args.release}'", "{args.relation}")'''
         call = dict(name=args.cards_read, arguments=dict(query=selection, fields=FIELDS, max_results=50))
-        receipt, rows = batch.collect([('members', call, cards)])['members']
+        if histories:
+            batch.independent['members'] = dict(action='collect_history', approved_keys=sorted(histories))
+        try:
+            receipt, rows = batch.collect([('members', call, cards)])['members']
+        except Deferred:
+            delegation.emit(dict(status='deferred', task='members', continuing='history'))
+            collect_history(batch, args.history_read, histories)
+            raise InvalidEvidence('membership_pending')
         observed = {row['key'] for row in rows}
         missing = sorted(set(members) - observed)
         membership = dict(saved_entry(batch.folder, receipt), observed=sorted(observed),
@@ -362,14 +372,31 @@ def execute(project, args):
         return 0 if verified else 2
 
 
+def restore_options(project, args):
+    fields = ('release', 'run_id', 'cards_read', 'history_read', 'relation', 'session', 'reuse')
+    if not args.resume:
+        check(all(getattr(args, field) for field in fields[:4]), 'missing_release_options')
+        return
+    check(not any(getattr(args, field) is not None for field in fields), 'resume_scope_override')
+    root = checked(app_root() / 'release-reads')
+    folder = checked(root / sha((str(project) + '\0' + args.key).encode()))
+    path = checked(folder / 'request.json')
+    check(path.is_file(), 'unknown_release_read')
+    saved = read(path)
+    check(saved['version'] == 1 and saved['project'] == str(project), 'wrong_project')
+    for field in fields:
+        setattr(args, field, saved[field])
+
+
 def main():
     sys.stdout.reconfigure(encoding='utf-8')
     parser = argparse.ArgumentParser(description='Сбор и сверка данных существующего релиза без записи в аналитику')
     parser.add_argument('key')
-    parser.add_argument('--release', required=True)
-    parser.add_argument('--run-id', required=True)
-    parser.add_argument('--cards-read', required=True)
-    parser.add_argument('--history-read', required=True)
+    parser.add_argument('--resume', action='store_true', help='Взять исходные параметры чтения по ключу')
+    parser.add_argument('--release')
+    parser.add_argument('--run-id')
+    parser.add_argument('--cards-read')
+    parser.add_argument('--history-read')
     parser.add_argument('--relation', help='Проверенная связь участников для linkedUnitsOf')
     parser.add_argument('--reuse')
     parser.add_argument('--session')
@@ -378,7 +405,9 @@ def main():
     parser.add_argument('--timeout', type=int, default=420, help='Срок одного чтения MCP в секундах')
     args = parser.parse_args()
     try:
-        return execute(Path.cwd().resolve(), args)
+        project = Path.cwd().resolve()
+        restore_options(project, args)
+        return execute(project, args)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.TimeoutExpired) as exc:
         if str(exc) != 'batch_paused':
             reason = str(exc) if isinstance(exc, InvalidEvidence) else type(exc).__name__

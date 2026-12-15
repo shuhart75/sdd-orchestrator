@@ -1,6 +1,5 @@
 """Bounded read-only MCP calls with per-response, replayable evidence."""
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
@@ -8,6 +7,8 @@ import threading
 import time
 import uuid
 
+import mcp_recovery as recovery
+import read_advice
 from bootstrap import app_root, find_cli
 from controller import digest, read, save
 from managed_reads import checked, reserve
@@ -66,23 +67,43 @@ def unpack(raw):
                   'unexpected_wrapper')
             text = result[0]['text']
             # Some GigaCode versions append the decoded text to the JSON envelope.
-            check(not tail or tail == text.strip(), 'ambiguous_payload')
+            if tail and tail != text.strip():
+                # Ignore whitespace and object ordering, never a changed value or array order.
+                def canonical(value):
+                    return json.dumps(json.loads(value, object_pairs_hook=unique_fields),
+                                      sort_keys=True, allow_nan=False)
+                try:
+                    same = canonical(tail) == canonical(text)
+                except ValueError:
+                    same = False
+                check(same, 'ambiguous_payload')
         else:
             check(not tail, 'ambiguous_payload')
     check(text.strip() and '\x00' not in text, 'empty_response')
     return text
 
 
-def observation(log, call):
+def envelope(log, call):
     stream = checked(log / 'stdout.jsonl')
     parsed = parse_events(stream)
     check(parsed['ok'] and parsed['terminal_result'] and parsed['session_id']
           and not parsed['permission_denials'], 'invalid_stream')
     call_id, body = tool_response(stream, call, allow_lookup=True)
-    raw = original(body, call_id, log / 'spill')
+    return body, dict(stream_sha256=digest(stream), call_id=call_id,
+                      session_hash=sha(parsed['session_id'].encode()))
+
+
+def observation(log, call, *, selected=None):
+    body, evidence = envelope(log, call)
+    if selected is None:
+        raw = original(body, evidence['call_id'], log / 'spill')
+    else:
+        archive = checked(log.parent / ('candidate-' + log.name))
+        check(archive.stat().st_size <= MAX_RAW, 'candidate_size')
+        raw = archive.read_bytes()
+        check(recovery.linked(raw, body.encode(), MAX_RAW) and sha(raw) == selected, 'candidate_changed')
     text = unpack(raw)
-    return text, dict(raw_sha256=sha(raw), sha256=sha(text.encode()), stream_sha256=digest(stream),
-                      call_id=call_id, session_hash=sha(parsed['session_id'].encode()))
+    return text, dict(evidence, raw_sha256=sha(raw), sha256=sha(text.encode()))
 
 
 def failure(reply, log):
@@ -107,6 +128,8 @@ class Batch:
         self.stop = threading.Event()
         self.sessions = set()
         self.lock = threading.Lock()
+        self.previous = recovery.unfinished(folder)
+        self.independent = {}
 
     def bind(self, evidence):
         with self.lock:
@@ -114,58 +137,159 @@ class Batch:
             check(identity not in self.sessions, 'session_reused')
             self.sessions.add(identity)
 
+    def session(self, cli, prompt, log):
+        pool = checked(app_root() / 'delegations')
+        pool.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with reserve(pool, self.stop, self.timeout) as ok:
+            check(ok and not self.stop.is_set(), 'queue_stopped')
+            start = time.monotonic()
+            reply = run_session([cli], self.project, prompt, log, approval_mode='plan',
+                                timeout_seconds=self.timeout)
+            elapsed = round((time.monotonic() - start) * 1000)
+        return reply, elapsed
+
+    def choose(self, cli, label, call, log, reason, source=None):
+        context = dict(role='recovery', task=label, call=call, problem=reason,
+                       suggestions=read_advice.hints(app_root(), 'default', ['mcp_output', 'mcp', 'session']),
+                       options=['retry', 'pause'])
+        if label in self.independent:
+            context.update(independent=self.independent[label])
+            context['options'].append('defer')
+        if source:
+            context.update(source=source)
+            if source['candidate']:
+                context['options'].insert(0, 'use_saved')
+        prompt = recovery.INSTRUCTION + json.dumps(context, ensure_ascii=False)
+        controller = self.folder / uuid.uuid4().hex
+        controller.mkdir(mode=0o700)
+        self.emit(dict(task=label, status='recovering', reason=reason, options=context['options']))
+        reply, elapsed = self.session(cli, prompt, controller)
+        check(reply['ok'] and reply['returncode'] == 0 and not reply.get('timed_out'), 'controller_failed')
+        choice = recovery.decision(controller, prompt.encode())
+        self.bind(choice)
+        check(not source or choice['session_hash'] != source['session_hash'], 'session_reused')
+        choice.update(controller=controller.name, elapsed_ms=elapsed, source_attempt=log.name)
+        save(controller / 'decision.json', choice)
+        self.emit(dict(task=label, status='recovery_decision', action=choice['action'], elapsed_ms=elapsed))
+        check(choice['action'] != 'pause', 'controller_pause')
+        check(choice['action'] != 'defer', 'controller_defer')
+        return choice
+
+    def replay(self, path, call, prompt, validate):
+        saved = read(path)
+        check(saved['call'] == call and re.fullmatch('[0-9a-f]{32}', saved['attempt']), 'call_changed')
+        log = checked(self.folder / saved['attempt'])
+        origin, selected = log, None
+        choice = saved.get('recovery')
+        if choice:
+            check(re.fullmatch('[0-9a-f]{32}', choice['controller']), 'controller_id')
+            controller = checked(self.folder / choice['controller'])
+            data = checked(controller / 'prompt.txt').read_bytes()
+            verified = recovery.decision(controller, data)
+            packet = json.loads(data.rsplit(b'\n', 1)[-1])
+            check(all(choice[k] == v for k, v in verified.items()) and packet['call'] == call
+                  and read(checked(controller / 'decision.json')) == choice, 'decision_changed')
+            self.bind(verified)
+            if choice['action'] == 'use_saved':
+                check(log == controller and re.fullmatch('[0-9a-f]{32}', choice['source_attempt']),
+                      'source_changed')
+                origin = checked(self.folder / choice['source_attempt'])
+                selected = packet['source']['candidate']['sha256']
+                check(packet['source']['stream_sha256'] == saved['evidence']['stream_sha256'], 'stream_changed')
+            else:
+                check(choice['action'] == 'retry', 'decision_changed')
+        check(checked(origin / 'prompt.txt').read_bytes() == prompt.encode(), 'prompt_changed')
+        text, evidence = observation(origin, call, selected=selected)
+        check(saved['evidence'] == evidence and digest(checked(log / 'response')) == evidence['sha256'],
+              'response_changed')
+        self.bind(evidence)
+        return saved, validate(text)
+
     def one(self, label, call, validate):
         path = checked(self.folder / (label + '.json'))
         prompt = PROMPT + json.dumps(call, ensure_ascii=False, sort_keys=True)
         if path.exists():
-            saved = read(path)
-            check(saved['call'] == call and re.fullmatch('[0-9a-f]{32}', saved['attempt']), 'call_changed')
-            log = checked(self.folder / saved['attempt'])
-            check(checked(log / 'prompt.txt').read_bytes() == prompt.encode(), 'prompt_changed')
-            text, evidence = observation(log, call)
-            check(saved['evidence'] == evidence and digest(checked(log / 'response')) == evidence['sha256'],
-                  'response_changed')
-            self.bind(evidence)
-            return saved, validate(text)
+            return self.replay(path, call, prompt, validate)
         cli = find_cli()
         check(cli, 'cli_missing')
-        pool = checked(app_root() / 'delegations')
-        pool.mkdir(parents=True, exist_ok=True, mode=0o700)
+        previous = self.previous.get(sha(prompt.encode()))
+        choice = None
         for number in range(2):
-            attempt = uuid.uuid4().hex
-            log = self.folder / attempt
-            log.mkdir(mode=0o700)
-            with reserve(pool, self.stop, self.timeout) as ok:
-                check(ok and not self.stop.is_set(), 'queue_stopped')
+            if not number and previous:
+                _, log = previous
+                elapsed = None
+                stream = checked(log / 'stdout.jsonl')
+                process = checked(log / 'process.json')
+                if process.exists():
+                    saved = read(process)
+                    if saved.get('success'):
+                        check(saved.get('stream_sha256') == digest(stream), 'stream_changed')
+                    else:
+                        previous = None
+                parsed = parse_events(stream)
+                reason = failure(parsed, log)
+                check(reason not in ('denied', 'rate_limit'), reason)
+                if not parsed['ok']:
+                    # Legacy timeouts or incomplete process logs are never evidence.
+                    previous = None
+            if number or not previous:
+                log = self.folder / uuid.uuid4().hex
+                log.mkdir(mode=0o700)
+                save(log / 'process.json', dict(success=False))
                 self.emit(dict(task=label, status='reading', attempt=number + 1))
-                start = time.monotonic()
-                reply = run_session([cli], self.project, prompt, log, approval_mode='plan',
-                                    timeout_seconds=self.timeout)
-                elapsed = round((time.monotonic() - start) * 1000)
-            reason = failure(reply, log)
-            if reason in ('denied', 'rate_limit'):
-                raise InvalidEvidence(reason)
-            if any(name not in ('tool_search', call['name']) for name in
-                   reply.get('resolved_tool_calls', {}).values()):
-                raise InvalidEvidence('unexpected_tool')
-            if (reply.get('ok') and reply.get('returncode') == 0 and reply.get('terminal_result')
-                    and not reply.get('timed_out') and not reply.get('permission_denials')):
-                check(checked(log / 'prompt.txt').read_bytes() == prompt.encode(), 'prompt_changed')
-                text, evidence = observation(log, call)
-                self.bind(evidence)
-                value = validate(text)
-                with (log / 'response').open('xb') as f:
-                    f.write(text.encode())
-                saved = dict(attempt=attempt, call=call, evidence=evidence, elapsed_ms=elapsed,
-                             captured_at=datetime.now(timezone.utc).isoformat())
-                save(path, saved)
-                return saved, value
-            if reply.get('tool_calls') and 'tool_search' not in reply.get('tool_calls', {}).values():
-                if len(reply['tool_calls']) != 1:
+                reply, elapsed = self.session(cli, prompt, log)
+                reason = failure(reply, log)
+                check(reason not in ('denied', 'rate_limit'), reason)
+                check(not reply.get('cancelled') and not (reply.get('cleanup') or {}).get('preserved'),
+                      'session_interrupted')
+                if any(name not in ('tool_search', call['name']) for name in
+                       reply.get('resolved_tool_calls', {}).values()):
                     raise InvalidEvidence('unexpected_tool')
-            self.emit(dict(task=label, status='failed', reason=reason, elapsed_ms=elapsed))
-            if number or reason not in ('session_error', 'timeout'):
-                raise InvalidEvidence(reason)
+                if not (reply.get('ok') and reply.get('returncode') == 0 and reply.get('terminal_result')
+                        and not reply.get('timed_out')):
+                    self.emit(dict(task=label, status='failed', reason=reason, elapsed_ms=elapsed))
+                    check(not number, reason)
+                    choice = self.choose(cli, label, call, log, reason)
+                    continue
+                save(log / 'process.json', dict(success=True, stream_sha256=digest(checked(log / 'stdout.jsonl'))))
+            check(checked(log / 'prompt.txt').read_bytes() == prompt.encode(), 'prompt_changed')
+            captured = recovery.timestamp(log / 'stdout.jsonl')
+            try:
+                text, evidence = observation(log, call)
+                value = validate(text)
+            except (ValueError, TypeError, KeyError) as exc:
+                # Call identity, terminal success and permissions are mandatory even on recovery.
+                body, source = envelope(log, call)
+                if isinstance(exc, InvalidEvidence) and str(exc) in (
+                        'spill_scope', 'spill_digest', 'spill_changed', 'spill_metadata', 'mcp_error'):
+                    raise
+                reason = ('invalid_json_at_' + str(exc.pos) if isinstance(exc, json.JSONDecodeError)
+                          else str(exc) if isinstance(exc, InvalidEvidence) else 'invalid_payload')
+                check(not number, reason)
+                source.update(chars=len(body), candidate=None)
+                if not body.startswith('<persisted-output>'):
+                    try:
+                        source['candidate'] = recovery.offer(log, source['call_id'], body.encode(),
+                                                             validate, unpack, MAX_RAW)
+                    except (ValueError, KeyError, TypeError, OSError):
+                        source['candidate_error'] = 'unusable_file'
+                choice = self.choose(cli, label, call, log, reason, source)
+                if choice['action'] == 'retry':
+                    continue
+                text, evidence = observation(log, call, selected=source['candidate']['sha256'])
+                check(evidence['stream_sha256'] == source['stream_sha256'], 'stream_changed')
+                value = validate(text)
+                log = checked(self.folder / choice['controller'])
+            self.bind(evidence)
+            with (log / 'response').open('xb') as f:
+                f.write(text.encode())
+            saved = dict(attempt=log.name, call=call, evidence=evidence, elapsed_ms=elapsed, captured_at=captured)
+            if choice:
+                saved['recovery'] = choice
+            save(path, saved)
+            if choice:
+                self.emit(dict(task=label, status='recovered', action=choice['action']))
+            return saved, value
 
     def collect(self, requests):
         results = {}
@@ -182,6 +306,8 @@ class Batch:
                     except (ValueError, TypeError, KeyError, OSError, RuntimeError) as exc:
                         errors[name] = str(exc) if isinstance(exc, InvalidEvidence) else type(exc).__name__
                 if errors:
+                    if len(requests) == 1 and set(errors.values()) == {'controller_defer'}:
+                        raise recovery.Deferred('controller_defer')
                     self.emit(dict(status='paused', problems=errors, completed=len(results), total=len(requests)))
                     raise InvalidEvidence('batch_paused')
         return results
