@@ -72,18 +72,25 @@ def tool_response(stream, expected, *, allow_lookup=False):
     """Match one root call and its original result. Never trust the model's transcription."""
     lookup = None
     lookup_id = None
+    session = None
     call_id = None
     body = None
     for raw in stream.read_bytes().splitlines():
         if not raw.strip():
             continue
         event = json.loads(raw.decode('utf-8-sig'), object_pairs_hook=unique_fields)
+        require(isinstance(event, dict))
+        if event.get('parent_tool_use_id') is None and 'session_id' in event:
+            sid = event['session_id']
+            require(isinstance(sid, str) and sid and (session is None or sid == session))
+            session = sid
         message = event.get('message')
         content = message.get('content') if isinstance(message, dict) else None
         for item in content if isinstance(content, list) else []:
             if not isinstance(item, dict) or item.get('type') not in ('tool_use', 'tool_result'):
                 continue
-            require(event.get('parent_tool_use_id') is None)
+            require(all(obj.get(key) is None for obj in (event, item)
+                        for key in ('parent_tool_use_id', 'parent_call_id')))
             if item['type'] == 'tool_use':
                 name, args = item.get('name'), item.get('input')
                 if (allow_lookup and name == 'tool_search' and not lookup_id and not lookup
@@ -116,8 +123,31 @@ def tool_response(stream, expected, *, allow_lookup=False):
     return call_id, body
 
 
-def capture(stream, expected):
+def capture(stream, expected, *, event=None):
     call_id, body = tool_response(stream, expected)
+    if event is not None:
+        import read_original
+        require(0 < len(body.encode()) <= MAX_BYTES)
+        evidence = dict(call_id=call_id, stream_sha256=event['sha256'], session_hash=event['session_hash'])
+        stamp = read_original.archive(stream.parent, expected, evidence, body.encode(), replay='seq' in event)
+        if 'seq' in event:
+            require(event.get('original_receipt') == stamp)
+        else:
+            event['original_receipt'] = stamp
+            read_original.extraction(stream.parent, 'saved')
+        try:
+            value = extract(call_id, body)
+        except ValueError as exc:
+            if 'seq' not in event:
+                read_original.extraction(stream.parent, 'failed', exc)
+            raise
+        if 'seq' not in event:
+            read_original.extraction(stream.parent, 'validated')
+        return value
+    return extract(call_id, body)
+
+
+def extract(call_id, body):
     require(body and len(body.encode()) <= MAX_BYTES and '\0' not in body)
     if re.search(r'<persisted-output>|output was too large|has_next[\x22\x27]*\s*:\s*true|'
                  r'\b(?:401 unauthorized|429 too many requests)\b|"(?:isError|is_error)"\s*:\s*true',

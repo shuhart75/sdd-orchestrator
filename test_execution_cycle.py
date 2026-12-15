@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import threading
 import unittest
+from test_assignment_proof import png_fixture
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from unittest.mock import patch
@@ -69,13 +70,14 @@ class ExecutionPortfolioTests(unittest.TestCase):
                     **({} if getattr(self, 'legacy_browser_followup', False) else {'manual_check': check})}})
                 return result
             image = Path(root)/'backend/screen.png'
-            image.write_bytes(b'\x89PNG\r\n\x1a\nfixture')
+            image.write_bytes(png_fixture())
             events = [{'type': 'system', 'subtype': 'init', 'cwd': str(root), 'model': kwargs['model']}]
             for i, (name, arguments) in enumerate((('navigate', {'url': check['url']}),
                     ('snapshot', {}), ('take_screenshot', {'filename': 'backend/screen.png'}))):
                 events.extend([{'message': {'content': [{'type': 'tool_use', 'id': str(i),
                     'name': 'tool_call', 'input': {'name': 'mcp__playwright__browser_'+name, 'arguments': arguments}}]}},
-                    {'message': {'content': [{'type': 'tool_result', 'tool_use_id': str(i), 'is_error': False}]}}])
+                    {'message': {'content': [{'type': 'tool_result', 'tool_use_id': str(i), 'is_error': False,
+                    'content': 'Page URL: ' + check['url']}]}}])
             Path(result['events_path']).write_text('\n'.join(json.dumps(e) for e in events))
             return result
         def review(root, *args, **kwargs):

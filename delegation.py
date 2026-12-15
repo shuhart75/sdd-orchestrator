@@ -4,6 +4,7 @@ from collections import Counter
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -354,14 +355,41 @@ def result_for(folder, project, key, label):
     return dict(key=key, **event, text=parsed['text'])
 
 
+def nested_notices(folder, seen):
+    """Transient counters only. They never advance a durable event cursor."""
+    for path in folder.glob('*/exec-observations.json'):
+        name = path.parent.name
+        if not re.fullmatch(r'[a-f0-9]{32}|session-[A-Za-z0-9_-]+', name):
+            continue
+        try:
+            if path.parent.is_symlink() or path.is_symlink() or path.stat().st_size > 8_000_000:
+                continue
+            stamp = path.stat().st_mtime_ns
+            if seen.get(name) == stamp:
+                continue
+            summary = read_json(path)['summary']
+            counts = {k: summary[k] for k in ('parents', 'observed', 'errors')}
+            if not all(type(v) is int and v >= 0 for v in counts.values()):
+                continue
+            seen[name] = stamp
+            yield dict(**counts, gaps=len(summary['gaps']), details=name + '/' + path.name)
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            continue
+
+
 def watch(folder, project, key, after, *, brief=False):
     if brief and load_run(folder, project, key)[0]['version'] == 1:
         raise ValueError('Краткий итог доступен только для delegate plan.')
     last = time.monotonic()
+    seen, next_poll = {}, 0
     while True:
         state = snapshot(folder, project, key)
         if not 0 <= after <= len(state['events']):
             raise ValueError('Неверный номер последнего полученного события.')
+        if time.monotonic() >= next_poll or state['status'] not in ('queued', 'running'):
+            for notice in nested_notices(folder, seen):
+                emit(dict(key=key, status='exec_observed', **notice))
+            next_poll = time.monotonic() + 2
         for event in state['events'][after:]:
             notice = dict(key=key, seq=event['seq'], task=event['task'], status=event['status'])
             if 'role' in event:

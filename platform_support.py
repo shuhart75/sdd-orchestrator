@@ -188,7 +188,11 @@ def launch_process(argv, **kwargs):
         argv = [sys.executable, str(Path(__file__).with_name('web_process_scope.py')),
                 '--gate', scope, json.dumps(argv)]
     if not WINDOWS:
-        process = subprocess.Popen(argv, **kwargs, **launch_kwargs())
+        try:
+            process = subprocess.Popen(argv, **kwargs, **launch_kwargs())
+        except (FileNotFoundError, PermissionError) as exc:
+            exc.before_exec = True
+            raise
         if scope:
             from web_process_scope import register
             try:

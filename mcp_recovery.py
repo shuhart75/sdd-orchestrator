@@ -6,6 +6,7 @@ import re
 
 from controller import digest
 from managed_reads import checked
+from read_original import preserve
 from mcp_control import GUIDANCE
 from read_contract import InvalidEvidence, decode, sha
 from transport import parse_events
@@ -39,7 +40,8 @@ def unfinished(folder):
         if not re.fullmatch('[0-9a-f]{32}', directory.name) or directory.is_symlink():
             continue
         prompt, stream = directory / 'prompt.txt', directory / 'stdout.jsonl'
-        if (not directory.is_dir() or (directory / 'response').exists()
+        if (not directory.is_dir() or ((directory / 'response').exists()
+                and not (directory / 'original.json').is_file())
                 or prompt.is_symlink() or stream.is_symlink() or not stream.is_file()
                 or not prompt.is_file() or prompt.stat().st_size > 65536):
             continue
@@ -91,11 +93,9 @@ def offer(log, call_id, preview, validate, unpack, limit):
         raw = from_cache(call_id, preview, limit)
     if raw is None:
         return None
+    preserve(archive, raw)
     text = unpack(raw)
     value = validate(text)
-    if not archive.exists():
-        with archive.open('xb') as out:
-            out.write(raw)
     summary = dict(bytes=len(raw), sha256=sha(raw), call_id_matches=True, stream_fragment_matches=True)
     if isinstance(value, list):
         summary['rows'] = len(value)
