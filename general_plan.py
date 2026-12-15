@@ -1,6 +1,7 @@
 """Durable plans for assignments executed in the user's project folder."""
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from functools import partial
+import hashlib
 import json
 import re
 import time
@@ -71,7 +72,7 @@ STEP_DECISION = """Разбери вопрос текущего шага. Сна
 Если вопрос требует согласия или выбора пользователя, этот исход недопустим."""
 RECONCILE = """Предыдущая попытка записи могла выполниться частично. Проверь фактическое состояние
 только чтением. Верни {"result":"доказанный готовый результат"}, {"retry":"что именно осталось безопасно
-выполнить, на основании какой проверки"} или {"question":"что нельзя установить и какое решение требуется"}.
+выполнить, на основании какой проверки"} только при launch_failed_before_start=true или {"question":"что нельзя установить и какое решение требуется"}.
 Если результат зависит от внешнего события, верни {"wait":"что ожидается и как проверить"}.
 Верни ровно один из этих исходов одним JSON-объектом."""
 EXTERNAL = """Только чтением проверь внешнее условие из step.wait и относится ли оно к текущему шагу.
@@ -184,6 +185,10 @@ def validate_plan(value, operations=()):
                     or not tool_evidence.valid_requirements(step['required_tools'])):
                 raise ValueError('Укажите упорядоченный список точных имён обязательных MCP-вызовов одного шага.')
             entry['required_tools'] = step['required_tools']
+        if tool_evidence.requirements(entry):
+            entry['required_tools'] = tool_evidence.requirements(entry)
+            if not tool_evidence.valid_requirements(entry['required_tools']):
+                raise ValueError('Разделите длинную последовательность вызовов на шаги.')
         if entry['id'] in parents:
             entry['parent_step'] = parents[entry['id']]
         if entry['id'] in groups:
@@ -208,11 +213,12 @@ class PermissionDenied(ValueError):
 
 
 class GeneralPlan:
-    def __init__(self, ui, session, cancel, binding, *, checks=None):
+    def __init__(self, ui, session, cancel, binding, *, checks=None, brief=None):
         self.ui, self.session, self.cancel = ui, session, cancel
         self.path = ui.folder/'general-plan.json'
         self.project_lock = ui.folder.parent/('general-write-' + binding['project'] + '.lock')
         self.checks = checks
+        self.brief = brief or {}
         self.reused_answers = set()
         self.resuming = self.path.exists()
         self.restore_audits = self.resuming
@@ -411,23 +417,43 @@ class GeneralPlan:
         return data
 
     def tool_report(self, step):
-        return tool_evidence.for_step(self.path.parent, step, general_evidence.step_binding(step))
+        urls = tool_evidence.targets(self.brief) if tool_evidence.explicit_navigation(self.brief) else []
+        return tool_evidence.for_step(self.path.parent, step, general_evidence.step_binding(step),
+                                      urls if len(urls) == 1 else ())
 
     def tool_reports(self, steps):
-        reports = {}
-        remaining = FOCUSED_CONTEXT_LIMIT
+        reports, details = {}, []
         for step in steps:
             report = self.tool_report(step)
             if report:
-                size = len(json.dumps(report, ensure_ascii=False))
-                if size > remaining:
-                    break
-                remaining -= size
-                reports[step['id']] = report
+                compact = dict(report, actions=[], omitted_actions=report['omitted_actions'] + len(report['actions']))
+                reports[step['id']] = compact
+                cost = len(json.dumps(report, ensure_ascii=False)) - len(json.dumps(compact, ensure_ascii=False))
+                details.append((cost, step['id'], report))
+            elif tool_evidence.requirements(step):
+                reports[step['id']] = dict(actions=[], missing_required_tools=tool_evidence.requirements(step))
+        remaining = FOCUSED_CONTEXT_LIMIT - len(json.dumps(reports, ensure_ascii=False))
+        for cost, key, report in sorted(details, key=lambda item: item[0]):
+            if cost <= remaining:
+                reports[key] = report
+                remaining -= cost
         return reports
 
+    def require_sources(self):
+        pages = []
+        for step in self.state['steps']:
+            self.require_tools(step)
+            if tool_evidence.NAV in tool_evidence.requirements(step):
+                report = self.tool_report(step)
+                pages.extend(item.get('page_url') for item in report['actions']
+                             if item['tool'] == tool_evidence.NAV and item['status'] == 'completed')
+        if tool_evidence.explicit_navigation(self.brief):
+            for url in tool_evidence.targets(self.brief):
+                if not any(tool_evidence.same_page(url, page) for page in pages):
+                    raise ValueError('Нет подтверждения открытия запрошенной страницы.')
+
     def require_tools(self, step):
-        required = step.get('required_tools')
+        required = tool_evidence.requirements(step)
         if required:
             report = self.tool_report(step)
             missing = report['missing_required_tools'] if report else required
@@ -627,6 +653,17 @@ class GeneralPlan:
                 step.pop('decision', None)
         self.persist()
 
+    def unstarted(self, step):
+        attempt = next((a for a in reversed(step.get('attempts', [])) if a['phase'] == 'write'), {})
+        session = attempt.get('session', '')
+        if (step.get('mode') != 'write' or attempt.get('launch_failed_before_start') is not True
+                or attempt.get('step_binding') != general_evidence.step_binding(step)
+                or not re.fullmatch('execution-[a-f0-9]{32}', session)):
+            return False
+        path = self.path.parent/'sessions'/session/'stdout.jsonl'
+        return (path.is_file() and not any(p.is_symlink() for p in (path, path.parent, path.parent.parent))
+                and path.stat().st_size == 0 and attempt.get('events_sha256') == hashlib.sha256(b'').hexdigest())
+
     def accept_output(self, step, output):
         if set(output) == {'operation', 'arguments'}:
             if (step['mode'] != 'read' or step['status'] != 'running'
@@ -661,6 +698,8 @@ class GeneralPlan:
                 raise ValueError('Повтор записи требует однозначного результата сверки предыдущей попытки.')
             if step.get('write_retry'):
                 raise ValueError('Повтор записи уже разрешался после сверки. Нужен фактический результат операции.')
+            if not self.unstarted(step):
+                raise ValueError('Не доказано, что запись не началась. Нужна сверка результата.')
             step['write_retry'] = True
         if action == 'result':
             self.require_tools(step)
@@ -1011,6 +1050,10 @@ class GeneralPlan:
             if step.get('operation'):
                 self.registered_step(step)
                 return
+            if step.get('write_retry') and not self.unstarted(step):
+                step['status'] = 'reconcile'
+                self.persist()
+                return
             step.update(status='running', updated_at=time.time())
             self.persist()
             self.complete_step(step, 'write',
@@ -1058,8 +1101,6 @@ class GeneralPlan:
                     break
                 phase = step.pop('resume_phase', None)
                 step.get('recovery', {}).pop(phase, None)
-                if phase == 'reconcile':
-                    step.pop('write_retry', None)
                 if step.get('operation'):
                     step['status'] = 'pending'
                 elif phase in ('review', 'reconcile', 'external'):
@@ -1114,6 +1155,8 @@ class GeneralPlan:
         reason = verdict.get('correction')
         if not string(reason) or reason in step.get('corrections', []):
             raise ValueError('Аудитор не подтвердил исправление: ' + str(reason))
+        if len(step.get('corrections', [])) >= 3:
+            raise ValueError('Исчерпан лимит доработок шага. Последнее замечание: ' + reason)
         step.setdefault('corrections', []).append(reason)
         self.invalidate(step['id'],reason)
 
@@ -1154,6 +1197,7 @@ class GeneralPlan:
         if correction:
             instruction += '\nУточнение для восстановления итоговой проверки. ' + correction
         try:
+            self.require_sources()
             reports = self.tool_reports(self.state['steps'])
             if reports:
                 context['tool_reports'] = reports
@@ -1171,6 +1215,7 @@ class GeneralPlan:
                 self.record_attempt(audit, 'review', raw.receipt)
             verdict = self.decode(raw)
             if set(verdict) == {'result'} and string(verdict['result']):
+                self.require_sources()
                 return verdict['result']
             step = next((s for s in self.state['steps'] if s['id'] == verdict.get('step')), None)
             if step is None or set(verdict) != {'step', 'correction'}:

@@ -483,6 +483,7 @@ def run_session(cli: list[str], cwd: Path, prompt: str, log_dir: Path,
     events_path = log_dir / "stdout.jsonl"
     argv = list(cli) + ["--output-format", "stream-json", "--approval-mode", approval_mode,
                         "--prompt", "Read the complete task from stdin and execute it."]
+    before_exec = False
     timed_out, cancelled, process, launch_error = False, False, None, None
     cleanup = None
     idle_timeout = False
@@ -520,6 +521,7 @@ def run_session(cli: list[str], cwd: Path, prompt: str, log_dir: Path,
                         break
                     time.sleep(0.05)
             except OSError as exc:
+                before_exec = process is None and getattr(exc, "before_exec", False)
                 launch_error = f"Cannot start CLI: {type(exc).__name__}"
             finally:
                 if process is not None:
@@ -542,6 +544,8 @@ def run_session(cli: list[str], cwd: Path, prompt: str, log_dir: Path,
         cleanup['trigger'] = (result.get('cancellation_reason') if cancelled else
                               'idle-timeout' if idle_timeout else 'timeout' if timed_out else 'session-exit')
         result['errors'].append('Process group preserved: service cleanup requires inspection')
+    if before_exec:
+        result["launch_failed_before_start"] = True
     if launch_error:
         result["errors"].append(launch_error)
     if timed_out:

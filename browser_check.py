@@ -3,6 +3,7 @@
 import argparse
 from datetime import datetime, timezone
 import hashlib
+from browser_proof import png_valid
 import json
 import os
 import re
@@ -47,7 +48,7 @@ def evidence(result, screenshot):
     completed = {r['tool_use_id'] for r in result.get('tool_results', [])
                  if r.get('is_error') is False and r.get('has_content')}
     names = [name for key, name in calls.items() if key in completed]
-    png = screenshot.is_file() and not screenshot.is_symlink() and screenshot.read_bytes()[:8] == b'\x89PNG\r\n\x1a\n'
+    png = png_valid(screenshot)
     observed = {verb: ('mcp__playwright__browser_' + verb) in names
                 for verb in ('navigate', 'snapshot', 'take_screenshot', 'close')}
     return {'status': 'verified' if result.get('ok') and png and all(observed.values()) else 'needs-inspection',

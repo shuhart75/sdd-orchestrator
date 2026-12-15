@@ -3,6 +3,7 @@ import hashlib
 import json
 import re
 
+from browser_proof import page_url, same_page
 from prior_context import redact
 from transport import _text
 
@@ -13,10 +14,34 @@ MAX_VISIBLE_CALLS = 16
 MAX_RESULT_CHARS = 1_200
 
 
+NAV = 'mcp__playwright__browser_navigate'
+SNAP = 'mcp__playwright__browser_snapshot'
+
+
+def targets(value):
+    text = ' '.join(value.get(key) or '' for key in ('title', 'description', 'check'))
+    return list(dict.fromkeys(url.rstrip('.,)') for url in re.findall(r'https?://[^\s"<>«»]+', text)))
+
+
+def explicit_navigation(value):
+    text = ' '.join(value.get(key) or '' for key in ('title', 'description', 'check')).lower()
+    return ('playwright' in text and re.search(r'\b(?:открой|открыть|open|navigate)\b', text)
+            and not re.search(r"\b(?:не|never|not|don't|как|how to)\s+(?:откр|open|navigate)", text))
+
+
+def requirements(step):
+    required = list(step.get('required_tools', []))
+    if not step.get('operation') and explicit_navigation(step):
+        if NAV not in required:
+            required.insert(0, NAV)
+        if SNAP not in required[required.index(NAV)+1:]:
+            required.append(SNAP)
+    return required
+
+
 def valid_requirements(names):
     return (isinstance(names, list) and 1 <= len(names) <= 12
-            and all(isinstance(name, str) and MCP_NAME.fullmatch(name) for name in names)
-            and len(set(names)) == len(names))
+            and all(isinstance(name, str) and MCP_NAME.fullmatch(name) for name in names))
 
 
 def call_details(part):
@@ -59,7 +84,7 @@ def read_journal(path, expected_digest):
                 position += 1
                 if part.get('type') == 'tool_use' and isinstance(part.get('id'), str):
                     key = part['id']
-                    if key in calls:
+                    if not key.strip() or key in calls:
                         ambiguous.add(key)
                     details = call_details(part)
                     calls[key] = {**details, 'call_position': position} if details else None
@@ -72,6 +97,10 @@ def read_journal(path, expected_digest):
                         continue
                     error = part.get('is_error')
                     excerpt = redact(_text(part.get('content')))[0][:MAX_RESULT_CHARS]
+                    if calls[key]['tool'].startswith('mcp__playwright__browser_'):
+                        actual = page_url(part.get('content'))
+                        if actual:
+                            calls[key]['page_url'] = redact(actual)[0]
                     returns[key] = {'line': number, 'result_position': position, 'status': 'failed' if error is True else
                                     'completed' if error is False and excerpt.strip() else 'unknown',
                                     'result': excerpt}
@@ -90,21 +119,37 @@ def read_journal(path, expected_digest):
     return records
 
 
-def coverage(required, actions):
+def coverage(required, actions, urls=()):
     remaining = iter(required)
     wanted = next(remaining, None)
     previous = 0
     matched = []
+    current = None
+    index = 0
     for item in actions:
+        if item['tool'] == NAV:
+            current = None
+            requested = item.get('requested_url')
+            if (item['status'] != 'completed' or not same_page(requested, item.get('page_url'))
+                    or (urls and not same_page(requested, urls[index % len(urls)]))):
+                continue
+            current = requested
+        elif item['tool'].startswith('mcp__playwright__browser_') and NAV in required:
+            if item['tool'].endswith('__browser_close') or (item.get('page_url')
+                    and not same_page(current, item['page_url'])):
+                current = None
+            if not current:
+                continue
         if (wanted and item['status'] == 'completed' and item['tool'] == wanted
                 and item['call_position'] > previous):
+            index += int(wanted == NAV)
             matched.append(item)
             wanted = next(remaining, None)
             previous = item['result_position']
     return matched, [wanted, *remaining] if wanted else []
 
 
-def for_step(folder, step, binding):
+def for_step(folder, step, binding, urls=()):
     phase = step.get('mode')
     attempt = next((item for item in reversed(step.get('attempts', []))
                     if item.get('phase') == phase), None)
@@ -124,8 +169,8 @@ def for_step(folder, step, binding):
     records = read_journal(path, expected)
     if not records:
         return None
-    required = step.get('required_tools', [])
-    matched, missing = coverage(required, records)
+    required = requirements(step)
+    matched, missing = coverage(required, records, urls or targets(step))
     matched_ids = {item['call'] for item in matched}
     other = [item for item in records if item['call'] not in matched_ids]
     visible = matched + other[-(MAX_VISIBLE_CALLS - len(matched)):]

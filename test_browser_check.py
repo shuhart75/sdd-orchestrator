@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from test_assignment_proof import png_fixture
 from browser_check import evidence, BROWSER_TOOLS
 
 
@@ -20,7 +21,7 @@ class BrowserCheckTests(unittest.TestCase):
                                         'has_content': True} for i in range(4)]}
             png = root/'stand.png'
             self.assertEqual(evidence(result, png)['status'], 'needs-inspection')
-            png.write_bytes(b'\x89PNG\r\n\x1a\n' + b'fixture')
+            png.write_bytes(png_fixture())
             self.assertEqual(evidence(result, png)['status'], 'verified')
             result['tool_results'][0]['is_error'] = True
             self.assertEqual(evidence(result, png)['status'], 'needs-inspection')

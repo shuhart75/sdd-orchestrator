@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from test_assignment_proof import png_fixture
 from unittest.mock import Mock, patch
 
 import browser_workflow as browser
@@ -111,19 +112,26 @@ class BrowserWorkflowTests(unittest.TestCase):
         work = self.root/'work'
         work.mkdir()
         png = work/'screen.png'
-        png.write_bytes(b'\x89PNG\r\n\x1a\nfixture')
+        png.write_bytes(png_fixture())
         events = [{'type': 'system', 'subtype': 'init', 'cwd': str(work)}]
         for i, (name, args) in enumerate((('navigate', {'url': CHECK['url']}), ('snapshot', {}),
                                         ('take_screenshot', {'filename': 'screen.png'}))):
             events += [{'message': {'content': [{'type': 'tool_use', 'id': str(i), 'name': 'tool_call',
                 'input': {'name': 'mcp__playwright__browser_'+name, 'arguments': args}}]}},
-                {'message': {'content': [{'type': 'tool_result', 'tool_use_id': str(i), 'is_error': False}]}}]
+                {'message': {'content': [{'type': 'tool_result', 'tool_use_id': str(i), 'is_error': False,
+                    'content': 'Page URL: ' + CHECK['url']}]}}]
         path = self.root/'stdout.jsonl'
         def write():
             path.write_text('\n'.join(json.dumps(e) for e in events))
             return {'evidence_files': {str(path): hashlib.sha256(path.read_bytes()).hexdigest()}}
         value = write()
         self.assertEqual(browser.captures(work, value)[0]['screenshot'], 'screen.png')
+        png.write_bytes(png_fixture()[:8])
+        self.assertEqual(browser.captures(work, value), [])
+        png.write_bytes(png_fixture())
+        events[-1]['message']['content'][0]['content'] = 'Page URL: https://example.invalid/login'
+        self.assertEqual(browser.captures(work, write()), [])
+        events[-1]['message']['content'][0]['content'] = 'Page URL: ' + CHECK['url']
         events[-1]['message']['content'][0]['is_error'] = True
         self.assertEqual(browser.captures(work, write()), [])
         events[-1]['message']['content'][0]['is_error'] = False

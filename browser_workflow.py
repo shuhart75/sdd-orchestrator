@@ -1,6 +1,7 @@
 """Delegate reproducible UI checks to execution, retaining independent acceptance."""
 from contextlib import contextmanager
 import hashlib
+from browser_proof import page_url, same_page, png_valid
 import json
 from pathlib import Path
 import re
@@ -329,7 +330,12 @@ def capture_progress(work, value):
                     if tool == 'mcp__playwright__browser_navigate':
                         url, snapshot = args.get('url'), False
                     if tool == 'mcp__playwright__browser_snapshot':
-                        snapshot = True
+                        snapshot = bool(url)
+                    actual = page_url(item.get('content'))
+                    if (actual or tool == 'mcp__playwright__browser_navigate') and not same_page(actual, url):
+                        reject(path, 'actual page missing or changed', call)
+                        url, snapshot = None, False
+                        continue
                     if tool == 'mcp__playwright__browser_close':
                         url, snapshot = None, False
                     if tool != 'mcp__playwright__browser_take_screenshot':
@@ -345,10 +351,9 @@ def capture_progress(work, value):
                     if image.is_symlink() or not image.resolve().is_relative_to(work) or not image.is_file():
                         reject(path, 'screenshot missing, symlink or outside candidate', call)
                         continue
-                    with image.open('rb') as source:
-                        if source.read(8) != b'\x89PNG\r\n\x1a\n':
-                            reject(path, 'screenshot is not PNG', call)
-                            continue
+                    if not png_valid(image):
+                        reject(path, 'invalid or incomplete browser PNG', call)
+                        continue
                     found.append({'url': url, 'screenshot': image.resolve().relative_to(work).as_posix(),
                                    'sha256': hashlib.sha256(image.read_bytes()).hexdigest(), 'session_sha256': expected})
         if len(actions) == action_count:

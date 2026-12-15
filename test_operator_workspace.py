@@ -997,13 +997,12 @@ class ProjectWorkspaceTests(unittest.TestCase):
                 self.assertEqual(approval_mode, 'auto-edit')
                 self.assertIn('начни с самого запрошенного действия', prompt)
                 self.assertIn('при конкретном сбое вызова', prompt)
-                prepared = read(settings)
-                self.assertEqual(prepared['mcpServers'], initial['mcpServers'])
-                self.assertEqual(prepared['permissions'], {
-                    **initial['permissions'],
-                    'allow': ['Read', 'mcp__playwright__browser_navigate', 'mcp__playwright__browser_snapshot'],
-                })
-                response = {'result':'Страница открыта в видимом окне.'}
+                from test_assignment_proof import journal, NAV, SNAP
+                from transport import parse_events
+                self.assertEqual(settings.read_bytes(), original)
+                events = log/'stdout.jsonl'
+                journal(events, [(NAV, url, url), (SNAP, '', url)])
+                return dict(parse_events(events), returncode=0)
             elif 'Проверь критерий шага' in prompt:
                 response = {'accepted':True}
             else:
@@ -1015,7 +1014,9 @@ class ProjectWorkspaceTests(unittest.TestCase):
                 'general_assignment.run_session', side_effect=session):
             self.assertEqual(perform(folder), 0, read(folder/'state.json'))
         self.assertEqual(roles, ['planning', 'execution', 'review', 'review'])
-        self.assertEqual(settings.with_name('settings.json.before-sdd-runner').read_bytes(), original)
+        self.assertEqual(settings.read_bytes(), original)
+        self.assertFalse(settings.with_name('settings.json.before-sdd-runner').exists())
+
 
     def test_saved_tool_outcomes_are_checked_independently_after_resume(self):
         from controller import Interrupted

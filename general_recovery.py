@@ -33,6 +33,8 @@ def receipt(role, log, result):
     events = log/'stdout.jsonl'
     if events.is_file() and not events.is_symlink():
         evidence['events_sha256'] = digest(events)
+        if result.get('launch_failed_before_start') is True and not events.stat().st_size:
+            evidence['launch_failed_before_start'] = True
         if role == 'execution':
             from general_evidence import capture_command_reports
             report = capture_command_reports(log)

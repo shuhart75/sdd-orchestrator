@@ -1,7 +1,6 @@
 """Headless assignments in the operator's chosen folder."""
 import json
 from pathlib import Path
-import re
 import uuid
 import threading
 import time
@@ -12,18 +11,12 @@ from general_plan import STEP_DECISION, GeneralPlan, PermissionDenied
 import general_recovery
 import general_workflows
 import read_resolution
-from policy import prepare_browser_navigation
 from project_checks import ProjectChecks
 from project_procedure import run_if_selected
 from transport import missing_read_paths_only, plan_shell_refusal, planning_search_timeout_only, run_session
 
 
 ROLES = ('planning', 'execution', 'research', 'decision', 'review')
-PLAYWRIGHT_REQUEST = re.compile(
-    r'\b(?:через|с помощью|используя|using|with)\s+(?:mcp\s+)?playwright\b',
-    re.IGNORECASE)
-
-
 PLAN_READ_RECOVERY = (
     'GigaCode заблокировал вызов shell в режиме планирования. '
     'В этой попытке используй только доступные файловые инструменты чтения и поиска. '
@@ -122,7 +115,7 @@ def run(ui, brief, binding, *, check_registry=None):
             with path.open(encoding='utf-8-sig', errors='replace') as stream:
                 rules[name] = stream.read(16000)
     context = dict(assignment=brief, project_instructions=rules)
-    browser_requested = any(PLAYWRIGHT_REQUEST.search(brief.get(key) or '') for key in ('title', 'description'))
+
     if binding.get('parent'):
         from operator_actions import ID
         parent = binding['parent']
@@ -196,14 +189,6 @@ def run(ui, brief, binding, *, check_registry=None):
         result = {}
         outcome = 'failed'
         try:
-            if role == 'execution' and mode == 'auto-edit' and browser_requested:
-                # write_step holds the project lock while preparing and using this profile.
-                try:
-                    permissions = prepare_browser_navigation(cwd)
-                except (ValueError, OSError) as exc:
-                    raise Blocked('Не удалось подготовить разрешения Playwright для проекта: ' + str(exc)) from exc
-                if permissions['added']:
-                    ui.notify('Для исполнения добавлены разрешения Playwright на открытие страницы и чтение снимка.')
             result = run_session([cli], cwd, prompt, log, approval_mode=mode, stop_event=cancel,
                                  activity_callback=progress, idle_timeout_seconds=300)
             if cancel.is_set():
@@ -241,7 +226,7 @@ def run(ui, brief, binding, *, check_registry=None):
                         'errors': result.get('errors', []), 'permission_denials': result.get('permission_denials', [])})
 
 
-    plan = GeneralPlan(ui, session, cancel, binding, checks=ProjectChecks(check_registry, cwd))
+    plan = GeneralPlan(ui, session, cancel, binding, checks=ProjectChecks(check_registry, cwd), brief=brief)
     proposal = general_workflows.repository_sync(cwd, brief)
     if proposal:
         plan.use_registered_plan(proposal)
