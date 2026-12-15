@@ -75,10 +75,7 @@ def report_for(folder, project, key, *, brief=False):
         if errors:
             brief_report['read_errors'] = errors
     if task.reviewed():
-        summary = task.verdict['summary'].encode()
-        brief_report['summary'] = summary[:1200].decode(errors='ignore')
-        if len(summary) > 1200:
-            brief_report['summary_truncated'] = True
+        brief_report['summary'] = task.verdict['summary']
     if task.stop:
         brief_report['stop'] = task.stop.encode()[:600].decode(errors='ignore')
     verified = time.monotonic()

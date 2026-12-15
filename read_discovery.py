@@ -68,8 +68,10 @@ def request_for(project, key, goal, scopes, tools, jobs, timeout, profile, advic
                 profile=profile, advice=advice)
 
 
-def capture(stream, expected):
+def tool_response(stream, expected, *, allow_lookup=False):
     """Match one root call and its original result. Never trust the model's transcription."""
+    lookup = None
+    lookup_id = None
     call_id = None
     body = None
     for raw in stream.read_bytes().splitlines():
@@ -84,6 +86,12 @@ def capture(stream, expected):
             require(event.get('parent_tool_use_id') is None)
             if item['type'] == 'tool_use':
                 name, args = item.get('name'), item.get('input')
+                if (allow_lookup and name == 'tool_search' and not lookup_id and not lookup
+                        and not call_id and args == {'query': 'select:' + expected['name']}):
+                    lookup = item.get('id')
+                    require(isinstance(lookup, str) and lookup)
+                    continue
+                require(not lookup and item.get('id') != lookup_id)
                 if name == 'tool_call' and isinstance(args, dict):
                     name, args = args.get('name'), args.get('arguments')
                 require(call_id is None and name == expected['name']
@@ -92,6 +100,10 @@ def capture(stream, expected):
                         == json.dumps(expected['arguments'], sort_keys=True, allow_nan=False))
                 call_id = item['id']
             else:
+                if lookup and item.get('tool_use_id') == lookup:
+                    require(item.get('is_error', False) is False)
+                    lookup_id, lookup = lookup, None
+                    continue
                 require(call_id and body is None and item.get('tool_use_id') == call_id
                         and item.get('is_error', False) is False)
                 body = item.get('content')
@@ -100,6 +112,12 @@ def capture(stream, expected):
                                          and isinstance(v.get('text'), str) for v in body))
                     body = '\n'.join(v['text'] for v in body)
                 require(isinstance(body, str) and body.strip())
+    require(body and call_id and not lookup)
+    return call_id, body
+
+
+def capture(stream, expected):
+    call_id, body = tool_response(stream, expected)
     require(body and len(body.encode()) <= MAX_BYTES and '\0' not in body)
     if re.search(r'<persisted-output>|output was too large|has_next[\x22\x27]*\s*:\s*true|'
                  r'\b(?:401 unauthorized|429 too many requests)\b|"(?:isError|is_error)"\s*:\s*true',
