@@ -12,26 +12,27 @@ from read_contract import (INSTRUCTIONS, RULES, MAX_BYTES, InvalidEvidence, desc
 from read_discovery import capture
 
 
-PREPARE_START = (
+PLAN_PARTS = (
     'Ты контролёр поручения. Организуй исследование и проверку цели по мере поступления фактов. '
     'catalog содержит только имена доступных текстов и размеры в байтах. Учитывай truncated. '
     'Начинай с правил проекта и первичных источников. Назначай независимые работы параллельно. '
     'Верни одно решение. Добавить части с новыми ID (всего до 32, источники суммарно до 128 КиБ): '
     '{"jobs":2,"add":[{"id":"A","goal":"что выяснить","check":"критерий","sources":["путь"]}],'
     '"next":"first"}. jobs от 1 до max_jobs. next=first для уточнения после первого результата, '
-    'all для уточнения после всех, review для перехода к проверке после всех. '
+)
+PART_RULES = (
     'ID из латинских букв, цифр, дефисов и подчёркиваний, до 48 символов, начинай с буквы. '
     'Для сопоставления назначь обе стороны одному исполнителю. '
     'Для цитирования полученного ответа MCP в другой части используй путь @mcp/ID. '
 )
+PREPARE_START = PLAN_PARTS + 'all для уточнения после всех, review для перехода к проверке после всех. ' + PART_RULES
 PREPARE_MCP = (
     'Для чтения через MCP вместо sources укажи "mcp":{"name":"точное имя из mcp_reads",'
     '"arguments":{}}. Только одно чтение на часть в границах цели после обязательных проверок '
     'проекта. Не выдумывай права, ключи и параметры. Не повторяй полученные чтения. '
 )
-PREPARE_RETRY = (
-    'Если есть pending, можно дождаться их через {"wait":true}. '
-    'Когда pending и problems пусты, для готовых результатов верни {"review":true}. '
+WAIT = 'Если есть pending, можно дождаться их через {"wait":true}. '
+RETRY_RULES = (
     'Используй retry только для ID из retry_options. Верни {"retry":{"A":"как устранить проблему"}}. '
     'Для ID из retry_options с замечанием в findings можно добавить доступные источники '
     'к той же части даже после технического сбоя: '
@@ -39,6 +40,7 @@ PREPARE_RETRY = (
     'Добавление новых частей через add оставляет замечания к исходным частям открытыми. '
     'Повтор после технического сбоя и доработка по ревью имеют отдельные лимиты. '
 )
+PREPARE_RETRY = WAIT + 'Когда pending и problems пусты, для готовых результатов верни {"review":true}. ' + RETRY_RULES
 PREPARE_FALLBACK = (
     'Если MCP отклонил чтение, при наличии равноценного локального первоисточника верни '
     '{"fallback":{"A":["путь"]}}. Критерий остаётся прежним. Повторять отказ в правах нельзя. '
@@ -403,7 +405,8 @@ class Supervisor(managed_reads.Runner):
                         active[self.dispatch(pool, name)] = name
                     control = False
                 if control and not blocked:
-                    if decisions >= 32:
+                    if (decisions >= self.task.request.get('max_steps', 32)
+                            or getattr(self.task, 'steps', 0) >= self.task.request.get('max_steps', 32)):
                         blocked = 'decision_limit'
                     elif not self.phase('prepare', ['controller']):
                         blocked = self.state.get('reason', 'controller_error')

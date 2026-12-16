@@ -86,6 +86,7 @@ class Task:
         self.verdict = None
         self.stop = None
         self.sessions = set()
+        self.restore_inputs()
         for event in state['events']:
             if event['status'] in ('failed', 'cancelled'):
                 self.failure(event)
@@ -95,6 +96,9 @@ class Task:
             require(result == event['status'])
         if state['status'] == 'finished' and not self.reviewed():
             raise InvalidEvidence('Итоговая проверка не подтверждена.')
+
+    def restore_inputs(self):
+        """Optional immutable starting material, loaded before replaying any decisions."""
 
     def packet(self, role, label):
         data = dict(goal=self.request['goal'], binding=self.state['binding'], role=role, task=label)
@@ -252,8 +256,10 @@ class Runner:
             try:
                 value = self.task.evidence(event)
                 event['status'] = self.task.apply(event, value)
-            except InvalidEvidence:
+            except InvalidEvidence as exc:
                 event.update(status='failed', reason='evidence_changed')
+                if self.task.request['version'] == 5 and re.fullmatch('[a-z_]{2,60}', str(exc)):
+                    event['detail'] = str(exc)
             except DecisionRejected as exc:
                 event.update(status='failed', reason=str(exc))
             except ResponseError as exc:

@@ -207,7 +207,7 @@ def material(log, label, item, event, key, raw, parent=None):
     return dict(data, receipt=stamp, raw_sha256=sha(raw), parent=parent)
 
 
-def inspect(log, plan, binding, decision, event):
+def inspect(log, plan, binding, decision, event, *, observations=None):
     replay = 'seq' in event
     stream = checked(log/'stdout.jsonl')
     reply = parse_events(stream)
@@ -224,7 +224,15 @@ def inspect(log, plan, binding, decision, event):
         raw = mcp_batch.original(body, key, checked(log/'direct-spill'))
         return {item['id']: material(log, item['id'], item, event, key, raw)}
     expected = list(programs(plan, binding, decision))
-    parents, results = returns(stream, expected, sid, not complete)
+    if observations is None:
+        parents, results = returns(stream, expected, sid, not complete)
+        indices = {key: n for n, key in enumerate(parents)}
+    else:
+        from loop_evidence import project
+        indexed, bodies = project(stream, expected, sid, not complete, observations)
+        parents = dict(indexed.values())
+        indices = {key: n for n, (key, _) in indexed.items()}
+        results = {key: _text(body) for key, body in bodies.items()}
     values = {item['id']: dict(problem='no_return') for group in plan['collect'] for item in group}
     details_path = checked(log/DETAILS)
     if not details_path.exists() and not replay:
@@ -247,7 +255,7 @@ def inspect(log, plan, binding, decision, event):
     check(set(details['linked']) == set(children))
     used = set()
     for index, (key, args) in enumerate(parents.items()):
-        _, token, group = expected[index]
+        _, token, group = expected[indices[key]]
         slots = {(s['name'], fingerprint(salt, s['arguments'])): s for s in group}
         observed = {}
         for child_id, child in children.items():

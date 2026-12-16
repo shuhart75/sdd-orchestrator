@@ -126,6 +126,9 @@ class Goal(headless.Goal):
             self.next = 'all'
         return result
 
+    def collect_evidence(self, log, event):
+        return exec_reads.inspect(log, self.collection, self.state['binding'], self.decision_id, event)
+
     def evidence(self, event):
         if event['role'] != 'collect':
             return super().evidence(event)
@@ -136,7 +139,7 @@ class Goal(headless.Goal):
                 or managed_reads.checked(log/'prompt.txt').read_bytes() != prompt.encode()
                 or digest(managed_reads.checked(log/'stdout.jsonl')) != event['sha256']):
             raise managed_reads.InvalidEvidence('collection_changed')
-        rows = exec_reads.inspect(log, self.collection, self.state['binding'], self.decision_id, event)
+        rows = self.collect_evidence(log, event)
         facts = {k: {field: v for field, v in row.items() if field != 'lines'} for k, row in rows.items()}
         if 'seq' in event:
             require(event['facts'] == facts)
