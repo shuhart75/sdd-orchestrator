@@ -85,6 +85,7 @@ def report_for(folder, project, key, *, brief=False):
                             uncovered=task.uncovered(), reads_planned=task.used)
     if request['version'] == 5:
         brief_report.update(steps=task.steps, uncited=task.uncited(), criteria=len(request['criteria']),
+                            drafts=len(task.drafts), revisions_by_controller=len(task.repairs),
                             observations=len(task.observations), review_rounds=len(task.reviews))
     if task.reviewed():
         brief_report['summary'] = task.verdict['summary']
@@ -195,7 +196,8 @@ def load_run(folder, project, key):
             or request['version'] not in (1, 2, 3, 4, 5) or digest(path) != state['binding']):
         raise ValueError('Нарушена привязка к сохранённому поручению.')
     if request['version'] in (2, 3, 4, 5):
-        managed_reads.validate_state(state, discovery=request['version'] in (3, 4, 5), goal=request['version'] in (4, 5))
+        managed_reads.validate_state(state, discovery=request['version'] in (3, 4, 5),
+                                     goal=request['version'] in (4, 5), loop=request['version'] == 5)
         return request, state
     if set(request['tasks']) != set(state['tasks']):
         raise ValueError('Состав заданий изменился.')

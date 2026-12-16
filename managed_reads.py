@@ -24,12 +24,14 @@ def checked(path):
     return path
 
 
-def validate_state(state, *, discovery=False, goal=False):
+def validate_state(state, *, discovery=False, goal=False, loop=False):
     roles = set(INSTRUCTIONS)
     extra = set()
     if goal:
         roles.add('collect')
         extra.update(('scheduled', 'partial'))
+    if loop:
+        extra.add('revised')
     if discovery:
         roles.update(("prepare", "fetch", "operator"))
         extra.update(("added", "waiting", "ready", "captured", "question", "answered"))
@@ -128,19 +130,26 @@ class Task:
         prompt = RULES + INSTRUCTIONS[role] + '\n' + json.dumps(payload, ensure_ascii=False)
         return prompt, {card['topic']: card['version'] for card in advice}
 
-    def evidence(self, event):
+    def expected_packet(self, event):
+        return self.packet(event['role'], event['task'])
+
+    def verified_reply(self, event):
         log = checked(self.folder / event['attempt'])
         stream = checked(log / 'stdout.jsonl')
         prompt = checked(log / 'prompt.txt').read_bytes()
         if digest(stream) != event['sha256'] or sha(prompt) != event['prompt_hash']:
             raise InvalidEvidence('Изменились материалы попытки.')
         payload = json.loads(prompt.rsplit(b'\n', 1)[-1])
-        if payload['packet'] != self.packet(event['role'], event['task']):
+        if payload['packet'] != self.expected_packet(event):
             raise InvalidEvidence('Подмена входных данных или версии кандидата.')
         reply = parse_events(stream)
         if (not reply['ok'] or not reply['session_id']
                 or sha(reply['session_id'].encode()) != event['session_hash']):
             raise InvalidEvidence('Нарушена привязка сессии.')
+        return stream, reply
+
+    def evidence(self, event):
+        stream, reply = self.verified_reply(event)
         return self.response(event, stream, reply)
 
     def response(self, event, stream, reply):
@@ -283,6 +292,8 @@ class Runner:
             prompt, advice = self.task.prompt(role, label, retry)
             intent = dict(task=label, role=role, attempt=uuid.uuid4().hex, advice=advice,
                           generation=self.state['generation'], prompt_hash=sha(prompt.encode()))
+            if role == 'prepare' and self.task.request['version'] == 5:
+                intent['draft_protocol'] = 1
             pending.append((intent, prompt))
         outstanding = dict(self.state.get('outstanding', {}))
         outstanding.update({i['attempt']: i for i, _ in pending})
