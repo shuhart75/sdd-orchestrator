@@ -24,9 +24,12 @@ def checked(path):
     return path
 
 
-def validate_state(state, *, discovery=False):
+def validate_state(state, *, discovery=False, goal=False):
     roles = set(INSTRUCTIONS)
     extra = set()
+    if goal:
+        roles.add('collect')
+        extra.update(('scheduled', 'partial'))
     if discovery:
         roles.update(("prepare", "fetch", "operator"))
         extra.update(("added", "waiting", "ready", "captured", "question", "answered"))
@@ -298,6 +301,9 @@ class Runner:
                           'evidence_changed', 'cli_missing', 'worker_error', 'cancelled'):
                 self.save(status='failed', reason=reason)
                 return False
+        if failures and role == 'collect':
+            self.save(status='paused', reason=failures[0])
+            return False
         if failures and role != 'read':
             if not retry:
                 return self.phase(role, labels, retry=self.state['events'][-1].get('detail', failures[0]))
