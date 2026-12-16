@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import re
 import time
 
 from bootstrap import app_root
@@ -52,23 +53,39 @@ def load(project, key):
     req = read(path)
     state = read(checked(folder / 'state.json'))
     require(
-        req['version'] == 1
+        req['version'] in (1, 2)
         and req['key'] == key
         and req['project'] == str(project)
         and state['binding'] == digest(path)
     )
     tasks = dict.fromkeys(req['tasks'], 'pending')
-    if req['review']:
+    if req['version'] == 1 and req['review']:
         tasks['review'] = 'pending'
     status = None
     for seq, item in enumerate(state['events'], 1):
         require(seq == item['seq'])
         if 'task' in item:
+            if req['version'] == 2 and item['status'] == 'running':
+                require(
+                    re.fullmatch(r'(control|review|read)-[1-9][0-9]*', item['task'])
+                    and item['task'] not in tasks
+                )
+                tasks[item['task']] = 'running'
             require(item['task'] in tasks)
             tasks[item['task']] = item['status']
         else:
             status = item['status']
     require(state['events'] and status == state['status'] and tasks == state['tasks'])
+    if status == 'reviewed':
+        require(req['version'] == 2 and not any(v == 'running' for v in tasks.values()))
+        delivered = [e for e in state['events'] if e['status'] == 'delivered']
+        require(
+            len(delivered) >= 2
+            and delivered[-1]['task'].startswith('review-')
+            and delivered[-2]['task'].startswith('control-')
+            and state['events'][-2] == delivered[-1]
+            and len({e['session'] for e in delivered}) == len(delivered)
+        )
     if status == 'returned':
         require(set(tasks.values()) == {'delivered'})
     return folder, req, state
@@ -161,6 +178,7 @@ def snapshot(project, key, after=0):
         for e in events[after:]
     ]
     elapsed = max(0, round((now if live else events[-1]['at']) - events[0]['at']))
+    acknowledged = not live and checked(folder / 'ack').exists()
     return {
         'key': key,
         'status': status,
@@ -171,7 +189,8 @@ def snapshot(project, key, after=0):
         'active': active if live else {},
         'events': public,
         'cancel_requested': (folder / 'cancel').exists(),
-        'needs_lead': not live,
+        'acknowledged': acknowledged,
+        'needs_lead': not live and not acknowledged,
     }
 
 
@@ -187,7 +206,7 @@ def inbox(project):
             key = read(checked(folder / 'request.json'))['key']
             require(location(project, key) == folder)
             item = snapshot(project, key)
-            if not checked(folder / 'ack').exists() or not item['needs_lead']:
+            if not item['acknowledged']:
                 item.pop('events')
                 items.append(item)
         except (KeyError, ValueError, OSError, TypeError):

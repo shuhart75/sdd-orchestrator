@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import time
@@ -10,6 +11,7 @@ from pathlib import Path
 
 from bootstrap import app_root, find_cli
 from controller import digest, save
+from lead_control import control, report, wait_report
 from lead_store import (
     attempt,
     inbox,
@@ -51,11 +53,21 @@ def start(
     use=(),
     profile='default',
     advice=(),
+    criteria=None,
 ):
+    require(not os.environ.get('SDD_LEAD_CHILD'), 'Вложенный запуск запрещён.')
     folder = location(project, key)
     profile_key(profile)
+    autonomous = criteria is not None
+    if autonomous:
+        require(
+            not tasks and criteria and all(c.strip() for c in criteria), 'Укажите критерии результата.'
+        )
     require(
-        1 <= len(tasks) <= 32 and 1 <= jobs <= 3 and 1 <= budget <= 86400 and quiet_after >= 1,
+        (autonomous or 1 <= len(tasks) <= 32)
+        and 1 <= jobs <= 3
+        and 1 <= budget <= 86400
+        and quiet_after >= 1,
         'Допустимы 1–32 задания, 1–3 места, бюджет от 1 до 86400 секунд.',
     )
     require(
@@ -80,13 +92,15 @@ def start(
         'profile': profile,
         'advice': list(advice),
     }
+    if autonomous:
+        spec.update(version=2, criteria=list(criteria))
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     with FileLock(checked(folder / 'submit.lock')):
         path = checked(folder / 'request.json')
         if path.exists():
             _, saved, _ = load(project, key)
             require(
-                all(saved[k] == v for k, v in spec.items())
+                all(saved.get(k) == v for k, v in spec.items())
                 and list(saved['tasks']) == list(spec['tasks']),
                 'Ключ уже занят другим поручением.',
             )
@@ -96,7 +110,7 @@ def start(
         spec['suggestions'] = hints(app_root(), profile, ['session', 'shell', *advice])
         save(path, spec)
         state = {'binding': digest(path), 'events': [], 'tasks': dict.fromkeys(spec['tasks'], 'pending')}
-        if review:
+        if review and not autonomous:
             state['tasks']['review'] = 'pending'
         log_event(folder, state, 'queued')
         argv = [sys.executable, str(Path(__file__).resolve()), '_worker', key, state['binding']]
@@ -140,6 +154,7 @@ def run_one(folder, project, label, prompt, stop):
             prompt,
             log,
             approval_mode='plan',
+            env={**os.environ, 'SDD_LEAD_CHILD': '1'},
             timeout_seconds=max(0.001, stop.remaining()),
             stop_event=stop,
         )
@@ -194,6 +209,9 @@ def worker(project, key, binding):
         require(state['binding'] == binding and state['status'] == 'queued')
         stop = Stop(folder, req['budget'] - max(0, time.time() - state['events'][0]['at']))
         log_event(folder, state, 'running')
+        if req['version'] == 2:
+            control(project, folder, req, state, stop, run_one, RULES)
+            return
         sessions = set()
         pending = list(req['tasks'])
         active = {}
@@ -249,7 +267,7 @@ def watch(project, key, after=0):
         for event in info.pop('events'):
             emit(dict(key=key, **event))
             after = event['seq']
-        if info['needs_lead']:
+        if info['needs_lead'] or info['acknowledged']:
             emit(info)
             return
         if time.monotonic() >= pulse:
@@ -264,12 +282,30 @@ def main():
     commands = parser.add_subparsers(dest='action', required=True)
     commands.add_parser('inbox', help='Активные и ещё не разобранные поручения проекта')
     commands.add_parser('guide', help='Инструкция для головной сессии')
-    for name in ('start', 'watch', 'status', 'result', 'brief', 'cancel', 'ack', '_worker'):
+    for name in (
+        'run',
+        'report',
+        'start',
+        'watch',
+        'status',
+        'result',
+        'brief',
+        'cancel',
+        'ack',
+        '_worker',
+    ):
         cmd = commands.add_parser(name)
         cmd.add_argument('key')
-        if name == 'start':
+        if name in ('start', 'run'):
             cmd.add_argument('--goal', required=True)
-            cmd.add_argument('--task', nargs=2, action='append', required=True, metavar=('ID', 'TEXT'))
+            if name == 'run':
+                cmd.add_argument(
+                    '--criterion', action='append', required=True, help='Повторяемый критерий готовности'
+                )
+            else:
+                cmd.add_argument(
+                    '--task', nargs=2, action='append', required=True, metavar=('ID', 'TEXT')
+                )
             cmd.add_argument('--use', nargs=2, action='append', default=[], metavar=('KEY', 'ID'))
             cmd.add_argument('--review', help='Поручение для отдельной проверки ответов')
             cmd.add_argument('--profile', default='default')
@@ -277,6 +313,8 @@ def main():
             cmd.add_argument('--jobs', type=int, default=2)
             cmd.add_argument('--budget', type=int, default=14400, help='Общий срок группы в секундах')
             cmd.add_argument('--quiet-after', type=int, default=300, help='Порог тишины для наблюдения')
+            cmd.add_argument('--follow', action='store_true')
+        if name == 'report':
             cmd.add_argument('--follow', action='store_true')
         if name in ('watch', 'status', 'ack'):
             cmd.add_argument('--after', type=int, default=0, required=name == 'ack')
@@ -298,12 +336,15 @@ def main():
     key = args.key
     if args.action == '_worker':
         worker(project, key, args.binding)
-    elif args.action == 'start':
+    elif args.action == 'report':
+        emit(wait_report(project, key) if args.follow else report(project, key))
+    elif args.action in ('start', 'run'):
         start(
             project,
             key,
             args.goal,
-            args.task,
+            getattr(args, 'task', ()),
+            criteria=getattr(args, 'criterion', None),
             jobs=args.jobs,
             budget=args.budget,
             quiet_after=args.quiet_after,
@@ -312,7 +353,9 @@ def main():
             profile=args.profile,
             advice=args.advice,
         )
-        if args.follow:
+        if args.follow and args.action == 'run':
+            emit(wait_report(project, key))
+        elif args.follow:
             watch(project, key)
         else:
             emit(snapshot(project, key))
@@ -322,7 +365,13 @@ def main():
         emit(snapshot(project, key, args.after))
     elif args.action == 'brief':
         _, req, _ = load(project, key)
-        emit({k: req[k] for k in ('goal', 'tasks', 'review', 'use', 'budget', 'profile', 'advice')})
+        emit(
+            {
+                k: req[k]
+                for k in ('goal', 'tasks', 'review', 'use', 'budget', 'profile', 'advice', 'criteria')
+                if k in req
+            }
+        )
     elif args.action == 'result':
         require(args.offset >= 0 and 1 <= args.limit <= 64000, 'Проверьте границы фрагмента.')
         item = result(project, key, args.task, partial=args.partial)
@@ -343,7 +392,7 @@ def main():
         folder = location(project, key)
         if args.action == 'ack':
             require(
-                info['needs_lead']
+                (info['needs_lead'] or info['acknowledged'])
                 and info['last_seq'] == args.after
                 and info['status'] != 'launch_unconfirmed',
                 'Сначала проверьте итоговое событие.',
@@ -352,7 +401,7 @@ def main():
             emit({'key': key, 'acknowledged': args.after})
         else:
             require(
-                not info['needs_lead'] or info['status'] == 'launch_unconfirmed',
+                info['status'] in ('running', 'queued', 'launch_unconfirmed'),
                 'Поручение уже остановлено или владелец недоступен.',
             )
             checked(folder / 'cancel').touch()

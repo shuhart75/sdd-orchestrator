@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 import subprocess
 
-COMMANDS = {'lead': 'lead.py', 'release-read': 'release_reads.py',
+COMMANDS = {'lead-mcp': 'lead_mcp.py', 'lead': 'lead.py', 'release-read': 'release_reads.py',
             'web': 'operator_web.py', 'wizard': 'bootstrap.py', 'delegate': 'delegation.py',
             'controller': 'controller.py', 'browser-check': 'browser_check.py',
             'view': 'operator_view.py', 'inventory': 'service_inventory.py', 'bind-read': 'bind_read.py'}

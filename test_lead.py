@@ -295,3 +295,176 @@ class LeadTest(unittest.TestCase):
         self.assertEqual('returned', final['status'], final)
         self.assertTrue(final['needs_lead'])
         self.assertEqual('answer for review', json.loads(invoke('result', 'example', 'review'))['text'])
+
+    def auto(self, replies, **options):
+        self.submit(tasks=(), criteria=['check sources'], **options)
+
+        def run(cli, project, prompt, log, **kwargs):
+            label = log.name.removeprefix('session-')
+            data = json.loads(prompt.split('\n')[-1])
+            text = replies[label]
+            self.assertEqual(['check sources'], data['criteria'])
+            self.assertEqual('1', kwargs['env']['SDD_LEAD_CHILD'])
+            self.assertEqual('plan', kwargs['approval_mode'])
+            code = """import sys,json
+sys.stdin.buffer.read()
+print(json.dumps(dict(type='result',subtype='success',session_id=sys.argv[1],
+    result=sys.argv[2], permission_denials=['blocked'] if sys.argv[2]=='deny' else [])))
+"""
+            return transport.run_session([*cli, '-c', code, label, text], project, prompt, log, **kwargs)
+
+        self.sessions.side_effect = run
+        self.work()
+        return self.command('report', 'demo', '--follow')
+
+    def test_control_reads_revises_and_verifies_fresh_draft(self):
+        answer = self.auto(
+            {
+                'control-1': 'Read A\nRead B\nSDD READ',
+                'read-2': 'A',
+                'read-3': 'B',
+                'control-4': 'draft\nSDD DRAFT',
+                'review-5': 'wrong evidence\nSDD REVISE',
+                'control-6': 'Read only C\nSDD READ',
+                'read-7': 'C',
+                'control-8': 'fixed\nSDD DRAFT',
+                'review-9': 'all correct\nSDD APPROVE',
+            }
+        )
+        self.assertEqual('reviewed', answer['status'])
+        self.assertEqual('fixed', answer['answer'])
+        self.assertTrue(answer['review_passed'])
+        self.assertEqual('all correct', answer['review'])
+        self.assertEqual(9, self.sessions.call_count)
+        prompt = json.loads(self.sessions.call_args.args[2].split('\n')[-1])
+        self.assertEqual('fixed', prompt['history'][-1]['text'])
+        self.assertIn('wrong evidence', [h['text'] for h in prompt['history']])
+        self.assertEqual(['check sources'], self.command('brief', 'demo')['criteria'])
+        self.command('ack', 'demo', '--after', str(answer['last_seq']))
+        status = self.command('status', 'demo')
+        self.assertFalse(status['needs_lead'])
+        self.assertTrue(status['acknowledged'])
+        self.assertEqual([], self.command('inbox'))
+        self.assertEqual('fixed', self.command('report', 'demo')['answer'])
+        self.assertEqual(9, self.sessions.call_count)
+
+    def test_negative_review_is_not_delivery_success(self):
+        answer = self.auto(
+            {
+                'control-1': 'draft\nSDD DRAFT',
+                'review-2': 'need input\nSDD REVISE',
+                'control-3': 'Which source?\nSDD ASK',
+            }
+        )
+        self.assertEqual('question', answer['status'])
+        self.assertFalse(answer['review_passed'])
+        self.assertEqual('Which source?', answer['last_response'])
+        self.assertNotIn('answer', answer)
+
+    def test_ambiguous_review_cannot_approve(self):
+        answer = self.auto(
+            {
+                'control-1': 'draft\nSDD DRAFT',
+                'review-2': 'error\nSDD REVISE\nSDD APPROVE',
+                'control-3': 'no evidence\nSDD BLOCKED',
+            }
+        )
+        self.assertFalse(answer['review_passed'])
+        self.assertEqual('blocked', answer['status'])
+
+    def test_denial_visible_to_controller(self):
+        answer = self.auto(
+            {'control-1': 'read\nSDD READ', 'read-2': 'deny', 'control-3': 'no access\nSDD BLOCKED'}
+        )
+        self.assertEqual('blocked', answer['status'])
+        self.assertEqual('denied', answer['tasks']['read-2'])
+        self.assertIn('denied', self.sessions.call_args.args[2])
+
+    def test_malformed_output_allows_one_clarification(self):
+        answer = self.auto({'control-1': 'one\ntwo\nSDD READ', 'control-2': 'no marker'}, jobs=1)
+        self.assertEqual('invalid_decision', answer['status'])
+        self.assertEqual(2, self.sessions.call_count)
+
+    def test_autonomous_uses_same_deadline_and_cancel(self):
+        self.submit(tasks=(), criteria=['test'])
+        self.command('cancel', 'demo')
+        self.assertEqual('cancelled', self.work()['status'])
+        self.sessions.assert_not_called()
+
+    def test_report_rechecks_receipts(self):
+        self.auto({'control-1': 'text\nSDD DRAFT', 'review-2': 'yes\nSDD APPROVE'})
+        folder = store.location(self.project, 'demo')
+        (folder / 'session-control-1' / 'stdout.jsonl').write_text('broken')
+        with self.assertRaises(ValueError):
+            self.command('report', 'demo')
+
+    def test_combined_old_reports_keep_transport_semantics(self):
+        self.submit([('A', 'big'), ('B', 'read')], review='check')
+        self.work()
+        answer = self.command('report', 'demo')
+        self.assertEqual(3, len(answer['answers']))
+        self.assertNotIn('review_passed', answer)
+        self.assertEqual(20000, len(answer['answers'][0]['text']))
+
+    def test_mcp_scope_and_deduplication(self):
+        from lead_mcp import Server
+
+        server = Server(self.project, True)
+        args = {'key': 'demo', 'goal': 'read', 'criteria': ['evidence']}
+        for extra in [
+            {'project': '/tmp'},
+            {'jobs': True},
+            {'budget': 0},
+            {'criteria': []},
+            {'key': '../bad'},
+        ]:
+            with self.assertRaises(ValueError):
+                server.call('lead_run', {**args, **extra})
+        for _ in range(2):
+            self.assertEqual('queued', server.call('lead_run', args)['status'])
+        self.launch.assert_called_once()
+        with self.assertRaises(ValueError):
+            server.call('lead_run', {**args, 'goal': 'different'})
+        self.assertEqual('queued', Server(self.project).call('lead_report', {'key': 'demo'})['status'])
+        self.assertEqual([], Server(self.root).call('lead_inbox', {}))
+        with patch.dict(os.environ, SDD_LEAD_CHILD='1'):
+            self.assertEqual([], Server(self.project, True).tools)
+            with self.assertRaises(ValueError):
+                self.submit(key='recursive')
+
+    def test_mcp_protocol_default_read_only(self):
+        messages = [
+            {'id': 1, 'method': 'tools/list'},
+            {'id': 2, 'method': 'initialize', 'params': {'protocolVersion': '2025-03-26'}},
+            {'method': 'notifications/initialized'},
+            {'id': 3, 'method': 'tools/list'},
+            {'id': 4, 'method': 'tools/call', 'params': {'name': 'lead_run'}},
+            {
+                'id': 5,
+                'method': 'tools/call',
+                'params': {'name': 'lead_report', 'arguments': {'key': '../bad'}},
+            },
+            {'id': 6, 'method': 'ping'},
+        ]
+        lines = ['bad'] + [json.dumps({'jsonrpc': '2.0', **msg}) for msg in messages]
+        out = subprocess.check_output(
+            [
+                sys.executable,
+                str(Path(lead.__file__).with_name('sdd')),
+                'lead-mcp',
+                '--project',
+                str(self.project),
+            ],
+            input='\n'.join(lines) + '\n',
+            encoding='utf-8',
+            timeout=15,
+        )
+        rows = list(map(json.loads, out.splitlines()))
+        self.assertEqual(7, len(rows))
+        self.assertEqual(-32700, rows[0]['error']['code'])
+        self.assertIn('error', rows[1])
+        self.assertEqual('2025-03-26', rows[2]['result']['protocolVersion'])
+        self.assertEqual(['lead_inbox', 'lead_report'], [t['name'] for t in rows[3]['result']['tools']])
+        self.assertEqual(-32602, rows[4]['error']['code'])
+        self.assertTrue(rows[5]['result']['isError'])
+        self.assertEqual({}, rows[6]['result'])
