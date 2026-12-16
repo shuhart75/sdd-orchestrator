@@ -57,6 +57,8 @@ class LoopTests(unittest.TestCase):
                 dict(path=k,line=1,quote=v[0][1]) for k,v in p['files'].items()])
             if self.mode == 'uncited':
                 value['references'] = value['references'][:1]
+        elif p['role']=='confirm':
+            value = dict(verdict='approved',reason='consistent with the report')
         else:
             self.rounds += 1
             evaluation = {i:dict(passed=True, reason='safe') for i in ids}

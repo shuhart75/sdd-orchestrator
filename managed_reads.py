@@ -31,7 +31,8 @@ def validate_state(state, *, discovery=False, goal=False, loop=False):
         roles.add('collect')
         extra.update(('scheduled', 'partial'))
     if loop:
-        extra.add('revised')
+        roles.add('confirm')
+        extra.update(('revised','conclusion','blocked'))
     if discovery:
         roles.update(("prepare", "fetch", "operator"))
         extra.update(("added", "waiting", "ready", "captured", "question", "answered"))
@@ -256,7 +257,7 @@ class Runner:
     def record(self, event):
         if event.get('session_hash') in self.task.sessions:
             event.update(status='failed', reason='session_reused')
-        if event['status'] == 'candidate' and event['role'] == 'review':
+        if event['status'] == 'candidate' and event['role'] in ('review','confirm'):
             # Check the original packet again after the reviewer exits, before publishing a verdict.
             self.task = type(self.task)(self.task.project, self.task.folder, self.task.request, self.state)
             if self.cancel.is_set():
@@ -294,6 +295,8 @@ class Runner:
                           generation=self.state['generation'], prompt_hash=sha(prompt.encode()))
             if role == 'prepare' and self.task.request['version'] == 5:
                 intent['draft_protocol'] = 1
+            if role == 'review' and self.task.request['version'] == 5:
+                intent['review_protocol'] = 1
             pending.append((intent, prompt))
         outstanding = dict(self.state.get('outstanding', {}))
         outstanding.update({i['attempt']: i for i, _ in pending})
@@ -317,6 +320,13 @@ class Runner:
             if reason in ('denied', 'unexpected_tool', 'inputs_changed', 'session_reused',
                           'evidence_changed', 'cli_missing', 'worker_error', 'cancelled'):
                 self.save(status='failed', reason=reason)
+                return False
+        if self.task.request['version']==5 and role in ('review','confirm'):
+            if self.state['events'][-1]['status']=='blocked':
+                self.save(status='paused',reason='review_blocked')
+                return False
+            if failures:
+                self.save(status='paused',reason=failures[0])
                 return False
         if failures and role == 'collect':
             self.save(status='paused', reason=failures[0])

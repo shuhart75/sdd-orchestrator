@@ -50,6 +50,8 @@ class DraftTests(unittest.TestCase):
             value = dict(answer='draft text', references=refs)
             if self.mode=='prose':
                 value = 'report with evidence in prose'
+        elif p['role']=='confirm':
+            value = dict(verdict='approved',reason='consistent with the report')
         else:
             self.rounds += 1
             yes = dict(passed=True, reason='confirmed')

@@ -84,6 +84,10 @@ def report_for(folder, project, key, *, brief=False):
         brief_report.update(captured=len(task.receipts), unresolved=list(task.unresolved),
                             uncovered=task.uncovered(), reads_planned=task.used)
     if request['version'] == 5:
+        if task.pending_review:
+            saved = task.pending_review
+            brief_report.update(saved_review=saved['seq'], additional_checks=sum(
+                len(v) for v in saved['result']['additional'].values()))
         brief_report.update(steps=task.steps, uncited=task.uncited(), criteria=len(request['criteria']),
                             drafts=len(task.drafts), revisions_by_controller=len(task.repairs),
                             observations=len(task.observations), review_rounds=len(task.reviews))
@@ -168,7 +172,7 @@ def managed_task(project, folder, request, state):
     return task(project, folder, request, state)
 
 
-def resume(project, key, after, answer=None):
+def resume(project, key, after, answer=None, *, saved_review=None):
     folder = folder_for(project, key)
     with FileLock(checked(folder / 'submit.lock')):
         with FileLock(checked(folder / 'worker.lock')):
@@ -177,6 +181,12 @@ def resume(project, key, after, answer=None):
                     or after != len(state['events']) or Cancellation(folder).is_set()):
                 raise ValueError('Продолжить можно только текущую паузу по последнему номеру события.')
             task = managed_task(project, folder, request, state)
+            state.pop('confirm_only', None)
+            if saved_review is not None:
+                if (request['version']!=5 or answer is not None or not task.pending_review
+                        or task.pending_review['seq']!=saved_review):
+                    raise ValueError('Для этой версии результата нет указанного заключения.')
+                state['confirm_only'] = saved_review
             if request['version'] == 5 and task.steps >= request['max_steps'] and task.next != 'review':
                 raise ValueError('Лимит решений исчерпан. Для нового бюджета нужен новый ключ.')
             if request['version'] in (3, 4, 5) and task.questions:
@@ -311,7 +321,14 @@ def worker(project, key, binding, generation=1):
             try:
                 task = managed_task(project, folder, request, state)
                 runner = headless.Supervisor if request['version'] in (3, 4, 5) else managed_reads.Runner
-                runner(task, run, cancel).run()
+                owner = runner(task, run, cancel)
+                if 'confirm_only' in state:
+                    if not task.pending_review or task.pending_review['seq'] != state['confirm_only']:
+                        raise ValueError('Заключение изменилось.')
+                    if owner.phase('confirm',['controller']) and not owner.task.reviewed():
+                        owner.save(status='paused',reason='review_changes')
+                else:
+                    owner.run()
             except (OSError, ValueError, KeyError, TypeError, RecursionError):
                 state.update(status='failed', reason='evidence_error')
                 save(folder / 'state.json', state)
@@ -510,6 +527,8 @@ def main():
             cmd.add_argument('--after', type=int, default=0, required=name == 'resume')
             if name == 'resume':
                 cmd.add_argument('--answer')
+                cmd.add_argument('--saved-review', type=int, metavar='SEQ',
+                                 help='Только сверить сохранённое заключение из события SEQ')
             else:
                 cmd.add_argument('--brief', action='store_true', help='Завершить кратким отчётом')
         elif name == 'result':
@@ -548,7 +567,7 @@ def main():
                 request = criteria_loop.configure(request, args.criterion, args.max_steps)
             state = enqueue(project, request)
     elif args.command == 'resume':
-        state = resume(project, key, args.after, args.answer)
+        state = resume(project, key, args.after, args.answer, saved_review=args.saved_review)
     elif args.command == 'report':
         emit(report_for(folder, project, key, brief=args.brief))
     elif args.command == '_worker':
