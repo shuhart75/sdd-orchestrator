@@ -146,7 +146,7 @@ class Goal(managed_reads.Task):
             if digest(path) != event['sha256']:
                 raise InvalidEvidence('Изменился ответ пользователя.')
             return read(path)
-        if event['role'] not in ('prepare', 'read', 'fetch', 'review'):
+        if event['role'] not in ('prepare', 'read', 'fetch', 'review', 'confirm'):
             raise InvalidEvidence('Неизвестная роль.')
         return super().evidence(event)
 
@@ -455,6 +455,10 @@ class Supervisor(managed_reads.Runner):
                     control = True
                     continue
                 self.task = type(self.task)(self.task.project, self.task.folder, self.task.request, self.state)
-                if not self.phase('review', ['reviewer']) or self.task.reviewed():
-                    return
+                if not getattr(self.task, 'pending_review', None):
+                    if not self.phase('review', ['reviewer']) or self.task.reviewed():
+                        return
+                if getattr(self.task, 'pending_review', None):
+                    if not self.phase('confirm', ['controller']) or self.task.reviewed():
+                        return
                 control = True
