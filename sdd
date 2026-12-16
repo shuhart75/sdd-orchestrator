@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 import subprocess
 
-COMMANDS = {'release-read': 'release_reads.py',
+COMMANDS = {'lead': 'lead.py', 'release-read': 'release_reads.py',
             'web': 'operator_web.py', 'wizard': 'bootstrap.py', 'delegate': 'delegation.py',
             'controller': 'controller.py', 'browser-check': 'browser_check.py',
             'view': 'operator_view.py', 'inventory': 'service_inventory.py', 'bind-read': 'bind_read.py'}
@@ -19,6 +19,7 @@ def main(argv=None):
         print('Usage: python3 sdd {' + ','.join(COMMANDS) + '} [arguments]')
         print('Start operator UI: python3 sdd web [--config PATH]')
         print('Release evidence: python3 sdd release-read --help')
+        print('Interactive lead: python3 sdd lead guide')
         print('Interactive delegation: python3 sdd delegate --help')
         return 0
     if argv[0] not in COMMANDS:

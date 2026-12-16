@@ -34,6 +34,7 @@ def parse_events(path: Path, *, _legacy_denial_text=False) -> dict:
     plan_shell_refusals = set()
     missing_path_errors = []
     search_timeout_errors = []
+    tool_errors = []
     read_tool_errors = []
     read_call_corrections = set()
     unregistered_tool_errors = []
@@ -108,6 +109,7 @@ def parse_events(path: Path, *, _legacy_denial_text=False) -> dict:
                     if item.get("is_error") is True:
                         error = f"Tool {tool_calls.get(tool_id, 'unknown')} ({tool_id}) returned an error"
                         errors.append(error)
+                        tool_errors.append(error)
                         tool = tool_calls.get(tool_id, '').lower()
                         if tool and body.startswith(f'tool "{tool}" not found in registry. '
                                                     'tools must use the exact names that are registered.'):
@@ -180,6 +182,7 @@ def parse_events(path: Path, *, _legacy_denial_text=False) -> dict:
             "events_path": str(path), "errors": errors,
             "event_count": event_count, "terminal_result": terminal is not None,
             "provider_failure": provider_failure,
+            "tool_errors": tool_errors,
             "tool_calls": tool_calls, "resolved_tool_calls": resolved_tool_calls, "tool_results": tool_results,
             "syntax_errors": syntax_errors, "plan_shell_refusals": sorted(plan_shell_refusals), "missing_path_errors": missing_path_errors,
             "read_tool_errors": read_tool_errors, "search_timeout_errors": search_timeout_errors,
