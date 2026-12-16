@@ -269,6 +269,14 @@ class Goal(managed_reads.Task):
         return [name for name in self.corrections if name not in self.instructions
                 and self.retry_key(self.state['generation'], name) not in self.retries]
 
+    def retry_sources(self, name, update):
+        require(name in self.feedback and set(update) == {'instructions', 'sources'})
+        extra = update['sources']
+        require(isinstance(extra, list) and extra
+                and all(isinstance(p, str) and (p in self.request['catalog'] or p in self.contents)
+                        for p in extra))
+        return extra
+
     def retry(self, event, updates):
         require(isinstance(updates, dict) and updates)
         if not set(updates) <= set(self.problems):
@@ -282,11 +290,7 @@ class Goal(managed_reads.Task):
         instructions, additions = {}, {}
         for name, update in updates.items():
             if isinstance(update, dict):
-                require(name in self.feedback and set(update) == {'instructions', 'sources'})
-                extra = update['sources']
-                require(isinstance(extra, list) and extra
-                        and all(isinstance(p, str) and (p in self.request['catalog'] or p in self.contents)
-                                for p in extra))
+                extra = self.retry_sources(name, update)
                 additions[name] = list(dict.fromkeys([*self.parts[name]['sources'], *extra]))
                 paths.update(p for p in extra if p in self.request['catalog'])
                 update = update['instructions']

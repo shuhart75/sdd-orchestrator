@@ -2,6 +2,7 @@
 import exec_reads
 import goal_reads
 import headless
+import loop_drafts
 import loop_recovery
 from managed_reads import DecisionRejected
 from read_contract import description, require, validate_review
@@ -51,6 +52,9 @@ class Goal(goal_reads.Goal):
         self.assessment = None
         self.reviews = []
         self.origin_findings = {}
+        self.drafts = {}
+        self.rejected_decision = None
+        self.repairs = []
         self.steps = 0
         super().__init__(*args)
 
@@ -58,7 +62,7 @@ class Goal(goal_reads.Goal):
     def preparation(self):
         collection = '' if self.request['recovery'] else goal_reads.COLLECT
         return (headless.PLAN_PARTS + 'all для оценки после всех. ' + headless.PART_RULES
-                + collection + headless.WAIT + headless.RETRY_RULES + headless.PREPARE_END)
+                + collection + headless.WAIT + loop_drafts.RETRY + headless.PREPARE_END)
 
     def uncited(self):
         cited = {ref['path'] for answer in self.answers.values() for ref in answer['references']}
@@ -93,7 +97,7 @@ class Goal(goal_reads.Goal):
         self.observe(items)
         return rows
 
-    def packet(self, role, label):
+    def base_packet(self, role, label):
         data = super().packet(role, label)
         if role in ('prepare','review'):
             data.update(criteria=self.request['criteria'], uncited=self.uncited(), observations=self.observations,
@@ -106,11 +110,57 @@ class Goal(goal_reads.Goal):
                 data['assessment'] = self.assessment
         return data
 
+    def packet(self, role, label):
+        data = self.base_packet(role, label)
+        if role == 'prepare':
+            files = {path: [[n, t] for n, t in enumerate(self.contents[path], 1)]
+                     for key in self.drafts for path in self.parts[key]['sources']}
+            data.update(drafts=self.drafts, draft_files=files, rejected_decision=self.rejected_decision)
+        return data
+
+    def expected_packet(self, event):
+        if event['role'] == 'prepare' and 'draft_protocol' not in event:
+            return self.base_packet(event['role'], event['task'])
+        return super().expected_packet(event)
+
+    def failure(self, event):
+        role, name = event['role'], event['task']
+        if (role in ('read', 'prepare') and event.get('sha256')
+                and event.get('reason') not in ('session_reused', 'evidence_changed', 'cancelled')):
+            saved = loop_drafts.draft(self, event)
+            if role == 'read' and saved and event['reason'] == 'invalid_response':
+                self.drafts[name] = saved
+            if role == 'prepare':
+                self.rejected_decision = saved
+        if role == 'read' and event['reason'] != 'invalid_response':
+            self.drafts.pop(name, None)
+        super().failure(event)
+
+    def correctable(self):
+        # In loop mode the controller chooses between fixing a draft and dispatching a reader.
+        return []
+
+    def retry_sources(self, name, update):
+        if set(update) not in ({'instructions'}, {'instructions', 'sources'}):
+            raise DecisionRejected('retry_expected_instructions_and_optional_sources')
+        extra = update.get('sources', [])
+        if not isinstance(extra, list) or not all(
+                isinstance(p, str) and (p in self.request['catalog'] or p in self.contents)
+                for p in extra):
+            raise DecisionRejected('retry_source_not_available')
+        return extra
+
     def prompt(self, role, label, retry):
         text, hints = super().prompt(role, label, retry)
         if role in ('prepare', 'review'):
             rules, packet = text.rsplit('\n', 1)
-            return rules + (CONTROL if role == 'prepare' else REVIEW) + '\n' + packet, hints
+            if role == 'prepare':
+                rules += CONTROL
+                if self.drafts or self.rejected_decision:
+                    rules += loop_drafts.GUIDE
+            else:
+                rules += REVIEW
+            return rules + '\n' + packet, hints
         return text, hints
 
     def decision(self, event, value):
@@ -119,7 +169,12 @@ class Goal(goal_reads.Goal):
         if ('collect' in value or 'review' in value) and any(
                 v['restricted'] or v['outcome'] == 'unknown' for v in self.observations.values()):
             raise DecisionRejected('effect_requires_reconciliation')
-        if 'review' in value:
+        if 'revise' in value:
+            if set(value) != {'revise'} or event.get('draft_protocol') != 1:
+                raise DecisionRejected('revise_requires_separate_decision')
+            status = loop_drafts.revise(self, event, value['revise'])
+            self.assessment = None
+        elif 'review' in value:
             assessment = value.get('assessment')
             if (set(value) != {'review','assessment'} or value['review'] is not True
                     or not isinstance(assessment, dict) or set(assessment) != self.required()
@@ -133,6 +188,7 @@ class Goal(goal_reads.Goal):
             if self.next == 'review':
                 self.next = 'all'
             self.assessment = None
+        self.rejected_decision = None
         self.steps += 1
         return status
 
@@ -141,12 +197,21 @@ class Goal(goal_reads.Goal):
 
     def apply(self, event, value):
         if event['role'] != 'review':
-            return super().apply(event, value)
+            result = super().apply(event, value)
+            if event['role'] == 'read':
+                self.drafts.pop(event['task'], None)
+            return result
         require(self.assessment and set(self.assessment) == self.required())
         checks = value.get('evaluation')
         validate_review(dict(checks=checks, summary=value.get('summary')), self.required())
         verdict = {k:v for k,v in value.items() if k!='evaluation'}
         result = super().apply(event, verdict)
+        for name, check in value['checks'].items():
+            if not check['passed']:
+                candidate = self.answers[name]
+                self.drafts[name] = dict(attempt=candidate['attempt'], sha256=candidate['sha256'],
+                                         value={k:candidate[k] for k in ('answer','references')},
+                                         reason='revision')
         self.reviews.append(dict(assessment=self.assessment, evaluation=checks,
                                  summary=value['summary'], checks=value['checks']))
         self.assessment = None
@@ -158,5 +223,6 @@ class Goal(goal_reads.Goal):
 
     def report(self):
         return dict(super().report(), uncited=self.uncited(), criteria=self.request['criteria'], observations=self.observations,
+                    drafts=self.drafts, rejected_decision=self.rejected_decision, repairs=self.repairs,
                     assessment=self.assessment, reviews=self.reviews, steps=self.steps,
                     recovered_from=(self.request['recovery'] or {}).get('key'))
