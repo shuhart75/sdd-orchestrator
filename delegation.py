@@ -8,6 +8,7 @@ import re
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
@@ -16,6 +17,8 @@ from controller import digest, read as read_json, save
 import managed_reads
 import headless
 import goal_reads
+import criteria_loop
+import loop_recovery
 import exec_reads
 import read_discovery
 from managed_reads import checked
@@ -57,8 +60,8 @@ def report_for(folder, project, key, *, brief=False):
     started_at_ms = time.time_ns() // 1_000_000
     started = time.monotonic()
     request, state = load_run(folder, project, key)
-    if request['version'] not in (2, 3, 4):
-        raise ValueError('Отчёт доступен для поручений delegate plan и delegate goal.')
+    if request['version'] not in (2, 3, 4, 5):
+        raise ValueError('Отчёт доступен для поручений delegate plan, delegate goal и delegate loop.')
     state = snapshot(folder, project, key)
     loaded = time.monotonic()
     task = managed_task(project, folder, request, state)
@@ -73,13 +76,16 @@ def report_for(folder, project, key, *, brief=False):
         event = state['events'][-1]
         if event.get('reason') == state['reason'] and 'detail' in event:
             brief_report['detail'] = event['detail']
-    if request['version'] in (3, 4):
+    if request['version'] in (3, 4, 5):
         errors = task.read_errors()
         if errors:
             brief_report['read_errors'] = errors
-    if request['version'] == 4:
+    if request['version'] in (4, 5):
         brief_report.update(captured=len(task.receipts), unresolved=list(task.unresolved),
                             uncovered=task.uncovered(), reads_planned=task.used)
+    if request['version'] == 5:
+        brief_report.update(steps=task.steps, uncited=task.uncited(), criteria=len(request['criteria']),
+                            observations=len(task.observations), review_rounds=len(task.reviews))
     if task.reviewed():
         brief_report['summary'] = task.verdict['summary']
     if task.stop:
@@ -112,7 +118,7 @@ def submit(project, key, tasks, jobs, timeout):
     return enqueue(project, request)
 
 
-def enqueue(project, request):
+def enqueue(project, request, *, saved=None):
     key = request['key']
     folder = folder_for(project, key)
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -125,11 +131,13 @@ def enqueue(project, request):
             return snapshot(folder, project, key)
         if not find_cli():
             raise ValueError('GigaCode CLI не найден.')
+        if saved is not None:
+            loop_recovery.install(saved, folder, request['recovery'])
         save(path, request)
         binding = digest(path)
         state = dict(key=key, binding=binding, status='queued', created=time.time(),
                      tasks={name: 'pending' for name in request.get('tasks', {})}, events=[])
-        if request['version'] in (2, 3, 4):
+        if request['version'] in (2, 3, 4, 5):
             state.update(stage='plan' if request['version'] == 2 else 'prepare', generation=1)
         return launch(project, folder, state)
 
@@ -151,6 +159,8 @@ def launch(project, folder, state):
 
 
 def managed_task(project, folder, request, state):
+    if request['version'] == 5:
+        return criteria_loop.Goal(project, folder, request, state)
     if request['version'] == 4:
         return goal_reads.Goal(project, folder, request, state)
     task = headless.Goal if request['version'] == 3 else managed_reads.Task
@@ -162,11 +172,13 @@ def resume(project, key, after, answer=None):
     with FileLock(checked(folder / 'submit.lock')):
         with FileLock(checked(folder / 'worker.lock')):
             request, state = load_run(folder, project, key)
-            if (request['version'] not in (2, 3, 4) or state['status'] != 'paused'
+            if (request['version'] not in (2, 3, 4, 5) or state['status'] != 'paused'
                     or after != len(state['events']) or Cancellation(folder).is_set()):
                 raise ValueError('Продолжить можно только текущую паузу по последнему номеру события.')
             task = managed_task(project, folder, request, state)
-            if request['version'] in (3, 4) and task.questions:
+            if request['version'] == 5 and task.steps >= request['max_steps'] and task.next != 'review':
+                raise ValueError('Лимит решений исчерпан. Для нового бюджета нужен новый ключ.')
+            if request['version'] in (3, 4, 5) and task.questions:
                 headless.answer(folder, state, task, answer)
             elif answer is not None:
                 raise ValueError('В этом запуске нет открытого вопроса.')
@@ -180,10 +192,10 @@ def load_run(folder, project, key):
     request = read(path)
     state = read(checked(folder / 'state.json'))
     if (request['project'] != str(project) or request['key'] != key or state['key'] != key
-            or request['version'] not in (1, 2, 3, 4) or digest(path) != state['binding']):
+            or request['version'] not in (1, 2, 3, 4, 5) or digest(path) != state['binding']):
         raise ValueError('Нарушена привязка к сохранённому поручению.')
-    if request['version'] in (2, 3, 4):
-        managed_reads.validate_state(state, discovery=request['version'] in (3, 4), goal=request['version'] == 4)
+    if request['version'] in (2, 3, 4, 5):
+        managed_reads.validate_state(state, discovery=request['version'] in (3, 4, 5), goal=request['version'] in (4, 5))
         return request, state
     if set(request['tasks']) != set(state['tasks']):
         raise ValueError('Состав заданий изменился.')
@@ -283,18 +295,20 @@ def worker(project, key, binding, generation=1):
         save(folder / 'state.json', state)
         cancel = Cancellation(folder)
         cli = find_cli()
-        if request['version'] in (2, 3, 4):
+        if request['version'] in (2, 3, 4, 5):
             def run(prompt, log):
                 if not cli:
                     return dict(status='failed', reason='cli_missing')
-                if request['version'] == 4 and prompt.startswith(exec_reads.PREFIX):
+                if request['version'] in (4, 5) and prompt.startswith(exec_reads.PREFIX):
+                    if request.get('recovery'):
+                        return dict(status='failed', reason='denied')
                     return exec_reads.run(run_session, [cli], project, prompt, log, request['timeout'], cancel)
                 return perform([cli], project, prompt, log, request['timeout'], cancel, managed=True,
                                fetch=request['version'] == 3 and prompt.startswith(headless.FETCH))
 
             try:
                 task = managed_task(project, folder, request, state)
-                runner = headless.Supervisor if request['version'] in (3, 4) else managed_reads.Runner
+                runner = headless.Supervisor if request['version'] in (3, 4, 5) else managed_reads.Runner
                 runner(task, run, cancel).run()
             except (OSError, ValueError, KeyError, TypeError, RecursionError):
                 state.update(status='failed', reason='evidence_error')
@@ -344,7 +358,7 @@ def worker(project, key, binding, generation=1):
 
 def result_for(folder, project, key, label):
     request, state = load_run(folder, project, key)
-    if request['version'] in (2, 3, 4):
+    if request['version'] in (2, 3, 4, 5):
         task = managed_task(project, folder, request, state)
         if label not in task.answers or label in task.problems:
             raise ValueError('Нет готового ответа для проверки.')
@@ -388,7 +402,7 @@ def nested_notices(folder, seen):
 
 def watch(folder, project, key, after, *, brief=False):
     if brief and load_run(folder, project, key)[0]['version'] == 1:
-        raise ValueError('Краткий итог доступен для delegate plan и delegate goal.')
+        raise ValueError('Краткий итог доступен для delegate plan, delegate goal и delegate loop.')
     last = time.monotonic()
     seen, next_poll = {}, 0
     while True:
@@ -432,10 +446,25 @@ def watch(folder, project, key, after, *, brief=False):
         time.sleep(.25)
 
 
+def recover(project, key, previous, criteria, steps):
+    if key == previous:
+        raise ValueError('Для восстановления нужен новый ключ.')
+    source = folder_for(project, previous)
+    request, state = load_run(source, project, previous)
+    with tempfile.TemporaryDirectory(prefix='sdd-recovery-') as scratch:
+        dest = Path(scratch).resolve()/'bundle'
+        before = digest(source/'state.json')
+        seed = loop_recovery.recover(project, source, request, state, dest)
+        if digest(source/'state.json') != before or read(source/'state.json') != state:
+            raise ValueError('Состояние исходного запуска изменилось.')
+        new = criteria_loop.configure(dict(request, key=key), criteria, steps, seed)
+        return enqueue(project, new, saved=dest)
+
+
 def main():
     sys.stdout.reconfigure(encoding='utf-8')
     parser = argparse.ArgumentParser(description=__doc__)
-    names = ('start', 'goal', 'plan', 'status', 'watch', 'result', 'report', 'resume', 'cancel', 'advice')
+    names = ('start', 'loop', 'goal', 'plan', 'status', 'watch', 'result', 'report', 'resume', 'cancel', 'advice')
     actions = parser.add_subparsers(dest='command', required=True, metavar='{' + ','.join(names) + '}')
     for name in (*names, '_worker'):
         cmd = actions.add_parser(name)
@@ -446,16 +475,23 @@ def main():
             edits.add_argument('--disable', metavar='TOPIC')
             continue
         cmd.add_argument('key')
-        if name in ('goal', 'plan', 'resume'):
+        if name in ('loop', 'goal', 'plan', 'resume'):
             cmd.add_argument('--follow', action='store_true',
                              help='Выводить события до остановки и завершить кратким отчётом')
-        if name in ('start', 'goal', 'plan'):
+        if name in ('start', 'loop', 'goal', 'plan'):
             if name == 'start':
                 cmd.add_argument('--task', nargs=2, action='append', required=True, metavar=('ID', 'PROMPT'))
             else:
-                cmd.add_argument('--goal', required=True)
+                if name == 'loop':
+                    form = cmd.add_mutually_exclusive_group(required=True)
+                    form.add_argument('--goal')
+                    form.add_argument('--recover', metavar='KEY', help='Копия материалов прерванного сбора v4 без новых чтений MCP')
+                    cmd.add_argument('--criterion', action='append', default=[], help='Дополнительный неизменяемый критерий')
+                    cmd.add_argument('--max-steps', type=int, default=16)
+                else:
+                    cmd.add_argument('--goal', required=True)
                 cmd.set_defaults(source=None)
-                if name == 'goal':
+                if name in ('goal', 'loop'):
                     cmd.add_argument('--allow-call', action='append', default=[], metavar='JSON',
                                      help='Точный вызов чтения с name и arguments. Повторите для каждого допуска.')
                     cmd.add_argument('--max-reads', type=int, default=64, help='Лимит планируемых чтений MCP')
@@ -490,18 +526,25 @@ def main():
     folder = folder_for(project, key)
     if args.command == 'start':
         emit(submit(project, key, args.task, args.jobs, args.timeout))
-    elif args.command in ('goal', 'plan'):
+    elif args.command in ('loop', 'goal', 'plan'):
         if args.source and (args.scope or args.mcp_read):
             parser.error('--scope и --mcp-read используются только без --source.')
         limits = args.jobs, args.timeout, args.profile, args.advice
-        if args.command == 'goal':
+        if args.command == 'loop' and args.recover:
+            if args.mcp_read or args.allow_call or args.scope or args.recover == key:
+                parser.error('Для восстановления укажите новый ключ без расширения источников.')
+            state = recover(project, key, args.recover, args.criterion, args.max_steps)
+        elif args.command in ('goal', 'loop'):
             request = goal_reads.request_for(project, key, args.goal, args.scope, args.mcp_read, *limits,
                                              args.allow_call, args.max_reads)
         elif args.source:
             request = read_contract.request_for(project, key, args.goal, args.source, *limits)
         else:
             request = read_discovery.request_for(project, key, args.goal, args.scope, args.mcp_read, *limits)
-        state = enqueue(project, request)
+        if args.command != 'loop' or not args.recover:
+            if args.command == 'loop':
+                request = criteria_loop.configure(request, args.criterion, args.max_steps)
+            state = enqueue(project, request)
     elif args.command == 'resume':
         state = resume(project, key, args.after, args.answer)
     elif args.command == 'report':
@@ -517,7 +560,7 @@ def main():
         if args.command == 'cancel' and state['status'] in ('queued', 'running', 'launch_unconfirmed'):
             checked(folder / 'cancel').touch()
         emit(dict(state, cancellation_requested=Cancellation(folder).is_set()))
-    if args.command in ('goal', 'plan', 'resume'):
+    if args.command in ('loop', 'goal', 'plan', 'resume'):
         if args.follow:
             after = args.after if args.command == 'resume' else 0
             emit(dict(key=key, status='watching', after=after))
