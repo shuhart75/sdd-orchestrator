@@ -44,7 +44,7 @@ class ProjectConnection(unittest.TestCase):
     def test_install_preserves_other_settings_and_dirty_files(self):
         dirty = self.project / 'uncommitted.md'
         dirty.write_bytes(b'work in progress')
-        original = b'{\r\n "x": ["mcpServers", {"v": "}"}], "mcpServers" : { "other":{"token":"private"}}}'
+        original = b'{\r\n "x": ["mcpServers", {"v": "}"}], "mcpServers" : { "other":{"token":"sdd-secret-sentinel-72de91"}}}'
         self.path.parent.mkdir()
         self.path.write_bytes(original)
         args = ['connect', '--project', str(self.project), '--install', '--allow-run', '--allow-control']
@@ -54,10 +54,10 @@ class ProjectConnection(unittest.TestCase):
         ):
             connect.main()
             self.assertEqual('installed', json.loads(output.call_args.args[0])['status'])
-            self.assertNotIn('private', str(output.call_args))
+            self.assertNotIn('sdd-secret-sentinel-72de91', str(output.call_args))
             data = self.path.read_bytes()
             self.assertIn(b'\r\n "x"', data)
-            self.assertTrue(data.endswith(b' "other":{"token":"private"}}}'))
+            self.assertTrue(data.endswith(b' "other":{"token":"sdd-secret-sentinel-72de91"}}}'))
             expected = json.loads(original)
             expected['mcpServers']['sdd-lead'] = self.config
             self.assertEqual(expected, json.loads(data))
