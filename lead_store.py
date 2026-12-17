@@ -82,7 +82,10 @@ def load(project, key):
         require(
             len(delivered) >= 2
             and delivered[-1]['task'].startswith('review-')
-            and delivered[-2]['task'].startswith('control-')
+            and (
+                delivered[-2]['task'].startswith('control-')
+                or (req.get('dialogue') == 1 and delivered[-2].get('decision') == 'EDIT')
+            )
             and state['events'][-2] == delivered[-1]
             and len({e['session'] for e in delivered}) == len(delivered)
         )
@@ -135,6 +138,23 @@ def result(project, key, label, *, partial=False):
     }
 
 
+PHASES = {
+    'preparing': 'Подготовка к запуску',
+    'autonomous': 'Автономная работа начата',
+    'attention': 'Требуется решение',
+    'finished': 'Работа завершена',
+}
+
+
+def wait_ready(project, key, seconds):
+    end = time.monotonic() + seconds
+    while True:
+        info = snapshot(project, key)
+        if info['phase'] != 'preparing' or time.monotonic() >= end:
+            return info
+        time.sleep(0.2)
+
+
 def snapshot(project, key, after=0):
     folder, req, state = load(project, key)
     now = time.time()
@@ -149,8 +169,11 @@ def snapshot(project, key, after=0):
                 events = state['events']
         except BlockingIOError:
             pass
-    if status == 'queued' and now - events[0]['at'] > 60:
+    epoch = max(e['seq'] for e in events if e['status'] == 'queued')
+    if status == 'queued' and now - events[epoch - 1]['at'] > 60:
         status = 'launch_unconfirmed'
+    # A reserved slot or a running Python owner alone is insufficient.
+    ready = [(e['seq'], e['ready_at']) for e in events if e.get('ready_at')]
     active = {}
     for label, phase in state['tasks'].items():
         if phase != 'running':
@@ -164,6 +187,8 @@ def snapshot(project, key, after=0):
             age = now - next(
                 e['at'] for e in events if e.get('task') == label and e['status'] == 'running'
             )
+        if stats.get('root_started_at'):
+            ready.append((len(events), stats['root_started_at']))
         idle = max(0, round(age + stats.get('idle_seconds', 0)))
         active[label] = {
             'idle_s': idle,
@@ -172,23 +197,75 @@ def snapshot(project, key, after=0):
             'results': stats.get('tool_results', 0),
             'pending_calls': stats.get('pending_calls', 0),
         }
+    waiting = status in ('paused', 'question') and req.get('dialogue') == 1
+    if waiting and now - events[0]['at'] >= req['budget']:
+        status = 'budget_exhausted'
+        waiting = False
     live = status in ('queued', 'running')
     public = [
         {k: v for k, v in e.items() if k not in ('prompt_hash', 'stream', 'session')}
         for e in events[after:]
     ]
-    elapsed = max(0, round((now if live else events[-1]['at']) - events[0]['at']))
+    elapsed = max(0, round((now if live or waiting else events[-1]['at']) - events[0]['at']))
+    current = min((at for seq, at in ready if seq >= epoch), default=None)
+    first = min((at for _, at in ready), default=None)
+    incidents = [
+        {
+            'task': e['task'],
+            'seq': e['seq'],
+            'source': 'denial',
+            'after_start': bool(first and e['at'] >= first),
+        }
+        for e in events
+        if e['status'] == 'denied'
+    ]
+    cancel = (folder / 'cancel').exists()
+    if status in ('reviewed', 'returned', 'cancelled'):
+        phase = 'finished'
+    elif not live or cancel or elapsed >= req['budget']:
+        phase = 'attention'
+    elif status == 'running' and current:
+        phase = 'autonomous'
+    else:
+        phase = 'preparing'
+    dialog = {}
+    if req.get('dialogue'):
+        from lead_dialog import mailbox
+
+        entries = mailbox(folder, state)['entries']
+        incidents.extend(
+            {'seq': m['after'], 'source': 'operator', 'after_start': True}
+            for m in entries
+            if m['action'] == 'incident'
+        )
+        cursor = max((e.get('mail_cursor', 0) for e in events), default=0)
+        pausing = live and any(m['action'] == 'pause' for m in entries[cursor:])
+        if pausing:
+            phase = 'attention'
+        dialog = {
+            'dialogue': True,
+            'command_count': len(entries),
+            'pause_requested': pausing,
+            'dispatched_through': cursor,
+        }
+        if status == 'question':
+            dialog['question_task'] = next(e['task'] for e in reversed(events) if e.get('task'))
     acknowledged = not live and checked(folder / 'ack').exists()
     return {
+        **dialog,
         'key': key,
         'status': status,
         'last_seq': len(events),
         'elapsed_s': elapsed,
-        'remaining_s': max(0, req['budget'] - elapsed) if live else 0,
+        'remaining_s': max(0, req['budget'] - elapsed) if live or waiting else 0,
         'tasks': state['tasks'],
         'active': active if live else {},
         'events': public,
-        'cancel_requested': (folder / 'cancel').exists(),
+        'cancel_requested': cancel,
+        'phase': phase,
+        'phase_label': PHASES[phase],
+        'autonomous_at': current,
+        'permission_incidents': incidents,
         'acknowledged': acknowledged,
         'needs_lead': not live and not acknowledged,
     }

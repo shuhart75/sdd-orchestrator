@@ -11,7 +11,8 @@ from pathlib import Path
 
 from bootstrap import app_root, find_cli
 from controller import digest, save
-from lead_control import control, report, wait_report
+from lead_control import control, report, split_decision, wait_report
+from lead_dialog import ACTIONS, progress, send
 from lead_store import (
     attempt,
     inbox,
@@ -23,6 +24,7 @@ from lead_store import (
     snapshot,
     token,
     transport_complete,
+    wait_ready,
 )
 from managed_reads import checked, reserve
 from platform_support import FileLock, launch_process
@@ -105,6 +107,8 @@ def start(
                 'Ключ уже занят другим поручением.',
             )
             return
+        if autonomous:
+            spec['dialogue'] = 1
         require(find_cli(), 'GigaCode CLI не найден.')
         spec['materials'] = [result(project, k, t) for k, t in use]
         spec['suggestions'] = hints(app_root(), profile, ['session', 'shell', *advice])
@@ -113,13 +117,22 @@ def start(
         if review and not autonomous:
             state['tasks']['review'] = 'pending'
         log_event(folder, state, 'queued')
-        argv = [sys.executable, str(Path(__file__).resolve()), '_worker', key, state['binding']]
-        try:
-            with checked(folder / 'owner.log').open('xb') as log:
-                launch_process(argv, cwd=project, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
-        except OSError:
-            log_event(folder, state, 'launch_failed')
-            raise
+        launch_owner(project, key, folder, state)
+
+
+def launch_owner(project, key, folder, state):
+    argv = [sys.executable, str(Path(__file__).resolve()), '_worker', key, state['binding']]
+    name = 'owner.log' if len(state['events']) == 1 else f'owner-{len(state["events"])}.log'
+    try:
+        with checked(folder / name).open('xb') as log:
+            launch_process(argv, cwd=project, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+    except OSError:
+        log_event(folder, state, 'launch_failed')
+        raise
+
+
+def command(project, key, action, after, text=None, priority=False):
+    return send(project, key, action, after, launch_owner, text, priority)
 
 
 class Stop:
@@ -170,6 +183,9 @@ def run_one(folder, project, label, prompt, stop):
             set(reply['tool_calls']) - {t['tool_use_id'] for t in reply['tool_results']}
         ),
     }
+    started_at = (reply.get('activity') or {}).get('root_started_at')
+    if started_at:
+        info['ready_at'] = started_at
     if reply.get('session_id'):
         info['session'] = token(reply['session_id'].encode())
     if reply['permission_denials']:
@@ -180,6 +196,10 @@ def run_one(folder, project, label, prompt, stop):
         status = 'incomplete'
     else:
         status = 'delivered'
+        info.setdefault('ready_at', time.time())
+        role = label.split('-')[0]
+        if role in ('control', 'review') and label.startswith(role + '-'):
+            info['decision'] = split_decision(role, reply['text'])[0]
     return dict(info, status=status)
 
 
@@ -284,6 +304,12 @@ def main():
     commands.add_parser('guide', help='Инструкция для головной сессии')
     for name in (
         'run',
+        'message',
+        'incident',
+        'pause',
+        'resume',
+        'answer',
+        'progress',
         'report',
         'start',
         'watch',
@@ -298,6 +324,9 @@ def main():
         cmd.add_argument('key')
         if name in ('start', 'run'):
             cmd.add_argument('--goal', required=True)
+            cmd.add_argument(
+                '--wait-ready', type=int, default=0, help='Секунды ожидания подтверждения запуска'
+            )
             if name == 'run':
                 cmd.add_argument(
                     '--criterion', action='append', required=True, help='Повторяемый критерий готовности'
@@ -314,6 +343,14 @@ def main():
             cmd.add_argument('--budget', type=int, default=14400, help='Общий срок группы в секундах')
             cmd.add_argument('--quiet-after', type=int, default=300, help='Порог тишины для наблюдения')
             cmd.add_argument('--follow', action='store_true')
+        if name == 'progress':
+            cmd.add_argument('--preview', action='store_true')
+        if name in ('message', 'answer', 'incident'):
+            cmd.add_argument('text')
+        if name == 'message':
+            cmd.add_argument('--priority', action='store_true')
+        if name in ACTIONS and name != 'cancel':
+            cmd.add_argument('--after', type=int, required=True)
         if name == 'report':
             cmd.add_argument('--follow', action='store_true')
         if name in ('watch', 'status', 'ack'):
@@ -336,9 +373,23 @@ def main():
     key = args.key
     if args.action == '_worker':
         worker(project, key, args.binding)
+    elif args.action == 'progress':
+        emit(progress(project, key, args.preview))
+    elif args.action in ACTIONS and args.action != 'cancel':
+        emit(
+            command(
+                project,
+                key,
+                args.action,
+                args.after,
+                getattr(args, 'text', None),
+                getattr(args, 'priority', False),
+            )
+        )
     elif args.action == 'report':
         emit(wait_report(project, key) if args.follow else report(project, key))
     elif args.action in ('start', 'run'):
+        require(0 <= args.wait_ready <= 300, 'Ожидание запуска от 0 до 300 секунд.')
         start(
             project,
             key,
@@ -358,7 +409,7 @@ def main():
         elif args.follow:
             watch(project, key)
         else:
-            emit(snapshot(project, key))
+            emit(wait_ready(project, key, args.wait_ready))
     elif args.action == 'watch':
         watch(project, key, args.after)
     elif args.action == 'status':
@@ -394,11 +445,14 @@ def main():
             require(
                 (info['needs_lead'] or info['acknowledged'])
                 and info['last_seq'] == args.after
-                and info['status'] != 'launch_unconfirmed',
+                and info['status'] not in ('launch_unconfirmed', 'paused')
+                and not (info['status'] == 'question' and info.get('dialogue')),
                 'Сначала проверьте итоговое событие.',
             )
             checked(folder / 'ack').touch()
             emit({'key': key, 'acknowledged': args.after})
+        elif info.get('dialogue') and info['status'] != 'launch_unconfirmed':
+            emit(command(project, key, 'cancel', info['last_seq']))
         else:
             require(
                 info['status'] in ('running', 'queued', 'launch_unconfirmed'),
