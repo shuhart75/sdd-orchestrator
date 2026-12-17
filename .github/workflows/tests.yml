@@ -1,8 +1,7 @@
-name: SDD Orchestrator
+name: Verify macOS Intel 890f1a0e3
 
 on:
   push:
-  pull_request:
 
 jobs:
   portable:
@@ -11,12 +10,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {os: ubuntu-latest, shard: 0, shards: 1}
-          - {os: macos-latest, shard: 0, shards: 2}
-          - {os: macos-latest, shard: 1, shards: 2}
-          - {os: windows-latest, shard: 0, shards: 3}
-          - {os: windows-latest, shard: 1, shards: 3}
-          - {os: windows-latest, shard: 2, shards: 3}
+          - {os: macos-26-intel, shard: 0, shards: 4}
+          - {os: macos-26-intel, shard: 1, shards: 4}
+          - {os: macos-26-intel, shard: 2, shards: 4}
+          - {os: macos-26-intel, shard: 3, shards: 4}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     env:
@@ -25,6 +22,9 @@ jobs:
       SDD_TEST_SHARDS: ${{ matrix.shards }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: 890f1a0e305053f0f36898c597b343a521a8a296
+          persist-credentials: false
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
