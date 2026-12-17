@@ -1,0 +1,416 @@
+"""Run only what a model requests, with a shared deadline and independent review."""
+
+import os
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+from bootstrap import app_root, find_cli
+from controller import save
+from managed_reads import checked, reserve
+from platform_support import launch_process
+from read_advice import NAME, hints, profile_key
+from transport import run_session
+
+from .protocol import decision, fingerprint, legacy, make_prompt, observe, require
+from .store import (
+    attempts,
+    checkpoint,
+    folder,
+    load,
+    lock,
+    phase,
+    remaining,
+    snapshot,
+    verify,
+)
+
+
+def node(parent, task, role='control'):
+    return {
+        'parent': parent,
+        'task': task,
+        'role': role,
+        'history': [],
+        'waiting': [],
+        'final': None,
+        'candidate': None,
+    }
+
+
+def queue(project, path, req, state):
+    state['generation'] += 1
+    generation = state['generation']
+    state.update(status='queued', started=False)
+    checkpoint(path, state, 'queued', generation=generation)
+    argv = [
+        sys.executable,
+        str(Path(__file__).resolve().parents[1] / 'sdd'),
+        'v2',
+        '_worker',
+        req['key'],
+        state['binding'],
+        str(generation),
+    ]
+    try:
+        with checked(path / f'owner-{generation}.log').open('xb') as log:
+            launch_process(argv, cwd=project, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+    except OSError:
+        state['status'] = 'interrupted'
+        checkpoint(path, state, 'launch_failed')
+        raise
+
+
+def start(
+    project,
+    key,
+    *,
+    goal=None,
+    criteria=None,
+    source=None,
+    label=None,
+    jobs=3,
+    budget=5400,
+    turns=64,
+    review=None,
+    profile='default',
+    advice=(),
+    wait_ready=0,
+):
+    require(not os.environ.get('SDD_LEAD_CHILD'), 'Вложенный запуск запрещён.')
+    require(
+        all(type(v) is int for v in (jobs, budget, turns, wait_ready))
+        and 1 <= jobs <= 3
+        and 1 <= budget <= 86400
+        and 1 <= turns <= 1000
+        and 0 <= wait_ready <= 60,
+        'Проверьте jobs, budget, turns и wait_ready.',
+    )
+    require(
+        isinstance(profile, str)
+        and isinstance(advice, (list, tuple))
+        and all(isinstance(t, str) and NAME.fullmatch(t) for t in advice)
+    )
+    profile_key(profile)
+    path = folder(project, key)
+    if source is not None:
+        require(
+            goal is criteria is review is None and isinstance(source, str) and isinstance(label, str)
+        )
+        spec = legacy(project, source, label)
+    else:
+        require(
+            label is None
+            and isinstance(criteria, (tuple, list))
+            and criteria
+            and all(isinstance(t, str) and t.strip() for t in [goal, *criteria, review or 'default'])
+            and (review is None or isinstance(review, str) and review.strip()),
+            'Нужны цель и критерии.',
+        )
+        spec = {'goal': goal, 'criteria': list(criteria), 'review': review}
+    req = dict(
+        schema=1,
+        key=key,
+        project=str(project),
+        jobs=jobs,
+        budget=budget,
+        turns=turns,
+        profile=profile,
+        topics=list(advice),
+        **spec,
+    )
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with lock(path):
+        request = checked(path / 'request.json')
+        if request.exists():
+            saved, _ = load(path)
+            require(
+                {k: v for k, v in saved.items() if k not in ('started', 'advice')} == req,
+                'Ключ занят другим поручением.',
+            )
+        else:
+            require(find_cli(), 'GigaCode CLI не найден.')
+            req.update(
+                started=time.time(), advice=hints(app_root(), profile, ['session', 'shell', *advice])
+            )
+            root = node(None, req['goal'])
+            state = {
+                'binding': fingerprint(req),
+                'generation': 0,
+                'count': 0,
+                'events': [],
+                'receipts': {},
+                'nodes': [root],
+                'active': [],
+                'messages': [],
+                'commands': [],
+                'sent': 0,
+                'pause': False,
+            }
+            if 'seed' in req:
+                item = dict(req['seed'], id=0, node=0, role='control')
+                state['receipts']['0'] = item
+                root['history'].append(0)
+                if item['action'] == 'DRAFT':
+                    root.update(role='review', candidate=0)
+            save(request, req)
+            queue(project, path, req, state)
+    until = time.monotonic() + wait_ready
+    while True:
+        info = snapshot(project, key, after=None)
+        if info['phase'] != 'preparing' or time.monotonic() >= until:
+            return info
+        time.sleep(0.25)
+
+
+def send(project, key, action, after, text=None, priority=False):
+    require(not os.environ.get('SDD_LEAD_CHILD'), 'Недоступно из дочерней сессии.')
+    require(
+        action in ('pause', 'resume', 'message', 'cancel', 'answer') and type(after) is int and after > 0
+    )
+    require(type(priority) is bool and (not priority or action == 'message'))
+    if action in ('message', 'answer'):
+        require(isinstance(text, str) and text.strip() and len(text) <= 16000)
+    else:
+        require(text is None)
+    cmd = {'action': action, 'after': after, 'text': text, 'priority': priority}
+    path = folder(project, key)
+    with lock(path):
+        req, state = load(path)
+        status = phase(path, req, state)
+        if cmd in state['commands']:
+            return {'key': key, 'status': status, 'duplicate': True}
+        require(after == len(state['events']), 'Обновите last_seq перед отправкой.')
+        allowed = {
+            'answer': ('question',),
+            'message': ('running', 'queued', 'paused'),
+            'pause': ('running', 'queued'),
+            'resume': ('paused', 'interrupted'),
+            'cancel': ('running', 'queued', 'question', 'paused', 'interrupted'),
+        }
+        require(
+            status in allowed[action] and not (path / 'cancel').exists(), 'Проверьте состояние группы.'
+        )
+        state['commands'].append(cmd)
+        if action == 'cancel':
+            checked(path / 'cancel').touch(exist_ok=False)
+            state['status'] = 'cancelled' if status != 'running' else 'cancelling'
+        elif action == 'pause':
+            state['pause'] = True
+        elif action in ('answer', 'message'):
+            state['messages'].append(cmd)
+        if action in ('resume', 'answer'):
+            require(remaining(req) > 0, 'Срок группы истёк.')
+            state.update(pause=False, active=[])
+            queue(project, path, req, state)
+        else:
+            checkpoint(path, state, action)
+        return {
+            'key': key,
+            'status': state['status'],
+            'last_seq': len(state['events']),
+            'duplicate': False,
+        }
+
+
+class Stop:
+    def __init__(self, path, req):
+        self.path = path / 'cancel'
+        self.deadline = time.monotonic() + remaining(req)
+
+    def left(self):
+        return max(0, self.deadline - time.monotonic())
+
+    def is_set(self):
+        return self.left() <= 0 or self.path.exists()
+
+
+def execute(project, path, entry, prompt, stop):
+    slots = checked(app_root() / 'delegations')
+    slots.mkdir(mode=0o700, parents=True, exist_ok=True)
+    log = attempts(path, entry['id'])
+    with reserve(slots, stop, stop.left()) as acquired:
+        if not acquired or stop.is_set():
+            return {'text': '', 'complete': False, 'errors': ['not_started']}
+        reply = run_session(
+            [find_cli()],
+            project,
+            prompt,
+            log,
+            approval_mode='plan',
+            env={**os.environ, 'SDD_LEAD_CHILD': '1'},
+            timeout_seconds=max(0.001, stop.left()),
+            stop_event=stop,
+        )
+    return observe(log, reply)
+
+
+def finish(state, index, item):
+    current = state['nodes'][index]
+    current['final'] = item['id']
+    parent = current['parent']
+    if parent is None:
+        if item['action'] == 'APPROVE':
+            state['status'] = 'reviewed'
+        elif item['action'] == 'ASK':
+            state['status'] = 'question'
+            state['question'] = item['text']
+            current.update(final=None, role='control')
+        else:
+            state['status'] = 'blocked'
+    else:
+        manager = state['nodes'][parent]
+        manager['waiting'].remove(index)
+        if item['action'] == 'APPROVE':
+            manager['history'].append(current['candidate'])
+        manager['history'].append(item['id'])
+
+
+def receive(req, state, entry, facts):
+    """Deliver usable text and incident evidence independently of the requested operation."""
+    index, ident, role = entry['node'], entry['id'], entry['role']
+    current = state['nodes'][index]
+    item = dict(facts, **entry, task=current['task'])
+    if item.get('session') and any(
+        r.get('session') == item['session'] for r in state['receipts'].values()
+    ):
+        item.update(complete=False, reused=True)
+    action, body = decision(role, item['text']) if item['complete'] else (None, item['text'])
+    if entry['cursor'] != len(state['messages']):
+        action = None
+        item['superseded'] = True
+    current.pop('fetch', None)
+    if action in ('READ', 'DELEGATE'):
+        tasks = [line.strip() for line in body.splitlines() if line.strip()]
+        if len(tasks) > req['jobs']:
+            action = None
+    if action == 'FETCH':
+        fields = body.split()
+        if len(fields) == 2 and all(s.isdecimal() and len(s) < 12 for s in fields):
+            number, offset = map(int, fields)
+            if number in current['history'] and offset < len(state['receipts'][str(number)]['text']):
+                current['fetch'] = [number, offset]
+        if not current.get('fetch'):
+            action = None
+    if action is None and role != 'read':
+        item['recovery'] = 'Проверь результат и продолжи с сохранённых данных в пределах исходных прав.'
+    item.update(action=action, text=body if action else item['text'])
+    state['receipts'][str(ident)] = item
+    current['history'].append(ident)
+    if role == 'read' or action in ('APPROVE', 'ASK', 'BLOCKED'):
+        finish(state, index, item)
+    elif action == 'DRAFT':
+        current.update(candidate=ident, role='review')
+    elif action in ('READ', 'DELEGATE'):
+        for task in tasks:
+            current['waiting'].append(len(state['nodes']))
+            state['nodes'].append(node(index, task, 'read' if action == 'READ' else 'control'))
+    elif action != 'FETCH':
+        current['role'] = 'control'
+    return item
+
+
+def dispatch(path, req, state):
+    prompts = {}
+    capacity = min(req['jobs'], req['turns'] - state['count'])
+    for index, current in enumerate(state['nodes']):
+        if len(prompts) >= capacity:
+            break
+        if current['final'] is not None or current['waiting']:
+            continue
+        cursor = len(state['messages'])
+        if index == 0 and state['sent'] != cursor:
+            current['role'] = 'control'
+            current.pop('fetch', None)
+        history = [verify(path, state['receipts'][str(i)]) for i in current['history']]
+        state['count'] += 1
+        number = state['count']
+        entry = {
+            'node': index,
+            'id': number,
+            'role': current['role'],
+            'cursor': cursor,
+            'target': current['candidate'] if current['role'] == 'review' else None,
+        }
+        prompts[number] = make_prompt(
+            req, current, state['messages'], history, int(remaining(req)), req['turns'] - number
+        )
+        state['active'].append(entry)
+        if index == 0:
+            state['sent'] = cursor
+    return prompts
+
+
+def worker(project, key, binding, generation):
+    require(not os.environ.get('SDD_LEAD_CHILD'), 'Вложенный запуск запрещён.')
+    path = folder(project, key)
+    with lock(path, name='owner.lock'):
+        with lock(path):
+            req, state = load(path)
+            require(
+                state['status'] == 'queued'
+                and state['binding'] == binding
+                and state['generation'] == generation,
+                'Заявка уже исполнена или заменена.',
+            )
+            state['status'] = 'running'
+            checkpoint(path, state, 'running')
+        stop = Stop(path, req)
+        with ThreadPoolExecutor(max_workers=req['jobs']) as pool:
+            while True:
+                with lock(path):
+                    req, state = load(path)
+                    if stop.is_set() or state['pause'] or state['count'] >= req['turns']:
+                        state['status'] = (
+                            'cancelled'
+                            if stop.path.exists()
+                            else 'budget_exhausted'
+                            if stop.is_set()
+                            else 'paused'
+                            if state['pause']
+                            else 'turns_exhausted'
+                        )
+                        checkpoint(path, state, state['status'])
+                        return
+                    prompts = dispatch(path, req, state)
+                    require(prompts)
+                    checkpoint(path, state, 'dispatched', tasks=state['active'])
+                futures = {
+                    pool.submit(execute, project, path, entry, prompts[entry['id']], stop): entry
+                    for entry in state['active']
+                }
+                for future in as_completed(futures):
+                    entry = futures[future]
+                    try:
+                        evidence = future.result()
+                    except Exception as exc:  # noqa: BLE001 - keep successful siblings
+                        evidence = {'text': '', 'complete': False, 'errors': [type(exc).__name__]}
+                    with lock(path):
+                        req, state = load(path)
+                        state['active'].remove(entry)
+                        if stop.is_set() or state['pause']:
+                            evidence['complete'] = False
+                        item = receive(req, state, entry, evidence)
+                        state['started'] |= bool(item.get('session'))
+                        if stop.is_set():
+                            state['status'] = 'cancelled' if stop.path.exists() else 'budget_exhausted'
+                        if state['status'] == 'reviewed':
+                            for saved in state['receipts'].values():
+                                verify(path, saved)
+                        checkpoint(
+                            path,
+                            state,
+                            'received',
+                            id=item['id'],
+                            role=item['role'],
+                            node=item['node'],
+                            action=item['action'],
+                            complete=item['complete'],
+                            incident=bool(item.get('errors') or item.get('denials')),
+                        )
+                if state['status'] != 'running':
+                    return
+                if not item['complete'] and not stop.is_set():
+                    time.sleep(min(1, stop.left()))

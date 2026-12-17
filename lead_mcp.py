@@ -125,6 +125,10 @@ class Server:
                     ['key', 'goal', 'criteria'],
                 )
             )
+        if allow_run and allow_control:
+            from v2.mcp import GUIDE, specs
+            self.tools.extend(specs(tool, KEY, TEXT))
+            self.instructions += GUIDE
         if os.environ.get('SDD_LEAD_CHILD'):
             self.tools = []
 
@@ -136,6 +140,9 @@ class Server:
             and set(spec['required']) <= args.keys() <= spec['properties'].keys(),
             'Недоступный инструмент или неверные аргументы.',
         )
+        if name.startswith('v2_'):
+            from v2.mcp import call
+            return call(self.project, name, args)
         if name == 'lead_inbox':
             return inbox(self.project)
         key = args['key']

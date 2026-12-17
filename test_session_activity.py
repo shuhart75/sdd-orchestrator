@@ -24,6 +24,7 @@ class ActivityTests(unittest.TestCase):
             summary = reader.poll()
             self.assertEqual(summary['idle_seconds'], 20)
             self.assertEqual(summary['oldest_pending_seconds'], 20)
+            self.assertEqual(summary['pending_tools'], [{'name': 'shell', 'seconds': 20}])
             reader.save(summary)
             self.assertNotIn('never-export', (Path(directory)/'activity.json').read_text())
             with path.open('ab') as stream:

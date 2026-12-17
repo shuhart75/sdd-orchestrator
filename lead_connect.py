@@ -46,6 +46,9 @@ def probe(config):
         expected.add('lead_run')
     if '--allow-control' in config['args']:
         expected.update('lead_' + a for a in ('pause', 'resume', 'cancel', 'incident', 'message', 'answer'))
+    if '--allow-run' in config['args'] and '--allow-control' in config['args']:
+        from v2.mcp import NAMES
+        expected.update(NAMES)
     require(init['serverInfo']['name'] == NAME and init.get('instructions') and sorted(expected) == names,
             'Сервер не подтвердил инструкции и ожидаемые инструменты.')
     return names
