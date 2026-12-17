@@ -17,6 +17,7 @@ class SessionActivity:
         self.events = self.calls = self.results = 0
         self.pending = {}
         self.pending_details = {}
+        self.pending_names = {}
         self.recent = []
         self.terminal = False
         self.root_started_at = None
@@ -106,12 +107,14 @@ class SessionActivity:
                 self.record(action, 'вызван; результат ещё не получен', name)
                 if isinstance(key, str) and len(self.pending) < 256:
                     self.pending[key] = self.clock()
+                    self.pending_names[key] = self.recent[-1].get('tool', 'unknown')
                     self.pending_details[key] = self.recent[-1]['action']
             elif item.get('type') == 'tool_result':
                 self.results += 1
                 key = item.get('tool_use_id')
                 if isinstance(key, str):
                     self.pending.pop(key, None)
+                    self.pending_names.pop(key, None)
                     action = self.pending_details.pop(key, 'Инструмент')
                     self.record(action, 'ошибка инструмента' if item.get('is_error') else 'ответ инструмента получен')
             elif item.get('type') == 'text' and isinstance(item.get('text'), str):
@@ -123,6 +126,8 @@ class SessionActivity:
                 'idle_seconds': round(now - self.last_event, 1),
                 'events': self.events, 'tool_calls': self.calls, 'tool_results': self.results,
                 'pending_calls': len(self.pending), 'recent_events': list(self.recent),
+                'pending_tools': [{'name': self.pending_names[key], 'seconds': round(now - at, 1)}
+                                  for key, at in self.pending.items()],
                 'pending_actions': list(self.pending_details.values())[:8], 'terminal_result': self.terminal,
                 'oldest_pending_seconds': round(now - min(self.pending.values()), 1) if self.pending else 0,
                 'rule': 'Journal activity only; not verified task progress'}
