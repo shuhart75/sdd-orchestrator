@@ -464,7 +464,192 @@ print(json.dumps(dict(type='result',subtype='success',session_id=sys.argv[1],
         self.assertEqual(-32700, rows[0]['error']['code'])
         self.assertIn('error', rows[1])
         self.assertEqual('2025-03-26', rows[2]['result']['protocolVersion'])
-        self.assertEqual(['lead_inbox', 'lead_report'], [t['name'] for t in rows[3]['result']['tools']])
+        self.assertEqual(
+            ['lead_inbox', 'lead_report', 'lead_status'], [t['name'] for t in rows[3]['result']['tools']]
+        )
         self.assertEqual(-32602, rows[4]['error']['code'])
         self.assertTrue(rows[5]['result']['isError'])
         self.assertEqual({}, rows[6]['result'])
+
+    def test_ready_requires_live_owner_and_root_signal(self):
+        from session_activity import SessionActivity
+
+        folder, _, state = self.submit()
+        self.assertEqual('preparing', store.wait_ready(self.project, 'demo', 0)['phase'])
+        with FileLock(folder / 'owner.lock'):
+            store.log_event(folder, state, 'running')
+            store.log_event(folder, state, 'running', 'A')
+            self.assertEqual('preparing', store.snapshot(self.project, 'demo')['phase'])
+            path = store.attempt(folder, 'A')
+            path.mkdir()
+            activity = SessionActivity(path / 'stdout.jsonl')
+            event = {'type': 'system', 'subtype': 'init', 'session_id': 'private'}
+            activity.observe(dict(event, parent_tool_use_id='nested'))
+            activity.save(activity.summary())
+            self.assertEqual('preparing', store.snapshot(self.project, 'demo')['phase'])
+            activity.observe(event)
+            activity.save(activity.summary())
+            self.assertEqual('autonomous', store.wait_ready(self.project, 'demo', 1)['phase'])
+        self.assertEqual('attention', store.snapshot(self.project, 'demo')['phase'])
+
+    def test_permission_after_start_recorded(self):
+        out = self.auto(
+            {'control-1': 'read\nSDD READ', 'read-2': 'deny', 'control-3': 'no access\nSDD BLOCKED'}
+        )
+        self.assertEqual('attention', out['phase'])
+        self.assertTrue(out['permission_incidents'][0]['after_start'])
+        self.assertEqual('read-2', out['permission_incidents'][0]['task'])
+
+    def test_answer_reconnects_with_same_receipts(self):
+        from lead_mcp import Server
+
+        replies = {
+            'control-1': 'Which files?\nSDD ASK',
+            'control-2': 'answer\nSDD DRAFT',
+            'review-3': 'checked\nSDD APPROVE',
+        }
+        first = self.auto(replies)
+        server = Server(self.project, allow_control=True)
+        info = server.call('lead_status', {'key': 'demo'})
+        self.assertEqual('Which files?', info['question'])
+        args = {'key': 'demo', 'after': first['last_seq'], 'text': 'only A'}
+        with self.assertRaises(ValueError):
+            Server(self.project, True).call('lead_answer', args)
+        with self.assertRaises(ValueError):
+            server.call('lead_answer', dict(args, after=2))
+        self.assertEqual('queued', server.call('lead_answer', args)['status'])
+        self.assertTrue(server.call('lead_answer', args)['duplicate'])
+        self.assertEqual(2, self.launch.call_count)
+        self.assertEqual('reviewed', self.work()['status'])
+        data = json.loads(self.sessions.call_args.args[2].splitlines()[-1])
+        self.assertEqual('only A', data['messages'][0]['text'])
+        self.assertEqual('Which files?', data['history'][0]['text'])
+        self.assertEqual(3, self.sessions.call_count)
+
+    def test_pause_priority_and_resume(self):
+        self.submit(tasks=(), criteria=['check sources'])
+        self.command('pause', 'demo', '--after', '1')
+        self.assertEqual('paused', self.work()['status'])
+        self.sessions.assert_not_called()
+        info = self.command('progress', 'demo')
+        self.command('message', 'demo', 'first A', '--priority', '--after', str(info['last_seq']))
+        self.command('resume', 'demo', '--after', str(info['last_seq']))
+        self.assertEqual('queued', self.command('status', 'demo')['status'])
+        self.assertTrue(self.command('progress', 'demo')['messages'][1]['priority'])
+        self.command('cancel', 'demo')
+        self.assertEqual('cancelled', self.work()['status'])
+
+    def test_new_instruction_during_review_prevents_stale_approval(self):
+        from lead_mcp import Server
+
+        run = lead.run_one
+
+        def hook(folder, project, label, prompt, stop):
+            if label == 'review-2':
+                srv = Server(project, allow_control=True)
+                srv.call(
+                    'lead_message', {'key': 'demo', 'text': 'check B', 'after': 2, 'priority': True}
+                )
+            return run(folder, project, label, prompt, stop)
+
+        with patch.object(lead, 'run_one', side_effect=hook):
+            final = self.auto(
+                {
+                    'control-1': 'old\nSDD DRAFT',
+                    'review-2': 'yes\nSDD APPROVE',
+                    'control-3': 'new\nSDD DRAFT',
+                    'review-4': 'yes\nSDD APPROVE',
+                }
+            )
+        self.assertEqual('new', final['answer'])
+        self.assertEqual(1, final['dispatched_through'])
+        self.assertNotIn('check B', json.dumps(store.snapshot(self.project, 'demo')))
+
+    def test_pause_during_draft_resumes_at_review(self):
+        run = lead.run_one
+
+        def hook(folder, project, label, prompt, stop):
+            if label == 'control-1':
+                lead.command(project, 'demo', 'pause', 1)
+            return run(folder, project, label, prompt, stop)
+
+        with patch.object(lead, 'run_one', side_effect=hook):
+            pause = self.auto({'control-1': 'text\nSDD DRAFT', 'review-2': 'yes\nSDD APPROVE'})
+        self.assertEqual('paused', pause['status'])
+        lead.command(self.project, 'demo', 'resume', pause['last_seq'])
+        self.assertEqual('reviewed', self.work()['status'])
+        self.assertEqual(2, self.sessions.call_count)
+
+    def test_cancel_paused_no_relaunch(self):
+        self.submit(tasks=(), criteria=['required'])
+        lead.command(self.project, 'demo', 'pause', 1)
+        state = self.work()
+        lead.command(self.project, 'demo', 'cancel', state['last_seq'])
+        self.assertEqual('cancelled', store.snapshot(self.project, 'demo')['status'])
+        self.launch.assert_called_once()
+
+    def test_local_review_edit_needs_independent_approval(self):
+        from lead_mcp import Server
+
+        out = self.auto(
+            {
+                'control-1': 'v1\nwrong ref\nSDD DRAFT',
+                'review-2': 'v1\ncorrect ref\nSDD EDIT',
+                'review-3': 'verified\nSDD APPROVE',
+            }
+        )
+        self.assertEqual('v1\ncorrect ref', out['answer'])
+        preview = Server(self.project).call('lead_status', {'key': 'demo', 'preview': True})
+        self.assertEqual(out['answer'], preview['preview']['text'])
+        self.assertEqual('review-2', preview['preview']['task'])
+        prompt = json.loads(self.sessions.call_args.args[2].splitlines()[-1])
+        self.assertEqual(2, prompt['changed_lines'][0]['line'])
+        self.assertEqual(['EDIT'], [h['decision'] for h in prompt['history']])
+        self.assertTrue(out['review_passed'])
+
+    def test_rejected_review_edit_returns_to_controller(self):
+        out = self.auto(
+            {
+                'control-1': 'draft\nSDD DRAFT',
+                'review-2': 'edit\nSDD EDIT',
+                'review-3': 'invalid\nSDD REVISE',
+                'control-4': 'no source\nSDD BLOCKED',
+            }
+        )
+        self.assertFalse(out['review_passed'])
+        self.assertEqual('blocked', out['status'])
+        self.assertNotIn('answer', out)
+
+    def test_compact_history_keeps_all_objections(self):
+        from lead_control import context
+
+        texts = [
+            {'text': str(i), 'decision': d}
+            for i, d in enumerate(['DRAFT', 'REVISE', 'DRAFT', 'REVISE', 'DRAFT'])
+        ]
+        items, _ = context(texts)
+        self.assertEqual(['1', '3', '4'], [x['text'] for x in items])
+
+    def test_operator_incident_does_not_enter_model_or_public_events(self):
+        from lead_mcp import Server
+
+        out = self.auto({'control-1': 'draft\nSDD DRAFT', 'review-2': 'ok\nSDD APPROVE'})
+        srv = Server(self.project, allow_control=True)
+        args = {'key': 'demo', 'after': out['last_seq'], 'text': 'private explanation'}
+        self.assertTrue(srv.call('lead_incident', args)['recorded'])
+        self.assertTrue(srv.call('lead_incident', args)['duplicate'])
+        info = store.snapshot(self.project, 'demo')
+        self.assertEqual('operator', info['permission_incidents'][0]['source'])
+        self.assertNotIn('private explanation', json.dumps(info))
+        self.assertEqual(2, self.sessions.call_count)
+        self.assertTrue(self.command('report', 'demo')['review_passed'])
+
+    def test_paused_deadline_and_stale_resume(self):
+        self.submit(tasks=(), criteria=['check sources'], budget=30)
+        lead.command(self.project, 'demo', 'pause', 1)
+        state = self.work()
+        with patch.object(time, 'time', return_value=time.time() + 40):
+            self.assertEqual('budget_exhausted', store.snapshot(self.project, 'demo')['status'])
+            with self.assertRaises(ValueError):
+                lead.command(self.project, 'demo', 'resume', state['last_seq'])
+        self.launch.assert_called_once()

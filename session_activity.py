@@ -19,6 +19,7 @@ class SessionActivity:
         self.pending_details = {}
         self.recent = []
         self.terminal = False
+        self.root_started_at = None
         self.buffer = b''
         self.discarding = False
 
@@ -74,6 +75,12 @@ class SessionActivity:
         if self.exec:
             self.exec.observe(event)
         self.events += 1
+        if (self.root_started_at is None and event.get('parent_tool_use_id') is None
+                and isinstance(event.get('session_id'), str) and event['session_id'].strip()
+                and not event.get('is_error') and not event.get('permission_denials')
+                and (event.get('type') == 'assistant'
+                     or (event.get('type') == 'system' and event.get('subtype') == 'init'))):
+            self.root_started_at = time.time()
         self.terminal |= event.get('type') == 'result' and not event.get('parent_tool_use_id')
         if event.get('type') == 'result' and not event.get('parent_tool_use_id'):
             self.record('Сессия вернула результат', 'ошибка' if event.get('is_error') else 'ожидает проверки контроллером')
@@ -112,7 +119,7 @@ class SessionActivity:
 
     def summary(self):
         now = self.clock()
-        return {'elapsed_seconds': round(now - self.started, 1),
+        return {'root_started_at': self.root_started_at, 'elapsed_seconds': round(now - self.started, 1),
                 'idle_seconds': round(now - self.last_event, 1),
                 'events': self.events, 'tool_calls': self.calls, 'tool_results': self.results,
                 'pending_calls': len(self.pending), 'recent_events': list(self.recent),
