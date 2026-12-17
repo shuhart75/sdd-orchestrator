@@ -2,11 +2,11 @@
 
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import lead
@@ -31,7 +31,8 @@ class ProjectConnection(unittest.TestCase):
         )
         info = json.loads(result)
         self.assertEqual('available', info['status'])
-        self.assertEqual(14, len(info['stdio']))
+        self.assertEqual(17, len(info['stdio']))
+        self.assertTrue({'v2_handoff', 'v2_note', 'v2_result'} <= set(info['stdio']))
         self.assertEqual(str(self.project), info['project'])
         self.assertEqual([], list(self.project.iterdir()))
 
@@ -116,13 +117,17 @@ class ProjectConnection(unittest.TestCase):
                 result = Server(self.project, run, control).handle(request)['result']
                 self.assertEqual(run, 'lead_run' in result['instructions'])
                 self.assertEqual(control, 'lead_answer' in result['instructions'])
+                self.assertEqual(run and control, 'v2_handoff' in result['instructions'])
+                self.assertEqual(run and control, 'read_tasks' in result['instructions'])
                 self.assertIn('review_passed', result['instructions'])
         with patch.dict(os.environ, SDD_LEAD_CHILD='1'):
             self.assertNotIn('instructions', Server(self.project, True, True).handle(request)['result'])
 
     def test_review_and_control_have_distinct_output_rules(self):
-        request = dict(goal='short', criteria=['only requested fields'], jobs=2,
-                       materials=[], suggestions=[], review=None)
+        request = {
+            'goal': 'short', 'criteria': ['only requested fields'], 'jobs': 2,
+            'materials': [], 'suggestions': [], 'review': None,
+        }
         control = prompt(request, 'control', [], 60, lead.RULES)
         review = prompt(request, 'review', [], 60, lead.RULES)
         self.assertIn('При точном формате оставь только', control)

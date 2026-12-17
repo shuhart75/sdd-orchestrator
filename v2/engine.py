@@ -4,7 +4,7 @@ import os
 import subprocess
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
 from bootstrap import app_root, find_cli
@@ -40,6 +40,12 @@ def node(parent, task, role='control'):
     }
 
 
+def enqueue(nodes, index, tasks, role):
+    for task in tasks:
+        nodes[index]['waiting'].append(len(nodes))
+        nodes.append(node(index, task, role))
+
+
 def queue(project, path, req, state):
     state['generation'] += 1
     generation = state['generation']
@@ -69,6 +75,7 @@ def start(
     *,
     goal=None,
     criteria=None,
+    read_tasks=None,
     source=None,
     label=None,
     jobs=3,
@@ -97,7 +104,9 @@ def start(
     path = folder(project, key)
     if source is not None:
         require(
-            goal is criteria is review is None and isinstance(source, str) and isinstance(label, str)
+            goal is criteria is review is read_tasks is None
+            and isinstance(source, str)
+            and isinstance(label, str)
         )
         spec = legacy(project, source, label)
     else:
@@ -105,11 +114,21 @@ def start(
             label is None
             and isinstance(criteria, (tuple, list))
             and criteria
-            and all(isinstance(t, str) and t.strip() for t in [goal, *criteria, review or 'default'])
+            and all(
+                isinstance(t, str) and t.strip() for t in [goal, *criteria, review or 'default']
+            )
             and (review is None or isinstance(review, str) and review.strip()),
             'Нужны цель и критерии.',
         )
         spec = {'goal': goal, 'criteria': list(criteria), 'review': review}
+        if read_tasks is not None:
+            require(
+                isinstance(read_tasks, (tuple, list))
+                and 0 < len(read_tasks) <= turns - 2
+                and all(isinstance(task, str) and task.strip() for task in read_tasks),
+                'Проверьте задания на чтение и оставьте ходы на сводку и ревью.',
+            )
+            spec['read_tasks'] = list(read_tasks)
     req = dict(
         schema=1,
         key=key,
@@ -133,7 +152,8 @@ def start(
         else:
             require(find_cli(), 'GigaCode CLI не найден.')
             req.update(
-                started=time.time(), advice=hints(app_root(), profile, ['session', 'shell', *advice])
+                started=time.time(),
+                advice=hints(app_root(), profile, ['session', 'shell', *advice]),
             )
             root = node(None, req['goal'])
             state = {
@@ -149,6 +169,7 @@ def start(
                 'sent': 0,
                 'pause': False,
             }
+            enqueue(state['nodes'], 0, req.get('read_tasks', []), 'read')
             if 'seed' in req:
                 item = dict(req['seed'], id=0, node=0, role='control')
                 state['receipts']['0'] = item
@@ -168,7 +189,9 @@ def start(
 def send(project, key, action, after, text=None, priority=False):
     require(not os.environ.get('SDD_LEAD_CHILD'), 'Недоступно из дочерней сессии.')
     require(
-        action in ('pause', 'resume', 'message', 'cancel', 'answer') and type(after) is int and after > 0
+        action in ('pause', 'resume', 'message', 'cancel', 'answer')
+        and type(after) is int
+        and after > 0
     )
     require(type(priority) is bool and (not priority or action == 'message'))
     if action in ('message', 'answer'):
@@ -191,7 +214,8 @@ def send(project, key, action, after, text=None, priority=False):
             'cancel': ('running', 'queued', 'question', 'paused', 'interrupted'),
         }
         require(
-            status in allowed[action] and not (path / 'cancel').exists(), 'Проверьте состояние группы.'
+            status in allowed[action] and not (path / 'cancel').exists(),
+            'Проверьте состояние группы.',
         )
         state['commands'].append(cmd)
         if action == 'cancel':
@@ -284,18 +308,25 @@ def receive(req, state, entry, facts):
     current.pop('fetch', None)
     if action in ('READ', 'DELEGATE'):
         tasks = [line.strip() for line in body.splitlines() if line.strip()]
-        if len(tasks) > req['jobs']:
+        if len(tasks) + 2 > req['turns'] - state['count']:
             action = None
+            item['recovery'] = (
+                'Список больше остатка сессий. Сократи его и оставь ходы на сводку и ревью.'
+            )
     if action == 'FETCH':
         fields = body.split()
         if len(fields) == 2 and all(s.isdecimal() and len(s) < 12 for s in fields):
             number, offset = map(int, fields)
-            if number in current['history'] and offset < len(state['receipts'][str(number)]['text']):
+            if number in current['history'] and offset < len(
+                state['receipts'][str(number)]['text']
+            ):
                 current['fetch'] = [number, offset]
         if not current.get('fetch'):
             action = None
-    if action is None and role != 'read':
-        item['recovery'] = 'Проверь результат и продолжи с сохранённых данных в пределах исходных прав.'
+    if action is None and role != 'read' and not item.get('recovery'):
+        item['recovery'] = (
+            'Проверь результат и продолжи с сохранённых данных в пределах исходных прав.'
+        )
     item.update(action=action, text=body if action else item['text'])
     state['receipts'][str(ident)] = item
     current['history'].append(ident)
@@ -304,9 +335,7 @@ def receive(req, state, entry, facts):
     elif action == 'DRAFT':
         current.update(candidate=ident, role='review')
     elif action in ('READ', 'DELEGATE'):
-        for task in tasks:
-            current['waiting'].append(len(state['nodes']))
-            state['nodes'].append(node(index, task, 'read' if action == 'READ' else 'control'))
+        enqueue(state['nodes'], index, tasks, 'read' if action == 'READ' else 'control')
     elif action != 'FETCH':
         current['role'] = 'control'
     return item
@@ -314,11 +343,12 @@ def receive(req, state, entry, facts):
 
 def dispatch(path, req, state):
     prompts = {}
-    capacity = min(req['jobs'], req['turns'] - state['count'])
+    busy = {entry['node'] for entry in state['active']}
+    capacity = min(req['jobs'] - len(busy), req['turns'] - state['count'])
     for index, current in enumerate(state['nodes']):
         if len(prompts) >= capacity:
             break
-        if current['final'] is not None or current['waiting']:
+        if index in busy or current['final'] is not None or current['waiting']:
             continue
         cursor = len(state['messages'])
         if index == 0 and state['sent'] != cursor:
@@ -359,30 +389,42 @@ def worker(project, key, binding, generation):
             checkpoint(path, state, 'running')
         stop = Stop(path, req)
         with ThreadPoolExecutor(max_workers=req['jobs']) as pool:
+            futures = {}
             while True:
                 with lock(path):
                     req, state = load(path)
-                    if stop.is_set() or state['pause'] or state['count'] >= req['turns']:
+                    # Drain active sessions before stopping. Only newly available
+                    # slots are filled, and each individual result is durable.
+                    if not futures and state['status'] != 'running':
+                        return
+                    stopping = stop.is_set()
+                    if not futures and (
+                        stopping or state['pause'] or state['count'] >= req['turns']
+                    ):
                         state['status'] = (
                             'cancelled'
                             if stop.path.exists()
                             else 'budget_exhausted'
-                            if stop.is_set()
+                            if stopping
                             else 'paused'
                             if state['pause']
                             else 'turns_exhausted'
                         )
                         checkpoint(path, state, state['status'])
                         return
-                    prompts = dispatch(path, req, state)
-                    require(prompts)
-                    checkpoint(path, state, 'dispatched', tasks=state['active'])
-                futures = {
-                    pool.submit(execute, project, path, entry, prompts[entry['id']], stop): entry
-                    for entry in state['active']
-                }
-                for future in as_completed(futures):
-                    entry = futures[future]
+                    prompts = {}
+                    if state['status'] == 'running' and not stopping and not state['pause']:
+                        prompts = dispatch(path, req, state)
+                    require(prompts or futures)
+                    batch = [e for e in state['active'] if e['id'] in prompts]
+                    if batch:
+                        checkpoint(path, state, 'dispatched', tasks=batch)
+                for entry in batch:
+                    future = pool.submit(execute, project, path, entry, prompts[entry['id']], stop)
+                    futures[future] = entry
+                done, _ = wait(futures, return_when=FIRST_COMPLETED)
+                for future in done:
+                    entry = futures.pop(future)
                     try:
                         evidence = future.result()
                     except Exception as exc:  # noqa: BLE001 - keep successful siblings
@@ -390,12 +432,15 @@ def worker(project, key, binding, generation):
                     with lock(path):
                         req, state = load(path)
                         state['active'].remove(entry)
-                        if stop.is_set() or state['pause']:
+                        stopping = stop.is_set()
+                        if stopping or (state['pause'] and entry['role'] != 'read'):
                             evidence['complete'] = False
                         item = receive(req, state, entry, evidence)
                         state['started'] |= bool(item.get('session'))
-                        if stop.is_set():
-                            state['status'] = 'cancelled' if stop.path.exists() else 'budget_exhausted'
+                        if stopping and not futures:
+                            state['status'] = (
+                                'cancelled' if stop.path.exists() else 'budget_exhausted'
+                            )
                         if state['status'] == 'reviewed':
                             for saved in state['receipts'].values():
                                 verify(path, saved)
@@ -410,7 +455,5 @@ def worker(project, key, binding, generation):
                             complete=item['complete'],
                             incident=bool(item.get('errors') or item.get('denials')),
                         )
-                if state['status'] != 'running':
-                    return
-                if not item['complete'] and not stop.is_set():
+                if not futures and not item['complete'] and not stop.is_set():
                     time.sleep(min(1, stop.left()))
