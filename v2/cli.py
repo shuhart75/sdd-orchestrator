@@ -8,7 +8,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from .engine import send, start, worker
+from .engine import revise, send, start, worker
 from .handoff import brief, handoff, note, page
 from .store import folder, inbox, load, snapshot, verify
 
@@ -103,6 +103,7 @@ def main(args):
     for name in (
         'run',
         'continue',
+        'revise',
         'status',
         'watch',
         'report',
@@ -118,7 +119,7 @@ def main(args):
     ):
         cmd = commands.add_parser(name)
         cmd.add_argument('key')
-        if name in ('run', 'continue'):
+        if name in ('run', 'continue', 'revise'):
             if name == 'run':
                 cmd.add_argument('--goal', required=True)
                 cmd.add_argument('--criterion', dest='criteria', required=True, action='append')
@@ -141,14 +142,22 @@ def main(args):
                     metavar='FILE',
                     help='Включить источник для чтения в копию.',
                 )
+            elif name == 'revise':
+                cmd.add_argument(
+                    '--from', dest='source', required=True, help='Ключ проверенной группы v2.'
+                )
+                cmd.add_argument(
+                    '--feedback', required=True, help='Замечания к предыдущей редакции.'
+                )
             else:
                 cmd.add_argument('--from-lead', dest='source', required=True)
                 cmd.add_argument('--task', dest='label', required=True)
             cmd.add_argument('--jobs', type=int, default=3)
             cmd.add_argument('--budget', type=int, default=5400)
             cmd.add_argument('--turns', type=int, default=64)
-            cmd.add_argument('--profile', default='default')
-            cmd.add_argument('--advice', default=[], action='append')
+            if name != 'revise':
+                cmd.add_argument('--profile', default='default')
+                cmd.add_argument('--advice', default=[], action='append')
             cmd.add_argument('--wait-ready', type=int, default=0)
             cmd.add_argument('--follow', action='store_true')
         elif name == '_worker':
@@ -170,9 +179,9 @@ def main(args):
                 cmd.add_argument('text')
             if name == 'message':
                 cmd.add_argument('--priority', action='store_true')
-        if name in ('run', 'continue', 'status', 'watch'):
+        if name in ('run', 'continue', 'revise', 'status', 'watch'):
             cmd.add_argument('--brief', dest='compact', action='store_true')
-        if name in ('run', 'continue', 'watch', 'report'):
+        if name in ('run', 'continue', 'revise', 'watch', 'report'):
             cmd.add_argument(
                 '--downloads',
                 action='store_true',
@@ -194,9 +203,10 @@ def main(args):
         return output(note(project, key, **values))
     compact = values.pop('compact', False)
     downloads = values.pop('downloads', False)
-    if action in ('run', 'continue'):
+    if action in ('run', 'continue', 'revise'):
         follow = values.pop('follow')
-        info = start(project, key, **values)
+        launch = revise if action == 'revise' else start
+        info = launch(project, key, **values)
         if not downloads:
             output(brief(info) if compact else info)
         if follow or downloads:

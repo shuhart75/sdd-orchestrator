@@ -87,6 +87,26 @@ def originals(path, state):
     return texts
 
 
+def inherit(path, plan, old, result):
+    """Carry edits only over identical originals. Leave conflicts to the model."""
+    current = originals(path, {'proposal': plan})
+    changes = {}
+    carried = {}
+    conflicts = {}
+    for name in sorted(old.keys() | current.keys()):
+        if old.get(name) != current.get(name):
+            changes[name] = difference(name, old.get(name, ''), current.get(name, ''))
+        if name in old and result[name] != old[name]:
+            if name not in changes:
+                carried[name] = result[name]
+            elif result[name] != current.get(name):
+                conflicts[name] = difference(name, old[name], result[name])
+    plan['pending'] = list(conflicts)
+    plan['carried'] = {k: sha(v) for k, v in carried.items()}
+    save(checked(path / 'carried.json'), carried)
+    return changes, conflicts
+
+
 @contextmanager
 def workspace(path, files):
     """No Git worktree, inherited project settings or shared output directory."""
@@ -148,30 +168,41 @@ def view(path, req, state, versions=None):
     plan = state['proposal']
     if versions is None:
         versions = plan['versions']
+    inherited = plan.get('carried', {})
+    if inherited:
+        carried = read(checked(path / 'carried.json'))
+        require({k: sha(v) for k, v in carried.items()} == inherited)
+        files.update(carried)
     for name, number in sorted(versions.items()):
         item = state['receipts'][str(number)]
         require(item['file'] == name and item['role'] == 'edit' and item['complete'])
         text = read(checked(path / f'edit-{number}.json'))
         require(sha(text) == item['output_sha256'], 'Изменился результат исполнителя.')
         files[name] = text
+    for name in sorted(versions.keys() | inherited.keys()):
+        text = files[name]
         if text != original[name]:
             changes.append(
                 {
                     'file': name,
-                    'id': number,
+                    'id': versions.get(name),
                     'before': sha(original[name]),
                     'after': sha(text),
                 }
             )
             diffs.append(difference(name, original[name], text))
     diff = ''.join(diffs)
-    revision = fingerprint([plan['base'], versions, sha(diff)])
+    identity = [plan['base'], versions, sha(diff)]
+    if 'revision_of' in req:
+        identity.extend([state['binding'], inherited])
+    revision = fingerprint(identity)
     return files, {
         'revision': revision,
         'base': plan['base'],
         'targets': {str(i): name for i, name in enumerate(req['proposal']['targets'], 1)},
         'sources': sorted(files),
         'versions': dict(versions),
+        'inherited': sorted(inherited.keys() - versions.keys()),
         'pending': list(plan['pending']),
         'changes': changes,
         'diff': diff,

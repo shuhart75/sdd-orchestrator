@@ -15,7 +15,7 @@ from platform_support import launch_process
 from read_advice import NAME, hints, profile_key
 from transport import run_session
 
-from . import proposals
+from . import proposals, revisions
 from .execution import execution
 from .protocol import decision, fingerprint, legacy, make_prompt, observe, require
 from .store import (
@@ -72,6 +72,17 @@ def queue(project, path, req, state):
         raise
 
 
+def _limits(jobs, budget, turns, wait_ready):
+    require(
+        all(type(v) is int for v in (jobs, budget, turns, wait_ready))
+        and 1 <= jobs <= 3
+        and 1 <= budget <= 86400
+        and 1 <= turns <= 1000
+        and 0 <= wait_ready <= 60,
+        'Проверьте jobs, budget, turns и wait_ready.',
+    )
+
+
 def start(
     project,
     key,
@@ -95,14 +106,7 @@ def start(
     wait_ready=0,
 ):
     require(not os.environ.get('SDD_LEAD_CHILD'), 'Вложенный запуск запрещён.')
-    require(
-        all(type(v) is int for v in (jobs, budget, turns, wait_ready))
-        and 1 <= jobs <= 3
-        and 1 <= budget <= 86400
-        and 1 <= turns <= 1000
-        and 0 <= wait_ready <= 60,
-        'Проверьте jobs, budget, turns и wait_ready.',
-    )
+    _limits(jobs, budget, turns, wait_ready)
     require(
         isinstance(profile, str)
         and isinstance(advice, (list, tuple))
@@ -178,20 +182,60 @@ def start(
         topics=list(advice),
         **spec,
     )
+    return _launch(project, path, req, wait_ready)
+
+
+def revise(project, key, *, source, feedback, jobs=3, budget=5400, turns=64, wait_ready=0):
+    require(not os.environ.get('SDD_LEAD_CHILD'), 'Вложенный запуск запрещён.')
+    require(key != source, 'Для новой редакции укажите новый ключ.')
+    require(
+        isinstance(feedback, str) and feedback.strip() and len(feedback) <= 16000,
+        'Нужны замечания к результату объёмом до 16000 символов.',
+    )
+    _limits(jobs, budget, turns, wait_ready)
+    require(turns >= 2, 'Оставьте ходы для ответа и ревью.')
+    folder(project, source)
+    req = {
+        'schema': 1,
+        'key': key,
+        'project': str(project),
+        'jobs': jobs,
+        'budget': budget,
+        'turns': turns,
+    }
+    return _launch(project, folder(project, key), req, wait_ready, source, feedback)
+
+
+def _launch(project, path, req, wait_ready, source=None, feedback=None):
+    key = req['key']
+    spec = dict(req)
+    if source is not None:
+        spec.update(source=source, feedback=feedback)
+    identity = fingerprint(spec)
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
     with lock(path):
         request = checked(path / 'request.json')
         if request.exists():
             saved, _ = load(path)
-            require(
-                {k: v for k, v in saved.items() if k not in ('started', 'advice')} == req,
-                'Ключ занят другим поручением.',
-            )
+            if 'revision_of' in saved:
+                same = source is not None and saved['revision_request'] == identity
+            else:
+                same = (
+                    source is None
+                    and {k: v for k, v in saved.items() if k not in ('started', 'advice')} == req
+                )
+            require(same, 'Ключ занят другим поручением.')
         else:
             require(find_cli(), 'GigaCode CLI не найден.')
+            plan = None
+            if source is not None:
+                plan = revisions.prepare(path, req, source, feedback)
+                req['revision_request'] = identity
+                minimum = (4 if plan else 2) + int('preflight' in req)
+                require(req['turns'] >= minimum, 'Оставьте ходы на доработку и ревью.')
             req.update(
                 started=time.time(),
-                advice=hints(app_root(), profile, ['session', 'shell', *advice]),
+                advice=hints(app_root(), req['profile'], ['session', 'shell', *req['topics']]),
             )
             root = node(None, req['goal'])
             state = {
@@ -208,7 +252,7 @@ def start(
                 'pause': False,
             }
             if 'proposal' in req:
-                state['proposal'] = proposals.freeze(project, path, req['proposal'])
+                state['proposal'] = plan or proposals.freeze(project, path, req['proposal'])
             if 'preflight' in req:
                 root['role'] = 'preflight'
             else:
@@ -314,7 +358,7 @@ def execute(project, path, entry, prompt, stop, files=None):
                 timeout_seconds=max(0.001, stop.left()),
                 stop_event=stop,
             )
-            evidence = observe(log, reply)
+            evidence = observe(log, reply, entry.get('summary_file'))
             if files is not None and not proposals.unchanged(cwd, files):
                 evidence['complete'] = False
                 evidence['errors'].append('Изменение рабочей копии вне протокола предложений.')
@@ -352,8 +396,9 @@ def receive(req, state, entry, facts, path=None):
     index, ident, role = entry['node'], entry['id'], entry['role']
     current = state['nodes'][index]
     item = dict(facts, **entry, task=current['task'])
-    if item.get('session') and any(
-        r.get('session') == item['session'] for r in state['receipts'].values()
+    if item.get('session') and (
+        item['session'] in req.get('previous', {}).get('sessions', [])
+        or any(r.get('session') == item['session'] for r in state['receipts'].values())
     ):
         item.update(complete=False, reused=True)
     action, body = decision(role, item['text']) if item['complete'] else (None, item['text'])
@@ -361,6 +406,14 @@ def receive(req, state, entry, facts, path=None):
         action = None
         item['superseded'] = True
     current.pop('fetch', None)
+    if entry.get('summary_in_prompt'):
+        item['summary_delivery'] = 'prompt'
+    if action == 'APPROVE' and item.get('summary_delivery') == 'unobserved':
+        # Preserve the independent assessment. Deliver the draft directly once if
+        # the CLI provided no evidence of delivery, regardless of the reason.
+        current['fetch'] = [entry['target'], 0]
+        item.update(undelivered_summary=True, recovery='Нужна передача сводки проверяющему.')
+        action = None
     if action in ('READ', 'DELEGATE', 'EDIT'):
         tasks = [line.strip() for line in body.splitlines() if line.strip()]
         if len(tasks) + 2 > req['turns'] - state['count']:
@@ -393,7 +446,17 @@ def receive(req, state, entry, facts, path=None):
             )
     if action == 'FETCH':
         fields = body.split()
-        if len(fields) == 2 and all(s.isdecimal() and len(s) < 12 for s in fields):
+        if (
+            index == 0
+            and len(fields) == 3
+            and fields[0] == 'prior'
+            and all(s.isdecimal() and len(s) <= 12 for s in fields[1:])
+        ):
+            number, offset = map(int, fields[1:])
+            prior = req.get('previous', {}).get('index', [])
+            if 1 <= number <= len(prior) and offset < prior[number - 1]['length']:
+                current['fetch'] = ['prior', number, offset]
+        elif len(fields) == 2 and all(s.isdecimal() and len(s) < 12 for s in fields):
             number, offset = map(int, fields)
             if number in current['history'] and offset < len(
                 state['receipts'][str(number)]['text']
@@ -427,7 +490,7 @@ def receive(req, state, entry, facts, path=None):
         current.update(candidate=ident, role='review')
     elif action in ('READ', 'DELEGATE'):
         enqueue(state['nodes'], index, tasks, 'read' if action == 'READ' else 'control')
-    elif action != 'FETCH':
+    elif action != 'FETCH' and not item.get('undelivered_summary'):
         current['role'] = 'control'
     return item
 
@@ -473,9 +536,20 @@ def dispatch(path, req, state):
                 )
                 proposal['file'] = name
             if current['role'] == 'review' and index == 0:
-                require(
-                    state['receipts'][str(current['candidate'])]['revision'] == entry['revision']
-                )
+                draft = state['receipts'][str(current['candidate'])]
+                require(draft['revision'] == entry['revision'])
+                name = 'SDD-review-' + fingerprint(draft['text']) + '.txt'
+                occupied = {n.split('/')[0].casefold() for n in files}
+                while name.casefold() in occupied:
+                    name = '_' + name
+                files[name] = draft['text']
+                proposal['summary_file'] = name
+                if current.get('fetch') == [draft['id'], 0]:
+                    entry['summary_in_prompt'] = True
+                else:
+                    entry['summary_file'] = name
+        fetch = current.get('fetch', [])
+        archived = revisions.archive(path, req)[fetch[1] - 1] if fetch[:1] == ['prior'] else None
         prompt = make_prompt(
             req,
             current,
@@ -486,6 +560,7 @@ def dispatch(path, req, state):
             prior,
             preflight,
             proposal,
+            archived,
         )
         prompts[number] = (prompt, files)
         state['active'].append(entry)

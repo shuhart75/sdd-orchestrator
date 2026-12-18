@@ -80,6 +80,8 @@ def execution(req, state, *, details=False):
                         'file',
                         'input_sha256',
                         'output_sha256',
+                        'summary_delivery',
+                        'undelivered_summary',
                         'recovery',
                     )
                     if key in r
