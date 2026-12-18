@@ -456,13 +456,16 @@ def run_session(cli: list[str], cwd: Path, prompt: str, log_dir: Path,
                 approval_mode="auto-edit", timeout_seconds=3600,
                 env: dict | None = None,
                 stop_event: threading.Event | None = None,
-                cleanup_guard=None, activity_callback=None, idle_timeout_seconds=None) -> dict:
+                cleanup_guard=None, activity_callback=None, idle_timeout_seconds=None,
+                measure_process=False) -> dict:
     """Run a fresh session with stdin task and stream-json output.
 
     cli is an argv prefix, normally ["gigacode"]. env is a complete environment
     when supplied; omitted variables must not leak back from the parent process.
     log_dir is private (0700), logs are 0600 and never overwritten. Validation
     errors raise ValueError; launch/CLI failures return unsuccessful diagnostics.
+    With measure_process, two or more live probes provide a monotonic interval
+    in nanoseconds. Keep this opt-in to preserve existing receipt formats.
     No shell interpolation, token limits or iteration limits are introduced.
     """
     if not cli or not all(isinstance(x, str) and x for x in cli):
@@ -509,13 +512,14 @@ def run_session(cli: list[str], cwd: Path, prompt: str, log_dir: Path,
                 while True:
                     # Only count intervals bounded by successful liveness probes.
                     # Slot waits, saving replies and process cleanup are excluded.
-                    before_poll = time.monotonic_ns()
+                    before_poll = time.monotonic_ns() if measure_process else None
                     if process.poll() is not None:
                         break
-                    if live_from is None:
-                        live_from = time.monotonic_ns()
-                    else:
-                        live_through = before_poll
+                    if measure_process:
+                        if live_from is None:
+                            live_from = time.monotonic_ns()
+                        else:
+                            live_through = before_poll
                     now = time.monotonic()
                     if now >= next_poll:
                         summary = activity.poll()
@@ -545,7 +549,7 @@ def run_session(cli: list[str], cwd: Path, prompt: str, log_dir: Path,
         raise
     result = parse_events(events_path)
     if live_through is not None and live_through > live_from:
-        result['process_interval_ns'] = (live_from, live_through)
+        result['process_interval_ns'] = [live_from, live_through]
     if activity is not None:
         summary = activity.poll(final=True)
         activity.save(summary)

@@ -72,6 +72,7 @@ print(json.dumps({"type":"result", "subtype":"success", "is_error":False,
         self.assertEqual(result["returncode"], 0)
         self.assertEqual(result["session_id"], "s-1")
         self.assertEqual(result["text"], "done")
+        self.assertNotIn("process_interval_ns", result)
         if os.name == "posix":
             self.assertEqual(stat.S_IMODE((self.root / "logs").stat().st_mode), 0o700)
             for name in ("prompt.txt", "stdout.jsonl", "stderr.log"):
@@ -80,7 +81,11 @@ print(json.dumps({"type":"result", "subtype":"success", "is_error":False,
     def test_silent_session_stops_with_preserved_activity(self):
         updates = []
         result = self.run_cli('time.sleep(30)', timeout_seconds=10,
-                              idle_timeout_seconds=1, activity_callback=updates.append)
+                              idle_timeout_seconds=1, activity_callback=updates.append,
+                              measure_process=True)
+        interval = result['process_interval_ns']
+        self.assertLess(*interval)
+        self.assertEqual(interval, json.loads(json.dumps(interval)))
         self.assertTrue(result['idle_timeout'])
         self.assertTrue(result['timed_out'])
         self.assertFalse(result['ok'])

@@ -287,6 +287,7 @@ def execute(project, path, entry, prompt, stop):
             prompt,
             log,
             approval_mode='plan',
+            measure_process=True,
             env={**os.environ, 'SDD_LEAD_CHILD': '1'},
             timeout_seconds=max(0.001, stop.left()),
             stop_event=stop,
