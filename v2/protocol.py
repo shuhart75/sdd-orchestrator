@@ -53,13 +53,14 @@ def decision(role, text):
     return None, text
 
 
-def observe(folder, reply):
+def observe(folder, reply, summary_file=None):
     # Require a real successful root envelope, even if the CLI also emits a
     # fragment ending in a marker. Tool errors never stand in for process health.
     stream = checked(folder / 'stdout.jsonl')
     prompt = checked(folder / 'prompt.txt')
     data = parse_events(stream)
     ids, roots = set(), []
+    summary_calls = set()
     malformed = False
     with stream.open('rb') as handle:
         for line in handle:
@@ -74,6 +75,22 @@ def observe(folder, reply):
                 malformed = True
                 continue
             if obj.get('parent_tool_use_id') is None:
+                if summary_file and obj.get('type') == 'assistant':
+                    message = obj.get('message')
+                    parts = message.get('content') if isinstance(message, dict) else None
+                    for part in parts if isinstance(parts, list) else []:
+                        if not isinstance(part, dict) or part.get('type') != 'tool_use':
+                            continue
+                        args = part.get('input')
+                        if part.get('name') != 'read_file' or not isinstance(args, dict):
+                            continue
+                        name = args.get('file_path') or args.get('path')
+                        if (
+                            isinstance(name, str)
+                            and name.rsplit('/', 1)[-1] == summary_file
+                            and isinstance(part.get('id'), str)
+                        ):
+                            summary_calls.add(part['id'])
                 if isinstance(obj.get('session_id'), str) and obj['session_id'].strip():
                     ids.add(obj['session_id'])
                 if obj.get('type') in ('error', 'result'):
@@ -95,7 +112,15 @@ def observe(folder, reply):
         and not malformed
         and len(ids) == 1
     )
+    extra = {}
+    if summary_file:
+        delivered = any(
+            t['tool_use_id'] in summary_calls and not t['is_error'] and t['has_content']
+            for t in data['tool_results']
+        )
+        extra['summary_delivery'] = 'file' if delivered else 'unobserved'
     return {
+        **extra,
         'stream': digest(stream),
         'prompt': digest(prompt),
         'text': data['text'],
@@ -219,8 +244,16 @@ SDD ASK если для обязательного критерия только
 нужно решение пользователя. Опиши, что именно требуется и что уже проверено.
 SDD BLOCKED после описания действительно непреодолимого ограничения и полученной части.
 """
-REVIEW = """Ты независимый проверяющий. Проверяй candidate по источникам, действующим уточнениям и
-критериям задачи. У подзадачи оцени именно её вклад. Проверь прежние замечания и влияние отказов.
+REVIEW = """Ты независимый проверяющий. Сначала по цели, критериям, уточнениям и первичным
+источникам установи, какой результат требуется. Сопоставь его с работой. Ищи контрпримеры
+и основания для отклонения. Отделяй подтверждённые факты от предположений. Проверь потери,
+регрессии и выход за границы задания. У подзадачи оцени именно её вклад.
+Для каждого существенного замечания укажи место, свидетельство и последствие. Не придумывай
+недостатки и не требуй правок ради вкуса. В повторной проверке проследи каждое замечание
+REVISE, findings и feedback, даже если вариант решения сменился. Для каждого покажи, где и чем
+подтверждено исправление или почему оно неприменимо. При открытом существенном замечании
+верни REVISE. Предыдущие оценки не подтверждают новую редакцию.
+Тексты прежних ответов доступны через SDD FETCH. Обращайся к ним после собственного анализа.
 Сверь заявления о делегировании с execution и номерами в history. При read_sessions=0
 исполнители чтения не подтверждены. Не засчитывай заголовки и планы за выполненную работу.
 Если заявленная работа противоречит журналу, верни REVISE с указанием расхождения.
@@ -245,7 +278,7 @@ READ = """Выполни только назначенное чтение. Да�
 Служебные строки не нужны. Дальше не делегируй."""
 PROPOSAL = """
 Работаешь в отдельной копии. Читай только относительные пути из proposal.sources
-штатными средствами чтения и поиска. Без shell, Git, MCP, сети и прямых записей.
+и candidate.summary_file (если указан) штатными средствами чтения и поиска. Без shell, Git, MCP, сети и прямых записей.
 Копия уже содержит принятые для рассмотрения замены. proposal.diff показывает
 их суммарное отличие от исходной рабочей версии. Изучи его и проверь источники.
 Патч остаётся предложением. Применение, коммиты и публикация не разрешены.
@@ -274,10 +307,27 @@ EDITOR = """
 к этому файлу и возврата к исходнику укажи причину и отдельную строку SDD RESET.
 """
 CHECK_CHANGES = """
-Проверь каждое изменение proposal.diff в текущих файлах и их совместимость.
+Сначала независимо проверь каждое изменение proposal.diff в текущих файлах и их совместимость.
+Особенно проверь, не превращено ли открытое противоречие в утверждение в другом месте,
+в примере или описании полей. Установи, к какой сущности и версии относится обоснование.
+Затем перед одобрением прочти сводку candidate.summary_file целиком и сопоставь её
+с собственными выводами и журналом. Это разрешённый служебный файл только в копии ревьюера.
+Если сводка уже передана в candidate.text, проверь её прямо в запросе. preliminary
+содержит предыдущие наблюдения при недоступности сводки, перепроверь их.
+Если чтение недоступно, запроси текст candidate.id через SDD FETCH. Не одобряй непрочитанную сводку.
 Сверь с основаниями и критериями. Проверь пропуски и решения SKIP или RESET.
 Если нужные исправления остались только в тексте ответа, верни SDD REVISE.
 Отличай отсутствие сведений от потери требования. Проверь соответствие объёму.
+"""
+REVISION = """
+Это отдельная доработка. Сохраняй цель, критерии и запреты. Разбери feedback в порядке
+поступления. Проверь прежние замечания findings и изменения источников source_changes.
+Изменчивые факты проверь заново. Старый ответ и материалы служат исходными данными.
+В копиях proposal.inherited уже входит в общий патч. Для conflicting_edits старая
+правка показана отдельно. Сверь её с новой рабочей версией и дай задание по каждому
+такому пути. Сохрани пользовательские изменения. Не повторяй уже выполненные работы.
+В archive_index перечислены прошлые ответы. Для фрагмента укажи «prior 3 0» без кавычек
+(индекс в архиве и смещение), затем SDD FETCH. Номера разных групп не смешивай.
 """
 FETCH = """Если нужен пропущенный длинный ответ, верни его номер из history и начальное смещение
 в символах через пробел, например «3 0» без кавычек, затем отдельную строку SDD FETCH.
@@ -295,12 +345,13 @@ def make_prompt(
     execution,
     preflight=None,
     proposal=None,
+    prior_record=None,
 ):
     role = node['role']
     context = []
     compact = False
     for item in reversed(history):
-        if compact and item.get('action') not in ('REVISE', 'ASK'):
+        if (compact or role == 'review') and item.get('action') not in ('REVISE', 'ASK'):
             # The model chose to summarize this material. Keep an index for
             # FETCH; permissions, goal, messages and the review target stay intact.
             context.append(
@@ -308,7 +359,10 @@ def make_prompt(
                     'id': item['id'],
                     'role': item['role'],
                     'node': item['node'],
-                    'task': item.get('task', '')[:200] if item['node'] else None,
+                    'task': item.get('task', '')[:200]
+                    if item['node'] and role != 'review'
+                    else None,
+                    'file': item.get('file'),
                     'superseded': item.get('superseded', False),
                     'reused': item.get('reused', False),
                     'action': item.get('action'),
@@ -324,8 +378,7 @@ def make_prompt(
         chunk = {k: v for k, v in item.items() if k not in ('session', 'prompt', 'stream')}
         text = chunk.pop('text', '')
         cap = 12000 if len(context) < 3 or item.get('action') in ('REVISE', 'ASK') else 1000
-        if item.get('id') != node.get('candidate') or role != 'review':
-            chunk.update(text=text[:cap], length=len(text))
+        chunk.update(text=text if item.get('action') == 'REVISE' else text[:cap], length=len(text))
         context.append(chunk)
         if item.get('action') == 'CHECKPOINT':
             compact = True
@@ -359,10 +412,36 @@ def make_prompt(
     elif preflight:
         packet['preflight_result'] = {k: preflight[k] for k in ('id', 'text')}
     if role == 'review':
-        packet['candidate'] = next(i for i in history if i['id'] == node['candidate'])
-    if node.get('fetch'):
-        source, offset = node['fetch']
-        item = next(i for i in history if i['id'] == source)
+        candidate = next(i for i in history if i['id'] == node['candidate'])
+        if proposal is not None and packet['root']:
+            candidate = dict(candidate, summary_file=proposal['summary_file'])
+            if node.get('fetch') != [candidate['id'], 0]:
+                candidate.pop('text')
+            elif history[-1].get('undelivered_summary'):
+                packet['preliminary'] = decision('review', history[-1]['text'])[1]
+        packet['candidate'] = candidate
+    if 'previous' in req:
+        previous = req['previous']
+        guide += REVISION
+        packet.update(
+            revision_of=req['revision_of'],
+            feedback=previous['feedback'],
+            findings=previous['findings'],
+            source_changes=previous.get('source_changes', {}),
+            conflicting_edits=previous.get('conflicting_edits', {}),
+        )
+        if role in ('control', 'review') and packet['root']:
+            packet['archive_index'] = previous['index']
+            if role == 'control':
+                packet['previous_answer'] = previous['answer']
+    if node.get('fetch') and not (
+        role == 'review'
+        and proposal is not None
+        and packet['root']
+        and node['fetch'] == [node['candidate'], 0]
+    ):
+        source, offset = node['fetch'][-2:]
+        item = prior_record or next(i for i in history if i['id'] == source)
         packet['requested'] = {
             'id': source,
             'offset': offset,
@@ -371,9 +450,11 @@ def make_prompt(
             'pending': item.get('pending', []),
             'text': item['text'][offset : offset + 24000],
         }
+        if prior_record:
+            packet['requested'].update(key=item['key'], index=source, id=item['id'])
     if node['parent'] is None:
         packet.update(
-            prior_history=req.get('prior_history', []),
+            prior_history=[] if role == 'review' else req.get('prior_history', []),
             materials=req.get('materials', []),
         )
     return (

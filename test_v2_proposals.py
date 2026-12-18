@@ -150,7 +150,8 @@ class Proposals(unittest.TestCase):
         self.assertTrue(out['review_passed'])
         self.assertFalse(out['proposal']['changes'])
         self.assertNotIn('diff', out['proposal'])
-        self.assertEqual(self.trees[1][1], self.trees[9][1])
+        summary = self.calls[-1]['candidate']['summary_file']
+        self.assertEqual({**self.trees[1][1], summary: b'answer'}, self.trees[9][1])
 
     def test_read_only_cannot_enable_edits_by_prompt(self):
         test_v2.Runtime.start(self)

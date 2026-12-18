@@ -28,6 +28,11 @@ sid, mode, text = sys.argv[1:4]
 def emit(**kw):
     print(json.dumps(dict(session_id=sid, **kw)),flush=True)
 emit(type='system',subtype='init')
+summary = data.get('candidate', {}).get('summary_file')
+if summary and mode != 'skip_summary':
+    emit(type='assistant',message={'content':[dict(type='tool_use',id='summary',name='read_file',input={'file_path':summary})]})
+    with open(summary, encoding='utf-8') as f:
+        emit(type='user',message={'content':[dict(type='tool_result',tool_use_id='summary',content=f.read())]})
 if mode in ('deny','pending'):
     emit(type='assistant',message={'content':[dict(type='tool_use',id='t',name='run_shell_command')]})
 if mode=='deny':

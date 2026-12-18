@@ -1,10 +1,19 @@
 """Thin interactive interface. Only exposed to a client with both run and control grants."""
 
-from .engine import send, start
+from .engine import revise, send, start
 from .handoff import handoff, note, page
 from .store import inbox, snapshot
 
-NAMES = {'v2_run', 'v2_status', 'v2_control', 'v2_inbox', 'v2_handoff', 'v2_note', 'v2_result'}
+NAMES = {
+    'v2_run',
+    'v2_revise',
+    'v2_status',
+    'v2_control',
+    'v2_inbox',
+    'v2_handoff',
+    'v2_note',
+    'v2_result',
+}
 GUIDE = (
     'Ты ведущий. Соблюдай правила проекта. Простое делай сам. Оставь за собой действия, '
     'закреплённые за ведущим. При местных правках различай рабочие файлы и версию в Git, '
@@ -20,6 +29,8 @@ GUIDE = (
     'Проверяй делегирование по execution в v2_handoff, затем читай ответ по частям. '
     'Назови ключ и фазу. Только autonomous подтверждает старт. При потере ответа проверь '
     'тот же ключ через v2_handoff. Не запускай цикл опроса или повторную группу. '
+    'Для доработки уже проверенного результата по просьбе пользователя вызови v2_revise '
+    'с новым key, прежним ключом source и замечаниями feedback. Границы остаются прежними. '
     'Для v2 используй v2_control с after=last_seq. При question получи недостающее '
     'свидетельство в пределах прав или спроси пользователя. Его решение передавай явно. '
     'При конфликте перечитай состояние. Проверь reviewed, review_passed=true, ответ и '
@@ -108,6 +119,20 @@ def specs(tool, key, text):
             ['key'],
         ),
         tool(
+            'v2_revise',
+            'Новая редакция проверенной группы v2. Сохраняет цель, критерии и ограничения. '
+            'Не меняет предыдущую группу и файлы проекта. Нужны новый key и исходный source.',
+            {
+                'key': key,
+                'source': key,
+                'feedback': dict(text, maxLength=16000),
+                'jobs': {'type': 'integer', 'minimum': 1, 'maximum': 3},
+                'budget': {'type': 'integer', 'minimum': 1, 'maximum': 86400},
+                'turns': {'type': 'integer', 'minimum': 2, 'maximum': 1000},
+            },
+            ['key', 'source', 'feedback'],
+        ),
+        tool(
             'v2_control',
             'Передать команду по последнему last_seq. Для answer и message нужен text.',
             {
@@ -128,7 +153,7 @@ def specs(tool, key, text):
         spec['annotations'].update(
             readOnlyHint=name in ('v2_inbox', 'v2_status', 'v2_handoff', 'v2_result'),
             destructiveHint=name == 'v2_control',
-            openWorldHint=name in ('v2_run', 'v2_control'),
+            openWorldHint=name in ('v2_run', 'v2_revise', 'v2_control'),
         )
     return items
 
@@ -148,6 +173,8 @@ def call(project, name, args):
         return snapshot(project, after=None, **args)
     if name == 'v2_control':
         return send(project, **args)
+    if name == 'v2_revise':
+        return revise(project, wait_ready=45, **args)
     if name == 'v2_run':
         return start(project, wait_ready=45, **args)
     raise ValueError('Инструмент недоступен.')

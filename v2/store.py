@@ -102,6 +102,37 @@ def phase(path, req, state):
     return status
 
 
+def findings(req, state):
+    return req.get('previous', {}).get('findings', []) + [
+        {'key': req['key'], 'id': r['id'], 'target': r['target'], 'text': r['text']}
+        for r in state['receipts'].values()
+        if r['action'] == 'REVISE' and r['role'] == 'review' and r['node'] == 0
+    ]
+
+
+def approved(state):
+    """Validate the decision on the saved revision, independently of live file freshness."""
+    require(state['status'] == 'reviewed', 'Нужна завершённая проверенная группа v2.')
+    receipts = state['receipts']
+    node = state['nodes'][0]
+    review = receipts[str(node['final'])]
+    candidate = receipts[str(node['candidate'])]
+    require(
+        review['action'] == 'APPROVE'
+        and review['role'] == 'review'
+        and review['complete']
+        and review['session']
+        and review['session'] != candidate['session']
+        and candidate['role'] == 'control'
+        and candidate['action'] == 'DRAFT'
+        and review['target'] == candidate['id']
+        and review['node'] == candidate['node'] == 0
+        and review['cursor'] == len(state['messages'])
+        and not state['active']
+    )
+    return candidate, review
+
+
 def snapshot(project, key, *, report=False, after=0):
     path = folder(project, key)
     req, state = load(path)
@@ -156,6 +187,8 @@ def describe(path, req, state, *, report=False, after=None):
         'pause_requested': state['pause'],
         'review_passed': False,
     }
+    if 'revision_of' in req:
+        info['revision_of'] = req['revision_of']
     info['phase'] = (
         'autonomous'
         if status == 'running' and (started or state['started'])
@@ -184,27 +217,16 @@ def describe(path, req, state, *, report=False, after=None):
         if 'preflight_id' in state:
             info['preflight_result'] = receipts[str(state['preflight_id'])]['text']
         info.update(goal=req['goal'], criteria=req['criteria'], messages=state['messages'])
+        info['findings'] = findings(req, state)
+        if 'previous' in req:
+            info['feedback'] = req['previous']['feedback']
+            info['prior_messages'] = req.get('prior_messages', [])
         for item in receipts.values():
             verify(path, item)
         if receipts:
             info['last_response'] = next(reversed(receipts.values()))['text']
         if status == 'reviewed':
-            node = state['nodes'][0]
-            review = receipts[str(node['final'])]
-            candidate = receipts[str(node['candidate'])]
-            require(
-                review['action'] == 'APPROVE'
-                and review['role'] == 'review'
-                and review['complete']
-                and review['session']
-                and review['session'] != candidate['session']
-                and candidate['role'] == 'control'
-                and candidate['action'] == 'DRAFT'
-                and review['target'] == candidate['id']
-                and review['node'] == candidate['node'] == 0
-                and review['cursor'] == len(state['messages'])
-                and not state['active']
-            )
+            candidate, review = approved(state)
             info.update(answer=candidate['text'], review=review['text'], review_passed=True)
             info.pop('last_response', None)
     return info

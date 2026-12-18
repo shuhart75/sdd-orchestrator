@@ -94,6 +94,9 @@ def handoff(project, key):
     # Never present a truncated answer as a complete review or a decision.
     info['criteria_count'] = len(info.pop('criteria'))
     info.pop('messages')
+    info.pop('prior_messages', None)
+    info['finding_count'] = len(info.pop('findings'))
+    info['feedback_count'] = len(info.pop('feedback', []))
     for field in ('answer', 'review', 'last_response'):
         info.pop(field, None)
     info['goal_truncated'] = len(info['goal']) > 800

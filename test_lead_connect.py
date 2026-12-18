@@ -31,8 +31,8 @@ class ProjectConnection(unittest.TestCase):
         )
         info = json.loads(result)
         self.assertEqual('available', info['status'])
-        self.assertEqual(17, len(info['stdio']))
-        self.assertTrue({'v2_handoff', 'v2_note', 'v2_result'} <= set(info['stdio']))
+        self.assertEqual(18, len(info['stdio']))
+        self.assertTrue({'v2_handoff', 'v2_note', 'v2_result', 'v2_revise'} <= set(info['stdio']))
         self.assertEqual(str(self.project), info['project'])
         self.assertEqual([], list(self.project.iterdir()))
 
