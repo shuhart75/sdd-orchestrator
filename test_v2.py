@@ -13,7 +13,7 @@ import lead
 import lead_store
 import transport
 from lead_mcp import Server
-from v2 import engine, store
+from v2 import cli, engine, store
 from v2.protocol import decision
 
 DRAFT = 'answer\nSDD DRAFT'
@@ -76,7 +76,11 @@ class Runtime(unittest.TestCase):
         if self.hook:
             self.hook(number)
         return transport.run_session(
-            [*cli, '-c', SCRIPT, sid[0] if sid else f'id{number}', mode, body], cwd, text, path, **kw
+            [*cli, '-c', SCRIPT, sid[0] if sid else f'id{number}', mode, body],
+            cwd,
+            text,
+            path,
+            **kw,
         )
 
     def start(self, **kw):
@@ -116,6 +120,9 @@ class Runtime(unittest.TestCase):
         self.assertTrue(out['review_passed'])
         self.assertEqual('review', self.calls[-1]['role'])
         self.assertEqual('denied', self.calls[-1]['candidate']['original_status'])
+        server = Server(self.project, True, True)
+        self.assertEqual(0, server.call('v2_handoff', {'key': 'demo'})['answer_id'])
+        self.assertEqual('answer', server.call('v2_result', {'key': 'demo', 'id': 0})['text'])
         self.assertEqual(before, {p: p.read_bytes() for p in path.rglob('*') if p.is_file()})
 
     def test_tampered_legacy_is_not_imported(self):
@@ -293,3 +300,239 @@ class Runtime(unittest.TestCase):
             result = self.run_steps()
         self.assertEqual('budget_exhausted', result['status'])
         self.assertEqual([], self.calls)
+
+    def test_prefilled_queue_refills_before_slow_sibling_and_never_duplicates(self):
+        third_started = threading.Event()
+        slow_saw_refill = []
+
+        def overlap(number):
+            if number == 1:
+                slow_saw_refill.append(third_started.wait(10))
+            if number == 3:
+                third_started.set()
+
+        self.hook = overlap
+        opts = {'read_tasks': ['A', 'B', 'C'], 'jobs': 2, 'turns': 5}
+        self.start(**opts)
+        self.start(**opts)
+        self.launch.assert_called_once()
+        with self.assertRaises(ValueError):
+            self.start(read_tasks=['C', 'B', 'A'], jobs=2, turns=5)
+        out = self.run_steps('one', 'two', 'three', DRAFT, OK)
+        self.assertEqual([True], slow_saw_refill)
+        self.assertTrue(out['review_passed'])
+        self.assertEqual(['A', 'B', 'C'], sorted(i['task'] for i in self.calls[:3]))
+        self.assertEqual(['control', 'review'], [i['role'] for i in self.calls[3:]])
+        self.assertEqual([1, 2, 3], sorted(i['id'] for i in self.calls[3]['history']))
+        batches = [e['tasks'] for e in out['events'] if e['event'] == 'dispatched']
+        self.assertEqual([[1, 2], [3], [4], [5]], [[i['id'] for i in b] for b in batches])
+
+    def test_model_can_queue_more_reads_than_jobs(self):
+        self.start(jobs=1)
+        out = self.run_steps('A\nB\nC\nSDD READ', 'one', 'two', 'three', DRAFT, OK)
+        self.assertEqual(['A', 'B', 'C'], [i['task'] for i in self.calls[1:4]])
+        self.assertTrue(out['review_passed'])
+
+    def test_controller_keeps_room_for_review(self):
+        self.start(jobs=1, turns=3)
+        out = self.run_steps('over budget\nSDD READ', DRAFT, OK)
+        self.assertTrue(out['review_passed'])
+        self.assertIn('recovery', self.calls[1]['history'][0])
+        self.assertEqual(['control', 'control', 'review'], [i['role'] for i in self.calls])
+
+    def test_cancel_drains_parallel_readers_without_starting_queue(self):
+        both = threading.Barrier(2, timeout=10)
+        created = []
+
+        def cancel(project, path, entry, prompt, stop):
+            created.append(entry['id'])
+            both.wait()
+            if entry['id'] == 1:
+                seq = store.snapshot(project, 'demo')['last_seq']
+                engine.send(project, 'demo', 'cancel', seq)
+            both.wait()
+            return {'complete': True, 'text': 'late result'}
+
+        self.start(jobs=2, read_tasks=['A', 'B', 'C'])
+        with patch.object(engine, 'execute', side_effect=cancel):
+            out = self.run_steps()
+        self.assertEqual([1, 2], sorted(created))
+        self.assertEqual('cancelled', out['status'])
+        self.assertFalse(out['review_passed'])
+        _, state = store.load(self.path)
+        self.assertFalse(state['active'])
+        self.assertEqual(2, len(state['receipts']))
+        self.assertFalse(any(i['complete'] for i in state['receipts'].values()))
+
+    def test_cli_and_mcp_share_read_queue_and_small_reports(self):
+        def invoke(*args):
+            with (
+                patch.object(cli.sys, 'stdout'),
+                patch.object(cli.Path, 'cwd', return_value=self.project),
+                patch.object(cli, 'output') as output,
+            ):
+                cli.main(list(args))
+                return output.call_args.args[0]
+
+        info = invoke(
+            'run',
+            'demo',
+            '--goal',
+            'read',
+            '--criterion',
+            'verify',
+            '--read',
+            'A',
+            '--read',
+            'B',
+            '--brief',
+        )
+        self.assertEqual(0, info['warning_count'])
+        self.run_steps('first', 'second', DRAFT, OK)
+        server = Server(self.project, True, True)
+        again = server.call(
+            'v2_run',
+            {'key': 'demo', 'goal': 'read', 'criteria': ['verify'], 'read_tasks': ['A', 'B']},
+        )
+        self.assertEqual('reviewed', again['status'])
+        self.launch.assert_called_once()
+        info = invoke('handoff', 'demo')
+        self.assertEqual([1, 2], sorted(r['id'] for r in info['recent_reads']))
+        self.assertNotIn('events', invoke('status', 'demo', '--brief'))
+        self.assertEqual(
+            'irs', invoke('result', 'demo', '1', '--offset', '1', '--limit', '3')['text']
+        )
+        revision = invoke(
+            'note', 'demo', '--after', str(info['last_seq']), '--revision', '0', 'next'
+        )
+        self.assertEqual(1, revision['revision'])
+        self.assertEqual('next', server.call('v2_handoff', {'key': 'demo'})['lead_note']['text'])
+
+    def test_pending_work_is_not_dispatched_while_pausing(self):
+        def pause(number):
+            if number == 1:
+                seq = store.snapshot(self.project, 'demo')['last_seq']
+                engine.send(self.project, 'demo', 'pause', seq)
+
+        self.hook = pause
+        self.start(jobs=1, read_tasks=['A', 'B'])
+        paused = self.run_steps('first')
+        self.assertEqual('paused', paused['status'])
+        self.assertEqual(1, len(self.calls))
+        engine.send(self.project, 'demo', 'resume', paused['last_seq'])
+        result = self.run_steps('second', DRAFT, OK)
+        self.assertTrue(result['review_passed'])
+        self.assertEqual('B', self.calls[1]['task'])
+        self.assertTrue(self.calls[2]['history'][0]['complete'])
+
+    def test_invalid_initial_read_tasks_are_rejected(self):
+        for tasks in ('single', [], [None], ['  '], ['a', 'b']):
+            with self.subTest(tasks=tasks), self.assertRaises(ValueError):
+                self.start(turns=3, read_tasks=tasks)
+        self.launch.assert_not_called()
+
+    def test_review_can_ask_lead_for_unavailable_observation(self):
+        self.start()
+        waiting = self.run_steps(DRAFT, ('Need status\nSDD ASK', 'deny'))
+        self.assertEqual('question', waiting['status'])
+        self.assertFalse(waiting['review_passed'])
+        lead_client = Server(self.project, True, True)
+        info = lead_client.call('v2_handoff', {'key': 'demo'})
+        self.assertEqual('review', info['last_result']['role'])
+        self.assertEqual('Need status', info['question'])
+        lead_client.call(
+            'v2_control',
+            {'key': 'demo', 'after': info['last_seq'], 'action': 'answer', 'text': 'clean'},
+        )
+        out = self.run_steps('confirmed\nSDD DRAFT', OK)
+        self.assertTrue(out['review_passed'])
+        self.assertEqual('clean', self.calls[2]['messages'][0]['text'])
+        self.assertEqual('confirmed', self.calls[-1]['candidate']['text'])
+
+    def test_checkpoint_keeps_fetch_and_discards_duplicate_body(self):
+        self.start()
+        out = self.run_steps(
+            'A\nSDD READ',
+            ('large source', 'deny'),
+            'summary\nSDD CHECKPOINT',
+            '2 6\nSDD FETCH',
+            DRAFT,
+            OK,
+        )
+        self.assertTrue(out['review_passed'])
+        self.assertNotIn('large source', json.dumps(self.calls[3]))
+        self.assertTrue(self.calls[3]['history'][1]['archived'])
+        self.assertEqual('source', self.calls[4]['requested']['text'])
+        self.assertTrue(self.calls[4]['requested']['denials'])
+        self.assertEqual('answer', self.calls[-1]['candidate']['text'])
+
+    def test_checkpoint_keeps_open_review_and_question(self):
+        self.start()
+        waiting = self.run_steps(DRAFT, 'fix the table\nSDD REVISE', 'which source?\nSDD ASK')
+        engine.send(self.project, 'demo', 'answer', waiting['last_seq'], 'second')
+        out = self.run_steps('summary\nSDD CHECKPOINT', 'fixed\nSDD DRAFT', OK)
+        self.assertTrue(out['review_passed'])
+        history = self.calls[-1]['history']
+        self.assertTrue(history[0]['archived'])
+        self.assertEqual('fix the table', history[1]['text'])
+        self.assertEqual('which source?', history[2]['text'])
+        self.assertEqual('second', self.calls[-1]['messages'][0]['text'])
+
+    def test_handoff_is_private_versioned_and_does_not_change_review_or_mail(self):
+        self.start()
+        out = self.run_steps((DRAFT, 'deny'), OK)
+        state = (self.path / 'state.json').read_bytes()
+        first = Server(self.project, True, True)
+        info = first.call('v2_handoff', {'key': 'demo'})
+        self.assertNotIn('answer', info)
+        self.assertEqual(1, info['warning_count'])
+        self.assertTrue(info['review_passed'])
+        self.assertEqual((1, 2), (info['answer_id'], info['review_id']))
+        params = {'key': 'demo', 'revision': 0, 'after': info['last_seq'], 'text': 'next step'}
+        self.assertFalse(first.call('v2_note', params)['duplicate'])
+        second = Server(self.project, True, True)
+        self.assertTrue(second.call('v2_note', params)['duplicate'])
+        for change in [
+            {'text': 'stale'},
+            {'after': 9999, 'revision': 1},
+            {'revision': True},
+            {'text': 'x' * 3001},
+            {'after': 0},
+            {'text': ' '},
+        ]:
+            with self.subTest(change=list(change)), self.assertRaises(ValueError):
+                second.call('v2_note', {**params, **change})
+        seen = second.call('v2_handoff', {'key': 'demo'})
+        self.assertEqual('next step', seen['lead_note']['text'])
+        self.assertEqual(1, seen['revision'])
+        self.assertEqual(0, seen['message_count'])
+        self.assertEqual(out['last_seq'], seen['last_seq'])
+        self.assertEqual(state, (self.path / 'state.json').read_bytes())
+        self.assertEqual(1, self.launch.call_count)
+        self.assertFalse(list(self.project.iterdir()))
+        with self.assertRaises(ValueError):
+            Server(self.project, True, False).call('v2_note', params)
+        with self.assertRaises(OSError):
+            Server(self.home, True, True).call('v2_handoff', {'key': 'demo'})
+        (self.path / 'handoff.json').write_text('{"data":{},"checksum":"bad"}')
+        with self.assertRaises(ValueError):
+            second.call('v2_handoff', {'key': 'demo'})
+
+    def test_receipt_pages_preserve_unicode_and_detect_tampering(self):
+        self.start()
+        self.run_steps('ёж🦉тый\nSDD DRAFT', OK)
+        server = Server(self.project, True, True)
+        args = {'key': 'demo', 'id': 1, 'limit': 3}
+        part = server.call('v2_result', args)
+        self.assertEqual('ёж🦉', part['text'])
+        rest = server.call('v2_result', dict(args, offset=part['next_offset']))
+        self.assertIsNone(rest['next_offset'])
+        self.assertEqual('тый', rest['text'])
+        for change in [{'id': True}, {'id': 0}, {'offset': -1}, {'limit': 8001}, {'limit': 0}]:
+            with self.assertRaises(ValueError):
+                server.call('v2_result', {**args, **change})
+        (self.path / 'turn-1' / 'stdout.jsonl').write_bytes(b'changed')
+        with self.assertRaises(ValueError):
+            server.call('v2_result', args)
+        with self.assertRaises(ValueError):
+            server.call('v2_handoff', {'key': 'demo'})

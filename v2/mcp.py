@@ -1,20 +1,64 @@
 """Thin interactive interface. Only exposed to a client with both run and control grants."""
 
 from .engine import send, start
+from .handoff import handoff, note, page
 from .store import inbox, snapshot
 
-NAMES = {'v2_run', 'v2_status', 'v2_control', 'v2_inbox'}
+NAMES = {'v2_run', 'v2_status', 'v2_control', 'v2_inbox', 'v2_handoff', 'v2_note', 'v2_result'}
 GUIDE = (
-    ' Для новых автономных чтений используй v2_run. Для старой группы lead сохраняй её ключ '
-    'и инструменты. Продолжай старый черновик только по запросу через v2_run с новым key, '
-    'source и label. Для текущей группы v2 используй v2_status. При вопросе передай ответ '
-    'пользователя через v2_control. Не создавай повторную группу.'
+    'Ты ведущий. Соблюдай правила проекта. Простое делай сам. Оставь за собой действия, '
+    'закреплённые за ведущим. При местных правках различай рабочие файлы и версию в Git, '
+    'не переключай ветку и не прячь изменения ради проверки. '
+    'Если разрешено делегирование, для нового долгого чтения один раз вызови v2_run с целью, '
+    'границами, источниками и критериями. Известные независимые части передай в read_tasks. '
+    'Назови ключ и фазу. Только autonomous подтверждает старт. При потере ответа проверь '
+    'тот же ключ через v2_handoff. Не запускай цикл опроса или повторную группу. '
+    'Для v2 используй v2_control с after=last_seq. При question получи недостающее '
+    'свидетельство в пределах прав или спроси пользователя. Его решение передавай явно. '
+    'При конфликте перечитай состояние. Проверь reviewed, review_passed=true, ответ и '
+    'ограничения. Полный отчёт доступен через v2_status с report=true. Проверка не даёт прав записи. '
+    'Старые группы lead_run веди через lead_inbox, lead_status, lead_answer и lead_report. '
+    'Переноси старый черновик только по запросу через v2_run с новым key, source и label. '
+    'Перед сменой диалога сохрани в v2_note краткий итог, проверенные источники, открытые '
+    'вопросы и следующий шаг. В новом диалоге начни с v2_inbox и v2_handoff, ответы читай '
+    'через v2_result. Заметка не даёт разрешений. Проверь актуальность источников.'
 )
 
 
 def specs(tool, key, text):
     items = [
         tool('v2_inbox', 'Найти существующие группы v2 в этом проекте.', {}, []),
+        tool(
+            'v2_handoff',
+            'Краткая передача работы новой сессии без запуска. Вернёт revision, last_seq, '
+            'заметку ведущего и номера сохранённых ответов.',
+            {'key': key},
+            ['key'],
+        ),
+        tool(
+            'v2_note',
+            'Сохранить сводку для следующего ведущего. Передай revision и after=last_seq '
+            'из v2_handoff. Не включай секреты. Заметка не уходит исполнителям.',
+            {
+                'key': key,
+                'revision': {'type': 'integer', 'minimum': 0},
+                'after': {'type': 'integer', 'minimum': 1},
+                'text': dict(text, maxLength=3000),
+            },
+            ['key', 'revision', 'after', 'text'],
+        ),
+        tool(
+            'v2_result',
+            'Читать фрагмент ответа по id из v2_handoff. Продолжай с next_offset. '
+            'Решение группы проверяй по review_passed в v2_handoff.',
+            {
+                'key': key,
+                'id': {'type': 'integer', 'minimum': 0},
+                'offset': {'type': 'integer', 'minimum': 0},
+                'limit': {'type': 'integer', 'minimum': 1, 'maximum': 8000},
+            },
+            ['key', 'id'],
+        ),
         tool(
             'v2_status',
             'Ход работы и вопрос. Для проверенного ответа укажи report=true.',
@@ -25,11 +69,13 @@ def specs(tool, key, text):
             'v2_run',
             'Запустить разрешённое автономное чтение с независимой проверкой. '
             'Нужны key, goal и criteria. Для переноса старого черновика укажи вместо цели и критериев '
-            'source (ключ lead) и label (например control-1). Только autonomous подтверждает старт.',
+            'source (ключ lead) и label. Для независимых чтений укажи read_tasks, они начнутся '
+            'сразу, до jobs одновременно, затем контролёр и ревью. Только autonomous подтверждает старт.',
             {
                 'key': key,
                 'goal': text,
                 'criteria': {'type': 'array', 'items': text, 'minItems': 1},
+                'read_tasks': {'type': 'array', 'items': text, 'minItems': 1},
                 'review': text,
                 'source': key,
                 'label': key,
@@ -47,7 +93,10 @@ def specs(tool, key, text):
                 'after': {'type': 'integer', 'minimum': 1},
                 'text': text,
                 'priority': {'type': 'boolean'},
-                'action': {'type': 'string', 'enum': ['answer', 'message', 'pause', 'resume', 'cancel']},
+                'action': {
+                    'type': 'string',
+                    'enum': ['answer', 'message', 'pause', 'resume', 'cancel'],
+                },
             },
             ['key', 'action', 'after'],
         ),
@@ -55,7 +104,7 @@ def specs(tool, key, text):
     for spec in items:
         name = spec['name']
         spec['annotations'].update(
-            readOnlyHint=name in ('v2_inbox', 'v2_status'),
+            readOnlyHint=name in ('v2_inbox', 'v2_status', 'v2_handoff', 'v2_result'),
             destructiveHint=name == 'v2_control',
             openWorldHint=name in ('v2_run', 'v2_control'),
         )
@@ -65,6 +114,12 @@ def specs(tool, key, text):
 def call(project, name, args):
     if name == 'v2_inbox':
         return inbox(project)
+    if name == 'v2_handoff':
+        return handoff(project, **args)
+    if name == 'v2_note':
+        return note(project, **args)
+    if name == 'v2_result':
+        return page(project, **args)
     if name == 'v2_status':
         if type(args.get('report', False)) is not bool:
             raise ValueError('Проверьте report.')

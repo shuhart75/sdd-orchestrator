@@ -15,12 +15,14 @@ def require(value, message='Нарушена целостность матери
 
 
 def fingerprint(value):
-    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    return hashlib.sha256(
+        json.dumps(value, sort_keys=True, ensure_ascii=False).encode()
+    ).hexdigest()
 
 
 ACTIONS = {
     'control': {'READ', 'DELEGATE', 'DRAFT', 'CHECKPOINT', 'ASK', 'BLOCKED', 'FETCH'},
-    'review': {'APPROVE', 'REVISE', 'FETCH'},
+    'review': {'APPROVE', 'REVISE', 'FETCH', 'ASK'},
     'read': set(),
 }
 MARK = re.compile(r'SDD\s+(' + '|'.join(sorted(set.union(*ACTIONS.values()))) + ')', re.IGNORECASE)
@@ -109,7 +111,8 @@ def legacy(project, key, label):
     require(re.fullmatch(r'control-[1-9][0-9]*', label), 'Выберите ответ контролёра.')
     event = next((e for e in state['events'] if e.get('task') == label and 'stream' in e), None)
     require(
-        event and event['status'] in ('delivered', 'denied', 'incomplete'), 'Нет сохранённого ответа.'
+        event and event['status'] in ('delivered', 'denied', 'incomplete'),
+        'Нет сохранённого ответа.',
     )
     item = lead_store.result(project, key, label, partial=True)
     path = lead_store.attempt(folder, label)
@@ -129,7 +132,8 @@ def legacy(project, key, label):
         messages = mailbox(folder, state)['entries']
         require(
             not any(
-                m['action'] in ('message', 'answer') for m in messages[event.get('mail_cursor', 0) :]
+                m['action'] in ('message', 'answer')
+                for m in messages[event.get('mail_cursor', 0) :]
             ),
             'Выбранный ответ предшествует уточнениям ведущего.',
         )
@@ -167,26 +171,35 @@ RULES = """Ты работаешь в GigaCode в режиме plan. Разре�
 Ответы со сбоями проверяй по источникам. Не принимай прежние заключения на веру.
 """
 CONTROL = """Ты контролёр. Выполни именно свою задачу task в рамках общей цели. У корня цель целиком.
-Сам выбери ход работы. Если нужно, раздели независимые части. Не отдавай дочерним сессиям
+Сам выбери ход работы. Для независимых участков с разными источниками используй SDD READ
+до подробного разбора. Готовые чтения из history используй повторно. Не отдавай дочерним сессиям
 то, что правила проекта закрепили за ведущим. Изучи свои материалы, замечания и ответы дочерних
 сессий. Восстанови ход после сбоев. Вопросы, разрешимые по доступным источникам, решай сам.
 В конце ответа поставь одну служебную строку без разметки. Возможные варианты
 SDD DRAFT после готового предметного ответа. Оставь только запрошенные сведения и существенные
 ограничения. Ответ будет проверен независимо.
-SDD READ после списка независимых простых чтений, по одному заданию на строку, максимум jobs.
+SDD READ после списка независимых простых чтений, по одному заданию на строку.
 SDD DELEGATE после списка самостоятельных задач для контролёров с собственной проверкой,
-по одной задаче на строку, максимум jobs. Укажи источники, границы и критерии каждой части.
-SDD CHECKPOINT после сводки прогресса, доказательств и следующего шага для новой сессии.
-SDD ASK после конкретного вопроса, требующего решения вышестоящего контролёра или пользователя.
+по одной задаче на строку. Укажи источники, границы и критерии каждой части.
+jobs ограничивает одновременную работу. Очередь может быть длиннее. Оставь ходы на сводку и ревью.
+SDD CHECKPOINT после сводки прогресса, доказательств с номерами ответов, открытых замечаний
+и следующего шага. Старые ответы останутся доступны по номеру через SDD FETCH.
+SDD ASK если для обязательного критерия только ведущий может получить конкретный факт или
+нужно решение пользователя. Опиши, что именно требуется и что уже проверено.
 SDD BLOCKED после описания действительно непреодолимого ограничения и полученной части.
 """
 REVIEW = """Ты независимый проверяющий. Проверяй candidate по источникам, действующим уточнениям и
 критериям задачи. У подзадачи оцени именно её вклад. Проверь прежние замечания и влияние отказов.
 Прежний черновик из другой группы не проверен. Установи актуальность оснований заново.
-Не требуй служебных подробностей. Не додумывай числа, цитаты и факты. Открытый существенный
-пробел требует доработки. Заверши ответ ровно одной отдельной строкой без разметки
+Сопоставь каждый применимый критерий с конкретным свидетельством. Укажи, что и по какому
+источнику проверено. После доработки сосредоточься на замечаниях и зависимых выводах.
+Перепроверь изменчивые факты. Указание на недоступность проверки не подтверждает её выполнение.
+Если задача прямо допускает неизвестность, сохрани границы вывода. Иначе при недоступности
+обязательного наблюдения (например, состояния Git) запроси его у ведущего. Не додумывай факты.
+Заверши ответ ровно одной отдельной строкой без разметки
 SDD APPROVE после краткого обоснования по существу, только если все критерии подтверждены.
 SDD REVISE после конкретных замечаний, которые контролёр должен устранить.
+SDD ASK после точного запроса недостающего свидетельства или решения ведущего.
 """
 READ = """Выполни только назначенное чтение. Дай проверяемые факты, ссылки и существенные пробелы.
 Служебные строки не нужны. Дальше не делегируй."""
@@ -199,13 +212,33 @@ FETCH = """Если нужен пропущенный длинный ответ,
 def make_prompt(req, node, messages, history, remaining, turns):
     role = node['role']
     context = []
+    compact = False
     for item in reversed(history):
+        if compact and item.get('action') not in ('REVISE', 'ASK'):
+            # The model chose to summarize this material. Keep an index for
+            # FETCH; permissions, goal, messages and the review target stay intact.
+            context.append(
+                {
+                    'id': item['id'],
+                    'role': item['role'],
+                    'action': item.get('action'),
+                    'length': len(item['text']),
+                    'archived': True,
+                    'complete': item['complete'],
+                    'incident': bool(
+                        item.get('errors') or item.get('denials') or item.get('pending')
+                    ),
+                }
+            )
+            continue
         chunk = {k: v for k, v in item.items() if k not in ('session', 'prompt', 'stream')}
         text = chunk.pop('text', '')
-        cap = 12000 if len(context) < 3 or item.get('action') == 'REVISE' else 1000
+        cap = 12000 if len(context) < 3 or item.get('action') in ('REVISE', 'ASK') else 1000
         if item.get('id') != node.get('candidate') or role != 'review':
             chunk.update(text=text[:cap], length=len(text))
         context.append(chunk)
+        if item.get('action') == 'CHECKPOINT':
+            compact = True
     packet = {
         'goal': req['goal'],
         'criteria': req['criteria'],
@@ -228,10 +261,15 @@ def make_prompt(req, node, messages, history, remaining, turns):
         packet['requested'] = {
             'id': source,
             'offset': offset,
+            'errors': item.get('errors', []),
+            'denials': item.get('denials', []),
+            'pending': item.get('pending', []),
             'text': item['text'][offset : offset + 24000],
         }
     if node['parent'] is None:
-        packet.update(prior_history=req.get('prior_history', []), materials=req.get('materials', []))
+        packet.update(
+            prior_history=req.get('prior_history', []), materials=req.get('materials', [])
+        )
     return (
         RULES
         + {'control': CONTROL, 'review': REVIEW, 'read': READ}[role]

@@ -18,10 +18,16 @@ TEXT = {'type': 'string', 'minLength': 1}
 
 
 def instructions(allow_run, allow_control):
+    if allow_run and allow_control:
+        from v2.mcp import GUIDE
+
+        return GUIDE
     parts = [
-        'Ты ведёшь диалог с пользователем. Соблюдай правила текущего проекта. '
-        'При продолжении найди прежнее поручение через lead_inbox, если ключ неизвестен. '
-        'В новом диалоге сверь цель и ход работы через lead_status. Не запускай цикл опроса.'
+        (
+            'Ты ведёшь диалог с пользователем. Соблюдай правила текущего проекта. '
+            'При продолжении найди прежнее поручение через lead_inbox, если ключ неизвестен. '
+            'В новом диалоге сверь цель и ход работы через lead_status. Не запускай цикл опроса.'
+        )
     ]
     if allow_run:
         parts.append(
@@ -126,9 +132,9 @@ class Server:
                 )
             )
         if allow_run and allow_control:
-            from v2.mcp import GUIDE, specs
+            from v2.mcp import specs
+
             self.tools.extend(specs(tool, KEY, TEXT))
-            self.instructions += GUIDE
         if os.environ.get('SDD_LEAD_CHILD'):
             self.tools = []
 

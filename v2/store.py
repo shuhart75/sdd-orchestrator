@@ -49,7 +49,9 @@ def owner_live(path):
 
 
 def checkpoint(path, state, event, **detail):
-    state['events'].append(dict(seq=len(state['events']) + 1, at=time.time(), event=event, **detail))
+    state['events'].append(
+        dict(seq=len(state['events']) + 1, at=time.time(), event=event, **detail)
+    )
     save(checked(path / 'state.json'), {'data': state, 'checksum': fingerprint(state)})
 
 
@@ -101,6 +103,11 @@ def phase(path, req, state):
 def snapshot(project, key, *, report=False, after=0):
     path = folder(project, key)
     req, state = load(path)
+    return describe(path, req, state, report=report, after=after)
+
+
+def describe(path, req, state, *, report=False, after=None):
+    """Use a single revision for the active nodes, result and review linkage."""
     status = phase(path, req, state)
     active = []
     started = False
@@ -115,7 +122,9 @@ def snapshot(project, key, *, report=False, after=0):
                     calls=data['tool_calls'],
                     results=data['tool_results'],
                     pending=data.get('pending_tools', []),
-                    idle_s=int(data['idle_seconds'] + max(0, time.time() - activity.stat().st_mtime)),
+                    idle_s=int(
+                        data['idle_seconds'] + max(0, time.time() - activity.stat().st_mtime)
+                    ),
                 )
             active.append(item)
     events = state['events']
@@ -132,7 +141,7 @@ def snapshot(project, key, *, report=False, after=0):
         if r.get('errors') or r.get('denials') or r.get('pending')
     ]
     info = {
-        'key': key,
+        'key': req['key'],
         'status': status,
         'last_seq': len(events),
         'active': active,
@@ -164,7 +173,7 @@ def snapshot(project, key, *, report=False, after=0):
         for item in receipts.values():
             verify(path, item)
         if receipts:
-            info['last_response'] = list(receipts.values())[-1]['text']
+            info['last_response'] = next(reversed(receipts.values()))['text']
         if status == 'reviewed':
             node = state['nodes'][0]
             review = receipts[str(node['final'])]
@@ -198,7 +207,11 @@ def inbox(project):
         try:
             req, state = load(path)
             output.append(
-                {'key': req['key'], 'status': phase(path, req, state), 'last_seq': len(state['events'])}
+                {
+                    'key': req['key'],
+                    'status': phase(path, req, state),
+                    'last_seq': len(state['events']),
+                }
             )
         except (OSError, ValueError, KeyError, TypeError):
             output.append({'status': 'unreadable'})
