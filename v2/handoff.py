@@ -83,6 +83,9 @@ def handoff(project, key):
         saved = _note(path, state)
     info = brief(describe(path, req, state, report=True))
     info['execution'].pop('attempts')
+    info.pop('preflight_result', None)
+    if 'proposal' in info:
+        info['proposal'].pop('diff', None)
     receipts = state['receipts']
     root = state['nodes'][0]
     info['revision'] = saved['revision']

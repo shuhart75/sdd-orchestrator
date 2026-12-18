@@ -5,6 +5,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import nullcontext
 from pathlib import Path
 
 from bootstrap import app_root, find_cli
@@ -14,6 +15,7 @@ from platform_support import launch_process
 from read_advice import NAME, hints, profile_key
 from transport import run_session
 
+from . import proposals
 from .execution import execution
 from .protocol import decision, fingerprint, legacy, make_prompt, observe, require
 from .store import (
@@ -77,6 +79,8 @@ def start(
     goal=None,
     criteria=None,
     read_tasks=None,
+    propose=None,
+    references=(),
     preflight=None,
     restrictions=None,
     facts=None,
@@ -105,6 +109,14 @@ def start(
         and all(isinstance(t, str) and NAME.fullmatch(t) for t in advice)
     )
     profile_key(profile)
+    require(
+        not references or propose is not None,
+        'Для источников укажите файлы предложений.',
+    )
+    require(
+        propose is None or source is None,
+        'Перенос старой группы не меняет её полномочий.',
+    )
     path = folder(project, key)
     if source is not None:
         require(
@@ -149,6 +161,12 @@ def start(
                 'Проверьте задания на чтение и оставьте ходы на сводку и ревью.',
             )
             spec['read_tasks'] = list(read_tasks)
+        if propose is not None:
+            spec['proposal'] = proposals.selection(propose, references)
+            require(
+                turns >= 4 + int(preflight is not None) + len(read_tasks or ()),
+                'Оставьте ходы на план, исполнителя, сводку и ревью.',
+            )
     req = dict(
         schema=1,
         key=key,
@@ -189,6 +207,8 @@ def start(
                 'sent': 0,
                 'pause': False,
             }
+            if 'proposal' in req:
+                state['proposal'] = proposals.freeze(project, path, req['proposal'])
             if 'preflight' in req:
                 root['role'] = 'preflight'
             else:
@@ -274,25 +294,30 @@ class Stop:
         return self.left() <= 0 or self.path.exists()
 
 
-def execute(project, path, entry, prompt, stop):
+def execute(project, path, entry, prompt, stop, files=None):
     slots = checked(app_root() / 'delegations')
     slots.mkdir(mode=0o700, parents=True, exist_ok=True)
     log = attempts(path, entry['id'])
     with reserve(slots, stop, stop.left()) as acquired:
         if not acquired or stop.is_set():
             return {'text': '', 'complete': False, 'errors': ['not_started']}
-        reply = run_session(
-            [find_cli()],
-            project,
-            prompt,
-            log,
-            approval_mode='plan',
-            measure_process=True,
-            env={**os.environ, 'SDD_LEAD_CHILD': '1'},
-            timeout_seconds=max(0.001, stop.left()),
-            stop_event=stop,
-        )
-    evidence = observe(log, reply)
+        directory = proposals.workspace(path, files) if files is not None else nullcontext(project)
+        with directory as cwd:
+            reply = run_session(
+                [find_cli()],
+                cwd,
+                prompt,
+                log,
+                approval_mode='plan',
+                measure_process=True,
+                env={**os.environ, 'SDD_LEAD_CHILD': '1', 'PWD': str(cwd)},
+                timeout_seconds=max(0.001, stop.left()),
+                stop_event=stop,
+            )
+            evidence = observe(log, reply)
+            if files is not None and not proposals.unchanged(cwd, files):
+                evidence['complete'] = False
+                evidence['errors'].append('Изменение рабочей копии вне протокола предложений.')
     if 'process_interval_ns' in reply:
         evidence['live_ns'] = list(reply['process_interval_ns'])
     return evidence
@@ -309,7 +334,8 @@ def finish(state, index, item):
             state['status'] = 'question'
             state['question'] = item['text']
             current.update(
-                final=None, role='preflight' if item['role'] == 'preflight' else 'control'
+                final=None,
+                role='preflight' if item['role'] == 'preflight' else 'control',
             )
         else:
             state['status'] = 'blocked'
@@ -321,7 +347,7 @@ def finish(state, index, item):
         manager['history'].append(item['id'])
 
 
-def receive(req, state, entry, facts):
+def receive(req, state, entry, facts, path=None):
     """Deliver usable text and incident evidence independently of the requested operation."""
     index, ident, role = entry['node'], entry['id'], entry['role']
     current = state['nodes'][index]
@@ -335,12 +361,35 @@ def receive(req, state, entry, facts):
         action = None
         item['superseded'] = True
     current.pop('fetch', None)
-    if action in ('READ', 'DELEGATE'):
+    if action in ('READ', 'DELEGATE', 'EDIT'):
         tasks = [line.strip() for line in body.splitlines() if line.strip()]
         if len(tasks) + 2 > req['turns'] - state['count']:
             action = None
             item['recovery'] = (
                 'Список больше остатка сессий. Сократи его и оставь ходы на сводку и ревью.'
+            )
+    if action == 'EDIT':
+        try:
+            require(
+                'proposal' in req and index == 0,
+                'Предложения недоступны этому контролёру.',
+            )
+            assigned = proposals.assignments(req['proposal'], tasks)
+        except ValueError as error:
+            action = None
+            item['recovery'] = str(error)
+    if role == 'edit' and action:
+        try:
+            proposals.record(path, req, state, item, action, body)
+        except ValueError as error:
+            action = None
+            item['recovery'] = str(error)
+    if 'proposal' in state and index == 0 and action == 'DRAFT':
+        plan = state['proposal']
+        if plan['pending'] or not plan['versions']:
+            action = None
+            item['recovery'] = (
+                'Передай SDD EDIT. Нужны решения исполнителей по незакрытым заданиям.'
             )
     if action == 'FETCH':
         fields = body.split()
@@ -359,8 +408,16 @@ def receive(req, state, entry, facts):
     item.update(action=action, text=body if action else item['text'])
     state['receipts'][str(ident)] = item
     current['history'].append(ident)
-    if role == 'read' or action in ('APPROVE', 'ASK', 'BLOCKED'):
+    if role in ('read', 'edit') or action in ('APPROVE', 'ASK', 'BLOCKED'):
         finish(state, index, item)
+    elif action == 'EDIT':
+        plan = state['proposal']
+        for name, task in assigned.items():
+            if name not in plan['pending']:
+                plan['pending'].append(name)
+            enqueue(state['nodes'], index, [task], 'edit')
+            # Even a queued sibling starts from the version seen by its planner.
+            state['nodes'][-1].update(file=name, planner=ident, versions=dict(plan['versions']))
     elif role == 'preflight':
         if action == 'PROCEED':
             state['preflight_id'] = ident
@@ -403,7 +460,23 @@ def dispatch(path, req, state):
         preflight = None
         if 'preflight_id' in state:
             preflight = verify(path, state['receipts'][str(state['preflight_id'])])
-        prompts[number] = make_prompt(
+        files = proposal = None
+        if 'proposal' in req:
+            files, proposal = proposals.view(path, req, state, current.get('versions'))
+            entry['revision'] = proposal['revision']
+            if current['role'] == 'edit':
+                name = current['file']
+                entry.update(
+                    file=name,
+                    planner=current['planner'],
+                    input_sha256=proposals.sha(files[name]),
+                )
+                proposal['file'] = name
+            if current['role'] == 'review' and index == 0:
+                require(
+                    state['receipts'][str(current['candidate'])]['revision'] == entry['revision']
+                )
+        prompt = make_prompt(
             req,
             current,
             state['messages'],
@@ -412,7 +485,9 @@ def dispatch(path, req, state):
             req['turns'] - number,
             prior,
             preflight,
+            proposal,
         )
+        prompts[number] = (prompt, files)
         state['active'].append(entry)
         if index == 0:
             state['sent'] = cursor
@@ -466,7 +541,9 @@ def worker(project, key, binding, generation):
                     if batch:
                         checkpoint(path, state, 'dispatched', tasks=batch)
                 for entry in batch:
-                    future = pool.submit(execute, project, path, entry, prompts[entry['id']], stop)
+                    prompt, files = prompts[entry['id']]
+                    extra = {} if files is None else {'files': files}
+                    future = pool.submit(execute, project, path, entry, prompt, stop, **extra)
                     futures[future] = entry
                 done, _ = wait(futures, return_when=FIRST_COMPLETED)
                 for future in done:
@@ -481,7 +558,7 @@ def worker(project, key, binding, generation):
                         stopping = stop.is_set()
                         if stopping or (state['pause'] and entry['role'] != 'read'):
                             evidence['complete'] = False
-                        item = receive(req, state, entry, evidence)
+                        item = receive(req, state, entry, evidence, path)
                         state['started'] |= bool(item.get('session'))
                         if stopping and not futures:
                             state['status'] = (

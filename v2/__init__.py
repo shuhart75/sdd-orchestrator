@@ -1,1 +1,1 @@
-"""Independent, read-only GigaCode runtime with model-directed task trees."""
+"""Model-directed reading and isolated text proposals without project writes."""
