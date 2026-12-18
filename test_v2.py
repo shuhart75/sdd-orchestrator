@@ -14,6 +14,7 @@ import lead_store
 import transport
 from lead_mcp import Server
 from v2 import cli, engine, store
+from v2.execution import execution
 from v2.protocol import decision
 
 DRAFT = 'answer\nSDD DRAFT'
@@ -332,6 +333,165 @@ class Runtime(unittest.TestCase):
         out = self.run_steps('A\nB\nC\nSDD READ', 'one', 'two', 'three', DRAFT, OK)
         self.assertEqual(['A', 'B', 'C'], [i['task'] for i in self.calls[1:4]])
         self.assertTrue(out['review_passed'])
+
+    def test_report_does_not_count_workers_from_prose_or_jobs_limit(self):
+        self.start(jobs=3)
+        result = self.run_steps(
+            'not parsed',
+            'three workers checked files\nSDD DRAFT',
+            'no evidence\nSDD REVISE',
+            DRAFT,
+            OK,
+        )
+        first_review = self.calls[2]['execution']
+        self.assertEqual(0, first_review['read_sessions'])
+        self.assertEqual(0, first_review['observed_read_peak'])
+        self.assertTrue(result['review_passed'])
+        self.assertEqual({'control': 3, 'review': 2}, result['execution']['sessions_by_role'])
+        self.assertEqual([1, 2, 3, 4, 5], [r['id'] for r in result['execution']['attempts']])
+        self.assertEqual(4, result['execution']['attempts'][-1]['target'])
+
+    def test_preflight_question_then_fan_out_with_immutable_boundaries(self):
+        client = Server(self.project, True, True)
+        options = {
+            'goal': 'read',
+            'criteria': ['verify'],
+            'key': 'demo',
+            'read_tasks': ['a', 'b', 'c'],
+            'preflight': 'confirm local inputs',
+            'restrictions': ['No external tools'],
+            'facts': ['First delivery confirmed'],
+        }
+        with patch(
+            'v2.mcp.start',
+            side_effect=lambda project, wait_ready, **kw: engine.start(project, **kw),
+        ):
+            client.call('v2_run', options)
+        result = self.run_steps('which version?\nSDD ASK')
+        self.assertEqual('question', result['status'])
+        self.assertEqual(1, result['sessions'])
+        self.assertEqual('preflight', self.calls[0]['role'])
+        self.assertEqual(['a', 'b', 'c'], self.calls[0]['read_tasks'])
+        self.assertEqual(0, result['execution']['read_sessions'])
+        info = client.call('v2_handoff', {'key': 'demo'})
+        self.assertEqual(options['restrictions'], info['boundaries']['restrictions'])
+        self.assertNotIn('attempts', info['execution'])
+        client.call(
+            'v2_control',
+            {'key': 'demo', 'action': 'answer', 'text': 'version B', 'after': info['last_seq']},
+        )
+        out = self.run_steps('B available\nSDD PROCEED', 'one', 'two', 'three', DRAFT, OK)
+        self.assertTrue(out['review_passed'])
+        self.assertEqual(2, out['preflight_id'])
+        self.assertEqual('preflight', self.calls[1]['role'])
+        self.assertEqual(3, self.calls[-1]['execution']['usable_reads'])
+        for packet in self.calls:
+            self.assertEqual(info['boundaries'], packet['boundaries'])
+            self.assertFalse(packet['boundaries']['writes_authorized'])
+            if packet['role'] != 'preflight':
+                self.assertEqual('B available', packet['preflight_result']['text'])
+        with self.assertRaises(ValueError):
+            engine.start(self.project, **{**options, 'restrictions': ['New scope']})
+
+    def test_preflight_never_accepts_review_or_unfinished_proceed(self):
+        self.start(turns=6, preflight='check', read_tasks=['A'])
+        out = self.run_steps(OK, ('go\nSDD PROCEED', 'pending'), 'no access\nSDD BLOCKED')
+        self.assertEqual('blocked', out['status'])
+        self.assertFalse(out['review_passed'])
+        self.assertEqual(['preflight'] * 3, [c['role'] for c in self.calls])
+        self.assertIsNone(out['preflight_id'])
+
+    def test_updated_instruction_invalidates_in_flight_preflight(self):
+        def supersede(number):
+            if number == 1:
+                seq = store.snapshot(self.project, 'demo')['last_seq']
+                engine.send(self.project, 'demo', 'message', seq, 'new source')
+
+        self.hook = supersede
+        self.start(preflight='check', read_tasks=['A'])
+        out = self.run_steps('go\nSDD PROCEED', 'recheck\nSDD PROCEED', 'read', DRAFT, OK)
+        self.assertEqual(
+            ['preflight', 'preflight', 'read', 'control', 'review'], [c['role'] for c in self.calls]
+        )
+        self.assertEqual(1, out['execution']['read_sessions'])
+        self.assertEqual(2, out['preflight_id'])
+        self.assertTrue(out['execution']['attempts'][0]['superseded'])
+
+    def test_invalid_boundaries_or_short_preflight_budget_do_not_start(self):
+        for kw in [
+            {'facts': 'string'},
+            {'restrictions': ['']},
+            {'preflight': ' '},
+            {'preflight': 'check', 'read_tasks': ['A'], 'turns': 3},
+            {'facts': ['x' * 4001]},
+        ]:
+            with self.subTest(kw=list(kw)), self.assertRaises(ValueError):
+                self.start(**kw)
+        self.launch.assert_not_called()
+
+    def test_observed_overlap_distinguishes_legacy_reused_and_missing(self):
+        def measure(*intervals):
+            data = {}
+            for n, span in enumerate(intervals, 1):
+                data[str(n)] = {
+                    'id': n,
+                    'role': 'read',
+                    'node': n,
+                    'session': str(n),
+                    'complete': True,
+                }
+                if span:
+                    data[str(n)].update(generation=span[0], live_ns=span[1:])
+            data['0'] = {'id': 0}
+            data['x'] = {'id': 99, 'role': 'read', 'node': 99, 'session': '1', 'reused': True}
+            return execution({'jobs': 3}, {'receipts': data, 'count': len(data) - 1})
+
+        self.assertIsNone(measure(None)['observed_read_peak'])
+        self.assertEqual(1, measure((1, 1, 2), (1, 2, 4), (2, 1, 4))['observed_read_peak'])
+        info = measure((1, 2, 10), (1, 3, 9), (1, 4, 8), None)
+        self.assertEqual(3, info['observed_read_peak'])
+        self.assertEqual(4, info['read_sessions'])
+        self.assertEqual(3, info['timed_reads'])
+
+    def test_cli_downloads_unique_report_no_console_dump_or_rerun(self):
+        self.start(preflight='check', restrictions=['No writes'], facts=['known'])
+        self.run_steps('yes\nSDD PROCEED', DRAFT, OK)
+        with (
+            patch.object(cli.sys, 'stdout'),
+            patch.object(cli.Path, 'cwd', return_value=self.project),
+            patch.object(cli.Path, 'home', return_value=self.home),
+            patch.object(cli, 'output') as emit,
+        ):
+            cli.main(
+                [
+                    'run',
+                    'demo',
+                    '--goal',
+                    'read',
+                    '--criterion',
+                    'verify',
+                    '--restriction',
+                    'No writes',
+                    '--fact',
+                    'known',
+                    '--preflight',
+                    'check',
+                    '--downloads',
+                ]
+            )
+            cli.main(['report', 'demo', '--downloads'])
+            self.assertEqual(2, emit.call_count)
+            names = set()
+            for args, _ in emit.call_args_list:
+                self.assertNotIn('answer', args[0])
+                name = Path(args[0]['report'])
+                names.add(name)
+                self.assertEqual(self.home / 'Downloads', name.parent)
+                result = json.loads(name.read_text(encoding='utf-8'))
+                self.assertEqual('answer', result['answer'])
+                self.assertTrue(result['review_passed'])
+            self.assertEqual(2, len(names))
+        self.launch.assert_called_once()
 
     def test_controller_keeps_room_for_review(self):
         self.start(jobs=1, turns=3)

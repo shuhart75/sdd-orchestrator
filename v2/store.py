@@ -10,6 +10,7 @@ from managed_reads import checked
 from platform_support import FileLock
 from read_advice import NAME
 
+from .execution import boundaries, execution
 from .protocol import fingerprint, require
 
 
@@ -142,6 +143,7 @@ def describe(path, req, state, *, report=False, after=None):
     ]
     info = {
         'key': req['key'],
+        'execution': execution(req, state, details=report),
         'status': status,
         'last_seq': len(events),
         'active': active,
@@ -166,9 +168,15 @@ def describe(path, req, state, *, report=False, after=None):
         info.pop('review_passed')
     if status == 'question':
         info['question'] = state['question']
+        info['waiting_s'] = max(0, int(time.time() - events[-1]['at']))
     if after is not None:
         info['events'] = events[after:]
     if report:
+        info.update(
+            boundaries=boundaries(req),
+            preflight=req.get('preflight'),
+            preflight_id=state.get('preflight_id'),
+        )
         info.update(goal=req['goal'], criteria=req['criteria'], messages=state['messages'])
         for item in receipts.values():
             verify(path, item)

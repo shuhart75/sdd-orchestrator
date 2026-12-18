@@ -2,7 +2,9 @@
 
 import argparse
 import json
+import os
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -15,21 +17,60 @@ def output(data):
     print(json.dumps(data, ensure_ascii=False, separators=(',', ':')), flush=True)
 
 
-def watch(project, key, after, compact=False):
+def download(info):
+    if os.environ.get('SDD_LEAD_CHILD'):
+        raise ValueError('Экспорт доступен только ведущему.')
+    directory = Path.home() / 'Downloads'
+    directory.mkdir(mode=0o700, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        mode='w', encoding='utf-8', dir=directory, prefix='sdd-v2-', suffix='.json', delete=False
+    ) as stream:
+        json.dump(info, stream, ensure_ascii=False, indent=2)
+    return {
+        'key': info['key'],
+        'status': info['status'],
+        'last_seq': info['last_seq'],
+        'read_sessions': info['execution']['read_sessions'],
+        'observed_read_peak': info['execution']['observed_read_peak'],
+        'review_passed': info['review_passed'],
+        'report': stream.name,
+    }
+
+
+def watch(project, key, after, compact=False, downloads=False):
     pulse = 0
+    shown = None
     while True:
         info = snapshot(project, key, after=after)
-        if compact:
+        if compact or downloads:
             brief(info)
         events = info.pop('events')
         for event in events:
-            output(event)
+            if not downloads:
+                output(event)
             after = event['seq']
         if info['status'] not in ('queued', 'running', 'cancelling'):
-            output(info)
+            if downloads:
+                report = snapshot(project, key, report=True)
+                if report['status'] in ('queued', 'running', 'cancelling'):
+                    continue
+                output(download(report))
+            else:
+                output(info)
             return
         if time.monotonic() >= pulse:
-            output(info)
+            if downloads:
+                change = info['status'], info['last_seq']
+                if shown != change:
+                    output(
+                        {
+                            k: info[k]
+                            for k in ('key', 'status', 'last_seq', 'sessions', 'remaining_s')
+                        }
+                    )
+                    shown = change
+            else:
+                output(info)
             pulse = time.monotonic() + 45
         time.sleep(0.5)
 
@@ -65,6 +106,9 @@ def main(args):
                 cmd.add_argument('--criterion', dest='criteria', required=True, action='append')
                 cmd.add_argument('--review')
                 cmd.add_argument('--read', dest='read_tasks', action='append')
+                cmd.add_argument('--restriction', dest='restrictions', action='append')
+                cmd.add_argument('--fact', dest='facts', action='append')
+                cmd.add_argument('--preflight')
             else:
                 cmd.add_argument('--from-lead', dest='source', required=True)
                 cmd.add_argument('--task', dest='label', required=True)
@@ -96,6 +140,12 @@ def main(args):
                 cmd.add_argument('--priority', action='store_true')
         if name in ('run', 'continue', 'status', 'watch'):
             cmd.add_argument('--brief', dest='compact', action='store_true')
+        if name in ('run', 'continue', 'watch', 'report'):
+            cmd.add_argument(
+                '--downloads',
+                action='store_true',
+                help='Сохранить полный отчёт в Downloads. При запуске включает наблюдение.',
+            )
     values = vars(parser.parse_args(args))
     action = values.pop('action')
     project = Path.cwd().resolve()
@@ -111,12 +161,14 @@ def main(args):
     if action == 'note':
         return output(note(project, key, **values))
     compact = values.pop('compact', False)
+    downloads = values.pop('downloads', False)
     if action in ('run', 'continue'):
         follow = values.pop('follow')
         info = start(project, key, **values)
-        output(brief(info) if compact else info)
-        if follow:
-            watch(project, key, 0, compact)
+        if not downloads:
+            output(brief(info) if compact else info)
+        if follow or downloads:
+            watch(project, key, 0, compact, downloads)
     elif action == 'result':
         if values['offset'] is not None or values['limit'] is not None:
             return output(page(project, key, **{k: v for k, v in values.items() if v is not None}))
@@ -127,6 +179,8 @@ def main(args):
         if compact and not values['after']:
             values['after'] = None
         info = snapshot(project, key, report=action == 'report', **values)
+        if downloads:
+            return output(download(info))
         output(brief(info) if compact else info)
     else:
         output(send(project, key, action, **values))
