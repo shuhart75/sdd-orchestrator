@@ -82,6 +82,7 @@ def handoff(project, key):
         req, state = load(path)
         saved = _note(path, state)
     info = brief(describe(path, req, state, report=True))
+    info['execution'].pop('attempts')
     receipts = state['receipts']
     root = state['nodes'][0]
     info['revision'] = saved['revision']

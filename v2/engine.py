@@ -14,6 +14,7 @@ from platform_support import launch_process
 from read_advice import NAME, hints, profile_key
 from transport import run_session
 
+from .execution import execution
 from .protocol import decision, fingerprint, legacy, make_prompt, observe, require
 from .store import (
     attempts,
@@ -76,6 +77,9 @@ def start(
     goal=None,
     criteria=None,
     read_tasks=None,
+    preflight=None,
+    restrictions=None,
+    facts=None,
     source=None,
     label=None,
     jobs=3,
@@ -104,7 +108,7 @@ def start(
     path = folder(project, key)
     if source is not None:
         require(
-            goal is criteria is review is read_tasks is None
+            goal is criteria is review is read_tasks is preflight is restrictions is facts is None
             and isinstance(source, str)
             and isinstance(label, str)
         )
@@ -121,10 +125,26 @@ def start(
             'Нужны цель и критерии.',
         )
         spec = {'goal': goal, 'criteria': list(criteria), 'review': review}
+        for name, entries in (('restrictions', restrictions), ('facts', facts)):
+            if entries is not None:
+                require(
+                    isinstance(entries, (list, tuple))
+                    and entries
+                    and all(isinstance(t, str) and t.strip() for t in entries)
+                    and sum(map(len, entries)) <= 4000,
+                    'Укажите непустые строки общим объёмом до 4000 символов на список.',
+                )
+                spec[name] = list(entries)
+        if preflight is not None:
+            require(
+                isinstance(preflight, str) and preflight.strip() and turns >= 3,
+                'Нужно условие предварительной проверки и ходы для сводки и ревью.',
+            )
+            spec['preflight'] = preflight
         if read_tasks is not None:
             require(
                 isinstance(read_tasks, (tuple, list))
-                and 0 < len(read_tasks) <= turns - 2
+                and 0 < len(read_tasks) <= turns - 2 - int(preflight is not None)
                 and all(isinstance(task, str) and task.strip() for task in read_tasks),
                 'Проверьте задания на чтение и оставьте ходы на сводку и ревью.',
             )
@@ -169,7 +189,10 @@ def start(
                 'sent': 0,
                 'pause': False,
             }
-            enqueue(state['nodes'], 0, req.get('read_tasks', []), 'read')
+            if 'preflight' in req:
+                root['role'] = 'preflight'
+            else:
+                enqueue(state['nodes'], 0, req.get('read_tasks', []), 'read')
             if 'seed' in req:
                 item = dict(req['seed'], id=0, node=0, role='control')
                 state['receipts']['0'] = item
@@ -268,7 +291,10 @@ def execute(project, path, entry, prompt, stop):
             timeout_seconds=max(0.001, stop.left()),
             stop_event=stop,
         )
-    return observe(log, reply)
+    evidence = observe(log, reply)
+    if 'process_interval_ns' in reply:
+        evidence['live_ns'] = list(reply['process_interval_ns'])
+    return evidence
 
 
 def finish(state, index, item):
@@ -281,7 +307,9 @@ def finish(state, index, item):
         elif item['action'] == 'ASK':
             state['status'] = 'question'
             state['question'] = item['text']
-            current.update(final=None, role='control')
+            current.update(
+                final=None, role='preflight' if item['role'] == 'preflight' else 'control'
+            )
         else:
             state['status'] = 'blocked'
     else:
@@ -332,6 +360,11 @@ def receive(req, state, entry, facts):
     current['history'].append(ident)
     if role == 'read' or action in ('APPROVE', 'ASK', 'BLOCKED'):
         finish(state, index, item)
+    elif role == 'preflight':
+        if action == 'PROCEED':
+            state['preflight_id'] = ident
+            current['role'] = 'control'
+            enqueue(state['nodes'], index, req.get('read_tasks', []), 'read')
     elif action == 'DRAFT':
         current.update(candidate=ident, role='review')
     elif action in ('READ', 'DELEGATE'):
@@ -343,6 +376,7 @@ def receive(req, state, entry, facts):
 
 def dispatch(path, req, state):
     prompts = {}
+    prior = execution(req, state)
     busy = {entry['node'] for entry in state['active']}
     capacity = min(req['jobs'] - len(busy), req['turns'] - state['count'])
     for index, current in enumerate(state['nodes']):
@@ -351,7 +385,7 @@ def dispatch(path, req, state):
         if index in busy or current['final'] is not None or current['waiting']:
             continue
         cursor = len(state['messages'])
-        if index == 0 and state['sent'] != cursor:
+        if index == 0 and state['sent'] != cursor and current['role'] != 'preflight':
             current['role'] = 'control'
             current.pop('fetch', None)
         history = [verify(path, state['receipts'][str(i)]) for i in current['history']]
@@ -359,13 +393,24 @@ def dispatch(path, req, state):
         number = state['count']
         entry = {
             'node': index,
+            'generation': state['generation'],
             'id': number,
             'role': current['role'],
             'cursor': cursor,
             'target': current['candidate'] if current['role'] == 'review' else None,
         }
+        preflight = None
+        if 'preflight_id' in state:
+            preflight = verify(path, state['receipts'][str(state['preflight_id'])])
         prompts[number] = make_prompt(
-            req, current, state['messages'], history, int(remaining(req)), req['turns'] - number
+            req,
+            current,
+            state['messages'],
+            history,
+            int(remaining(req)),
+            req['turns'] - number,
+            prior,
+            preflight,
         )
         state['active'].append(entry)
         if index == 0:

@@ -1,0 +1,71 @@
+"""Facts about v2 work. Model-authored text is never a source of session counts."""
+
+from collections import Counter
+
+
+def _observed_peak(reads):
+    # Only compare monotonic times within a single owner process. Two generations
+    # can be on opposite sides of a reboot. Ties do not establish overlap.
+    points = []
+    for item in reads:
+        if 'live_ns' in item:
+            start, end = item['live_ns']
+            points.extend(((item['generation'], start, 1), (item['generation'], end, -1)))
+    if reads and not points:
+        return None
+    current = peak = 0
+    for _, _, delta in sorted(points):
+        current += delta
+        peak = max(peak, current)
+    return peak
+
+
+def execution(req, state, *, details=False):
+    """Dispatched attempts, CLI sessions and usable results are different counts."""
+    receipts = [r for r in state['receipts'].values() if r['id'] != 0]
+    observed = [r for r in receipts if r.get('session') and not r.get('reused')]
+    reads = [r for r in observed if r['role'] == 'read']
+    summary = {
+        'jobs_limit': req['jobs'],
+        'initial_reads': len(req.get('read_tasks', ())),
+        'dispatched': state['count'],
+        'received': len(receipts),
+        'sessions_by_role': dict(Counter(r['role'] for r in observed)),
+        'read_sessions': len(reads),
+        'read_attempts': sum(r['role'] == 'read' for r in receipts),
+        'usable_reads': sum(r['complete'] and not r.get('superseded') for r in reads),
+        'timed_reads': sum('live_ns' in r for r in reads),
+        'observed_read_peak': _observed_peak(reads),
+        'child_controllers': len(
+            {r['node'] for r in observed if r['node'] and r['role'] == 'control'}
+        ),
+    }
+    if details:
+        summary['attempts'] = [
+            {
+                'id': r['id'],
+                'node': r['node'],
+                'parent': state['nodes'][r['node']]['parent'],
+                'role': r['role'],
+                'action': r.get('action'),
+                'target': r.get('target'),
+                'session_seen': bool(r.get('session')),
+                'reused': r.get('reused', False),
+                'complete': r['complete'],
+                'superseded': r.get('superseded', False),
+                'task': r['task'] if r['node'] else None,
+                'generation': r.get('generation'),
+                'live_ns': r.get('live_ns'),
+            }
+            for r in sorted(receipts, key=lambda x: x['id'])
+        ]
+    return summary
+
+
+def boundaries(req):
+    return {
+        'approval_mode': 'plan',
+        'writes_authorized': False,
+        'restrictions': req.get('restrictions', []),
+        'facts': req.get('facts', []),
+    }

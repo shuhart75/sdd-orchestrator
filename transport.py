@@ -491,6 +491,7 @@ def run_session(cli: list[str], cwd: Path, prompt: str, log_dir: Path,
     cleanup = None
     idle_timeout = False
     activity = None
+    live_from = live_through = None
     with _private_file(log_dir / "prompt.txt") as task:
         task.write(prompt.encode("utf-8"))
     try:
@@ -505,7 +506,16 @@ def run_session(cli: list[str], cwd: Path, prompt: str, log_dir: Path,
                 activity = SessionActivity(events_path)
                 started = time.monotonic()
                 next_poll = started
-                while process.poll() is None:
+                while True:
+                    # Only count intervals bounded by successful liveness probes.
+                    # Slot waits, saving replies and process cleanup are excluded.
+                    before_poll = time.monotonic_ns()
+                    if process.poll() is not None:
+                        break
+                    if live_from is None:
+                        live_from = time.monotonic_ns()
+                    else:
+                        live_through = before_poll
                     now = time.monotonic()
                     if now >= next_poll:
                         summary = activity.poll()
@@ -534,6 +544,8 @@ def run_session(cli: list[str], cwd: Path, prompt: str, log_dir: Path,
             finish_process(process, cleanup_guard)
         raise
     result = parse_events(events_path)
+    if live_through is not None and live_through > live_from:
+        result['process_interval_ns'] = (live_from, live_through)
     if activity is not None:
         summary = activity.poll(final=True)
         activity.save(summary)
