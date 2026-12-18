@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+from collections import Counter
 
 from controller import digest
 from managed_reads import checked
@@ -24,7 +25,17 @@ def fingerprint(value):
 
 ACTIONS = {
     'preflight': {'PROCEED', 'ASK', 'BLOCKED'},
-    'control': {'READ', 'DELEGATE', 'DRAFT', 'CHECKPOINT', 'ASK', 'BLOCKED', 'FETCH'},
+    'control': {
+        'READ',
+        'DELEGATE',
+        'DRAFT',
+        'CHECKPOINT',
+        'ASK',
+        'BLOCKED',
+        'FETCH',
+        'EDIT',
+    },
+    'edit': {'PATCH', 'RESET', 'SKIP'},
     'review': {'APPROVE', 'REVISE', 'FETCH', 'ASK'},
     'read': set(),
 }
@@ -94,6 +105,7 @@ def observe(folder, reply):
         'timed_out': reply['timed_out'],
         'cancelled': reply['cancelled'],
         'calls': len(data['tool_calls']),
+        'tools': dict(Counter(data['resolved_tool_calls'].values())),
         'results': len(data['tool_results']),
         'pending': [data['resolved_tool_calls'].get(i, 'unknown') for i in sorted(pending)],
         'errors': data['errors'],
@@ -212,6 +224,10 @@ REVIEW = """Ты независимый проверяющий. Проверяй
 Сверь заявления о делегировании с execution и номерами в history. При read_sessions=0
 исполнители чтения не подтверждены. Не засчитывай заголовки и планы за выполненную работу.
 Если заявленная работа противоречит журналу, верни REVISE с указанием расхождения.
+Сверь попытки, отказы и повторные проверки по номерам сессий в execution.incidents.
+Успех другого действия не отменяет попытку вызвать запрещённый инструмент.
+Проверь советы о дальнейших действиях по правилам проекта. Не одобряй подмену
+отклонённой штатной операции другой командой в обход этих правил.
 При проверке подготовленных изменений изучи сам результат и исходную версию. Ревью
 предварительного обзора не подтверждает последующие изменения.
 Прежний черновик из другой группы не проверен. Установи актуальность оснований заново.
@@ -227,13 +243,59 @@ SDD ASK после точного запроса недостающего сви
 """
 READ = """Выполни только назначенное чтение. Дай проверяемые факты, ссылки и существенные пробелы.
 Служебные строки не нужны. Дальше не делегируй."""
+PROPOSAL = """
+Работаешь в отдельной копии. Читай только относительные пути из proposal.sources
+штатными средствами чтения и поиска. Без shell, Git, MCP, сети и прямых записей.
+Копия уже содержит принятые для рассмотрения замены. proposal.diff показывает
+их суммарное отличие от исходной рабочей версии. Изучи его и проверь источники.
+Патч остаётся предложением. Применение, коммиты и публикация не разрешены.
+"""
+PLANNER = """
+Сам спланируй правки. Для каждого выбранного файла задай его номер из
+proposal.targets, пробел, задание со ссылками и условиями. По одной строке на
+файл, без заголовков, заверши отдельной строкой SDD EDIT. Пример формата
+1 Сверь описание с источником и восстанови пропущенное правило
+2 Исправь примеры в соответствии с этим правилом
+SDD EDIT
+Работы идут параллельно. Зависимые изменения планируй следующим ходом.
+Замечания review учитывай в задании. Для файлов proposal.pending исправь
+неудачное поручение и повтори SDD EDIT. Ранее успешные правки сохранены.
+Если предложение к файлу надо отозвать, поручи исполнителю RESET.
+Перед SDD DRAFT необходим хотя бы один ответ исполнителя по SDD EDIT.
+В сводке укажи основания изменений, исключения, открытые вопросы и инциденты.
+"""
+EDITOR = """
+Подготовь изменение только proposal.file, сверив с источниками. Не изменяй файл
+инструментами. Верни краткое обоснование с источниками и один или несколько
+блоков точной замены без Markdown-ограждений. Формат блока\n<<<<<<< SEARCH\nуникальные полные строки из текущей копии с исходными отступами\n=======\nновые строки\n>>>>>>> REPLACE
+Блоки не пересекаются. Обоснование пиши перед первым блоком. В конце ответа
+отдельной строкой поставь SDD PATCH. Чтобы сохранить текущую версию без правок,
+верни обоснование и отдельную строку SDD SKIP. Для отмены всех предложений
+к этому файлу и возврата к исходнику укажи причину и отдельную строку SDD RESET.
+"""
+CHECK_CHANGES = """
+Проверь каждое изменение proposal.diff в текущих файлах и их совместимость.
+Сверь с основаниями и критериями. Проверь пропуски и решения SKIP или RESET.
+Если нужные исправления остались только в тексте ответа, верни SDD REVISE.
+Отличай отсутствие сведений от потери требования. Проверь соответствие объёму.
+"""
 FETCH = """Если нужен пропущенный длинный ответ, верни его номер из history и начальное смещение
 в символах через пробел, например «3 0» без кавычек, затем отдельную строку SDD FETCH.
 Если предыдущий ответ не разобран или не завершён, используй его как материал и продолжай.
 """
 
 
-def make_prompt(req, node, messages, history, remaining, turns, execution, preflight=None):
+def make_prompt(
+    req,
+    node,
+    messages,
+    history,
+    remaining,
+    turns,
+    execution,
+    preflight=None,
+    proposal=None,
+):
     role = node['role']
     context = []
     compact = False
@@ -283,6 +345,14 @@ def make_prompt(req, node, messages, history, remaining, turns, execution, prefl
         'history': list(reversed(context)),
         'advice': req['advice'],
     }
+    guide = ''
+    if proposal is not None:
+        packet['proposal'] = proposal
+        guide = PROPOSAL
+        if role == 'control' and packet['root']:
+            guide += PLANNER
+        elif role == 'review' and packet['root']:
+            guide += CHECK_CHANGES
     if role == 'preflight':
         packet['preflight'] = req['preflight']
         packet['read_tasks'] = req.get('read_tasks', [])
@@ -303,11 +373,19 @@ def make_prompt(req, node, messages, history, remaining, turns, execution, prefl
         }
     if node['parent'] is None:
         packet.update(
-            prior_history=req.get('prior_history', []), materials=req.get('materials', [])
+            prior_history=req.get('prior_history', []),
+            materials=req.get('materials', []),
         )
     return (
         RULES
-        + {'control': CONTROL, 'review': REVIEW, 'read': READ, 'preflight': PREFLIGHT}[role]
+        + {
+            'control': CONTROL,
+            'review': REVIEW,
+            'read': READ,
+            'preflight': PREFLIGHT,
+            'edit': EDITOR,
+        }[role]
+        + guide
         + (FETCH if role in ('control', 'review') else '')
         + '\n'
         + json.dumps(packet, ensure_ascii=False)

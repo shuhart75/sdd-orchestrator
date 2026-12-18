@@ -23,10 +23,15 @@ def download(info):
     directory = Path.home() / 'Downloads'
     directory.mkdir(mode=0o700, exist_ok=True)
     with tempfile.NamedTemporaryFile(
-        mode='w', encoding='utf-8', dir=directory, prefix='sdd-v2-', suffix='.json', delete=False
+        mode='w',
+        encoding='utf-8',
+        dir=directory,
+        prefix='sdd-v2-',
+        suffix='.json',
+        delete=False,
     ) as stream:
         json.dump(info, stream, ensure_ascii=False, indent=2)
-    return {
+    result = {
         'key': info['key'],
         'status': info['status'],
         'last_seq': info['last_seq'],
@@ -35,6 +40,19 @@ def download(info):
         'review_passed': info['review_passed'],
         'report': stream.name,
     }
+    if 'proposal' in info:
+        result.update(
+            proposal_status=info['proposal']['status'],
+            edit_sessions=info['execution']['edit_sessions'],
+            observed_edit_peak=info['execution']['observed_edit_peak'],
+        )
+        if info['review_passed'] and info['proposal'].get('diff'):
+            target = Path(stream.name).with_suffix('.patch')
+            with target.open('xb') as patch:
+                os.chmod(target, 0o600)
+                patch.write(info['proposal']['diff'].encode('utf-8'))
+            result['patch'] = str(target)
+    return result
 
 
 def watch(project, key, after, compact=False, downloads=False):
@@ -78,7 +96,7 @@ def watch(project, key, after, compact=False, downloads=False):
 def main(args):
     sys.stdout.reconfigure(encoding='utf-8')
     parser = argparse.ArgumentParser(
-        prog='sdd v2', description='Автономная работа GigaCode в режиме чтения'
+        prog='sdd v2', description='Автономное чтение и подготовка предложений в копиях'
     )
     commands = parser.add_subparsers(dest='action', required=True)
     commands.add_parser('inbox')
@@ -109,6 +127,20 @@ def main(args):
                 cmd.add_argument('--restriction', dest='restrictions', action='append')
                 cmd.add_argument('--fact', dest='facts', action='append')
                 cmd.add_argument('--preflight')
+                cmd.add_argument(
+                    '--propose',
+                    action='append',
+                    metavar='FILE',
+                    help='Предложить правки файла в отдельной копии без применения.',
+                )
+                cmd.add_argument(
+                    '--reference',
+                    dest='references',
+                    action='append',
+                    default=[],
+                    metavar='FILE',
+                    help='Включить источник для чтения в копию.',
+                )
             else:
                 cmd.add_argument('--from-lead', dest='source', required=True)
                 cmd.add_argument('--task', dest='label', required=True)

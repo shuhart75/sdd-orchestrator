@@ -1,0 +1,291 @@
+"""Isolated text proposals. Only the lead selects paths. Workers return literal edits."""
+
+import difflib
+import hashlib
+import os
+import re
+import stat
+import tempfile
+import unicodedata
+from contextlib import contextmanager
+from pathlib import Path, PurePosixPath
+
+from controller import read, save
+from managed_reads import checked
+from workspace import _forbidden
+
+from .protocol import fingerprint, require
+
+
+def sha(text):
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+
+def selection(targets, references):
+    require(isinstance(targets, (list, tuple)) and targets, 'Укажите файлы для предложений.')
+    require(isinstance(references, (list, tuple)), 'Проверьте список источников.')
+    seen = set()
+    for name in [*targets, *references]:
+        require(isinstance(name, str) and name.strip() and name.isprintable())
+        alias = unicodedata.normalize('NFC', name).casefold()
+        parts = PurePosixPath(name).parts
+        require(
+            name == str(PurePosixPath(name))
+            and parts
+            and not any(p.startswith('.') or p != p.strip() for p in parts)
+            and not _forbidden(alias)
+            and not {'agents.md', 'gigacode.md'}.intersection(alias.split('/'))
+            and ':' not in name
+            and alias not in seen
+            and '"' not in name,
+            'Нужны разные обычные относительные пути без служебных файлов и ссылок.',
+        )
+        seen.add(alias)
+    return {'targets': list(targets), 'references': list(references)}
+
+
+def _read_text(root, name):
+    path = root
+    for part in PurePosixPath(name).parts:
+        path /= part
+        require(not path.is_symlink(), f'Ссылка недопустима: {name}')
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, f'Нужен обычный файл: {name}')
+    with path.open('rb') as stream:
+        require(os.path.samestat(info, os.fstat(stream.fileno())))
+        raw = stream.read()
+    require(b'\0' not in raw, f'Нужен текст UTF-8: {name}')
+    try:
+        return raw.decode('utf-8')
+    except UnicodeError:
+        raise ValueError(f'Нужен текст UTF-8: {name}') from None
+
+
+def collect(root, spec):
+    """Read working files, even when untracked. Never copy settings or Git databases."""
+    texts = {}
+    for name in spec['targets'] + spec['references']:
+        texts[name] = _read_text(root, name)
+        for parent in PurePosixPath(name).parents:
+            for rule in ('AGENTS.md', 'GIGACODE.md'):
+                key = str(parent / rule)
+                if key not in texts and os.path.lexists(root / key):
+                    texts[key] = _read_text(root, key)
+    return texts
+
+
+def freeze(root, path, spec):
+    texts = collect(root, spec)
+    require(texts == collect(root, spec), 'Исходные файлы изменились при копировании.')
+    save(checked(path / 'inputs.json'), texts)
+    return {'base': fingerprint(texts), 'versions': {}, 'pending': []}
+
+
+def originals(path, state):
+    texts = read(checked(path / 'inputs.json'))
+    require(fingerprint(texts) == state['proposal']['base'], 'Изменился исходный снимок.')
+    return texts
+
+
+@contextmanager
+def workspace(path, files):
+    """No Git worktree, inherited project settings or shared output directory."""
+    with tempfile.TemporaryDirectory(prefix='copy-', dir=path) as folder:
+        root = Path(folder)
+        for name, text in files.items():
+            dest = root / name
+            dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            with dest.open('xb') as stream:
+                stream.write(text.encode('utf-8'))
+        yield root
+
+
+def unchanged(root, files):
+    # Some macOS file systems return decomposed names in directory listings.
+    names = {unicodedata.normalize('NFC', name) for name in files}
+    try:
+        return (
+            not root.is_symlink()
+            and all(_read_text(root, name) == text for name, text in files.items())
+            and all(
+                not p.is_symlink()
+                and (
+                    p.is_dir()
+                    or unicodedata.normalize('NFC', p.relative_to(root).as_posix()) in names
+                )
+                for p in root.rglob('*')
+            )
+        )
+    except (OSError, ValueError):
+        return False
+
+
+def _lines(text):
+    # Preserve CRLF and a missing final newline, including in the patch.
+    parts = text.split('\n')
+    return [s + '\n' for s in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
+
+
+def difference(name, before, after):
+    if before == after:
+        return ''
+    header = f'diff --git a/{name} b/{name}\n'
+    delta = difflib.unified_diff(_lines(before), _lines(after), 'a/' + name, 'b/' + name)
+    lines = []
+    for index, line in enumerate(delta):
+        if index < 2 and ' ' in name:
+            line = line[:-1] + '\t\n'
+        lines.append(line if line.endswith('\n') else line + '\n\\ No newline at end of file\n')
+    return header + ''.join(lines)
+
+
+def view(path, req, state, versions=None):
+    """Build one immutable revision for the planner, editors or independent reviewer."""
+    original = originals(path, state)
+    files = original.copy()
+    changes = []
+    diffs = []
+    plan = state['proposal']
+    if versions is None:
+        versions = plan['versions']
+    for name, number in sorted(versions.items()):
+        item = state['receipts'][str(number)]
+        require(item['file'] == name and item['role'] == 'edit' and item['complete'])
+        text = read(checked(path / f'edit-{number}.json'))
+        require(sha(text) == item['output_sha256'], 'Изменился результат исполнителя.')
+        files[name] = text
+        if text != original[name]:
+            changes.append(
+                {
+                    'file': name,
+                    'id': number,
+                    'before': sha(original[name]),
+                    'after': sha(text),
+                }
+            )
+            diffs.append(difference(name, original[name], text))
+    diff = ''.join(diffs)
+    revision = fingerprint([plan['base'], versions, sha(diff)])
+    return files, {
+        'revision': revision,
+        'base': plan['base'],
+        'targets': {str(i): name for i, name in enumerate(req['proposal']['targets'], 1)},
+        'sources': sorted(files),
+        'versions': dict(versions),
+        'pending': list(plan['pending']),
+        'changes': changes,
+        'diff': diff,
+        'patch_sha256': sha(diff) if diff else None,
+    }
+
+
+def assignments(spec, lines):
+    result = {}
+    for line in lines:
+        match = re.fullmatch(r'([1-9][0-9]*)\s+(.+)', line)
+        require(
+            match and len(match[1]) <= 9,
+            'Укажи номер файла, пробел и задание на каждой строке.',
+        )
+        slot = int(match[1])
+        require(slot <= len(spec['targets']), 'Номер отсутствует в proposal.targets.')
+        name = spec['targets'][slot - 1]
+        require(name not in result, 'Объедини задания для одного файла.')
+        result[name] = match[2]
+    require(result)
+    return result
+
+
+def replace(text, body):
+    """One or more exact, unambiguous whole-line replacements on the same input."""
+    newline = '\r\n' if '\r\n' in text else '\n'
+    source = text.replace('\r\n', '\n')
+    require(
+        '\r' not in source and (newline == '\n' or '\n' not in text.replace('\r\n', '')),
+        'Смешанные окончания строк. Передай ограничение контролёру.',
+    )
+    blocks = body.replace('\r\n', '\n').split('<<<<<<< SEARCH\n')
+    require(len(blocks) > 1, 'Не найден блок SEARCH.')
+    regions = []
+    for block in blocks[1:]:
+        old, sep, rest = block.partition('\n=======\n')
+        replacement, marker, tail = ('\n' + rest).partition('\n>>>>>>> REPLACE')
+        require(
+            sep
+            and old
+            and marker
+            and not tail.strip()
+            and '\0' not in replacement
+            and '\r' not in replacement
+            and '\n=======\n' not in replacement,
+            'Проверь границы блоков SEARCH и REPLACE.',
+        )
+        replacement = replacement[1:]
+        padded = '\n' + source + '\n'
+        query = '\n' + old + '\n'
+        start = padded.find(query)
+        require(
+            start >= 0 and start == padded.rfind(query),
+            'Фрагмент не найден или неоднозначен. Скопируй уникальные полные строки.',
+        )
+        end = start + len(old)
+        if not replacement and source[end : end + 1] == '\n':
+            end += 1
+        regions.append((start, end, replacement))
+    limit = len(source)
+    for start, end, new in sorted(regions, reverse=True):
+        require(end <= limit, 'Блоки пересекаются. Объедини изменения.')
+        source = source[:start] + new + source[end:]
+        limit = start
+    result = source.replace('\n', newline)
+    require(result != text and result.strip(), 'Замена пуста или ничего не меняет.')
+    return result
+
+
+def record(path, req, state, item, action, body):
+    """A failed turn cannot erase a sibling's work or silently resolve its own assignment."""
+    plan = state['proposal']
+    name = item['file']
+    files, _ = view(path, req, state)
+    text = files[name]
+    require(sha(text) == item['input_sha256'], 'Исполнитель работал с другой версией.')
+    if action == 'PATCH':
+        text = replace(text, body)
+    elif action == 'RESET':
+        text = originals(path, state)[name]
+    else:
+        require(action == 'SKIP', 'Не получено решения исполнителя.')
+    number = item['id']
+    save(checked(path / f'edit-{number}.json'), text)
+    item['output_sha256'] = sha(text)
+    plan['versions'][name] = number
+    plan['pending'].remove(name)
+
+
+def describe(path, req, state, info, report):
+    plan = state['proposal']
+    info['pending_edits'] = plan['pending']
+    if not report and info['status'] != 'reviewed':
+        return
+    _, summary = view(path, req, state)
+    diff = summary.pop('diff')
+    summary['status'] = 'unreviewed'
+    if info['status'] == 'reviewed':
+        node = state['nodes'][0]
+        for number in (node['candidate'], node['final']):
+            item = state['receipts'][str(number)]
+            require(item['revision'] == summary['revision'] and not plan['pending'])
+        try:
+            fresh = fingerprint(collect(Path(req['project']), req['proposal'])) == plan['base']
+        except (ValueError, OSError):
+            fresh = False
+        if not fresh:
+            info.update(status='stale', phase='attention', review_passed=False)
+            summary['status'] = 'stale'
+        else:
+            summary['status'] = 'ready' if diff else 'no_changes'
+            if report and diff:
+                summary['diff'] = diff
+        summary['sources_current'] = fresh
+    if report:
+        info['proposal'] = summary

@@ -15,6 +15,8 @@ GUIDE = (
     'не отменяет запретов и не разрешает запись. Перед новым этапом сверь boundaries '
     'и явные разрешения пользователя. Не переноси разрешения на другой этап или систему. '
     'Если важна выполнимость, задай preflight для проверки до раздачи заданий. '
+    'Для поручения на подготовку патча передай список разрешённых файлов propose '
+    'и источников references. Это работа с копиями без применения к проекту. '
     'Проверяй делегирование по execution в v2_handoff, затем читай ответ по частям. '
     'Назови ключ и фазу. Только autonomous подтверждает старт. При потере ответа проверь '
     'тот же ключ через v2_handoff. Не запускай цикл опроса или повторную группу. '
@@ -82,6 +84,17 @@ def specs(tool, key, text):
                 'goal': text,
                 'criteria': {'type': 'array', 'items': text, 'minItems': 1},
                 'read_tasks': {'type': 'array', 'items': text, 'minItems': 1},
+                'propose': {
+                    'type': 'array',
+                    'items': text,
+                    'minItems': 1,
+                    'description': 'Точные пути для предложений без изменения проекта.',
+                },
+                'references': {
+                    'type': 'array',
+                    'items': text,
+                    'description': 'Дополнительные текстовые источники для копий.',
+                },
                 'preflight': text,
                 'restrictions': {'type': 'array', 'items': text, 'minItems': 1},
                 'facts': {'type': 'array', 'items': text, 'minItems': 1},

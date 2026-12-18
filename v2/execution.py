@@ -25,6 +25,7 @@ def execution(req, state, *, details=False):
     receipts = [r for r in state['receipts'].values() if r['id'] != 0]
     observed = [r for r in receipts if r.get('session') and not r.get('reused')]
     reads = [r for r in observed if r['role'] == 'read']
+    edits = [r for r in observed if r['role'] == 'edit']
     summary = {
         'jobs_limit': req['jobs'],
         'initial_reads': len(req.get('read_tasks', ())),
@@ -36,10 +37,24 @@ def execution(req, state, *, details=False):
         'usable_reads': sum(r['complete'] and not r.get('superseded') for r in reads),
         'timed_reads': sum('live_ns' in r for r in reads),
         'observed_read_peak': _observed_peak(reads),
+        'incidents': [
+            {
+                'id': r['id'],
+                'role': r['role'],
+                'tools': r.get('tools'),
+                'denied': sorted({d.get('tool_name', 'unknown') for d in r.get('denials', [])}),
+                'errors': len(r.get('errors', [])),
+                'pending': r.get('pending', []),
+            }
+            for r in receipts
+            if r.get('errors') or r.get('denials') or r.get('pending')
+        ],
         'child_controllers': len(
             {r['node'] for r in observed if r['node'] and r['role'] == 'control'}
         ),
     }
+    if 'proposal' in req:
+        summary.update(edit_sessions=len(edits), observed_edit_peak=_observed_peak(edits))
     if details:
         summary['attempts'] = [
             {
@@ -56,6 +71,19 @@ def execution(req, state, *, details=False):
                 'task': r['task'] if r['node'] else None,
                 'generation': r.get('generation'),
                 'live_ns': r.get('live_ns'),
+                'tools': r.get('tools'),
+                **{
+                    key: r[key]
+                    for key in (
+                        'revision',
+                        'planner',
+                        'file',
+                        'input_sha256',
+                        'output_sha256',
+                        'recovery',
+                    )
+                    if key in r
+                },
             }
             for r in sorted(receipts, key=lambda x: x['id'])
         ]
@@ -66,6 +94,7 @@ def boundaries(req):
     return {
         'approval_mode': 'plan',
         'writes_authorized': False,
+        **({'proposal': req['proposal']} if 'proposal' in req else {}),
         'restrictions': req.get('restrictions', []),
         'facts': req.get('facts', []),
     }

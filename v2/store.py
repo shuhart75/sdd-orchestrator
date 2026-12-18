@@ -10,6 +10,7 @@ from managed_reads import checked
 from platform_support import FileLock
 from read_advice import NAME
 
+from . import proposals
 from .execution import boundaries, execution
 from .protocol import fingerprint, require
 
@@ -171,12 +172,17 @@ def describe(path, req, state, *, report=False, after=None):
         info['waiting_s'] = max(0, int(time.time() - events[-1]['at']))
     if after is not None:
         info['events'] = events[after:]
+    if 'proposal' in req:
+        proposals.describe(path, req, state, info, report)
+        status = info['status']
     if report:
         info.update(
             boundaries=boundaries(req),
             preflight=req.get('preflight'),
             preflight_id=state.get('preflight_id'),
         )
+        if 'preflight_id' in state:
+            info['preflight_result'] = receipts[str(state['preflight_id'])]['text']
         info.update(goal=req['goal'], criteria=req['criteria'], messages=state['messages'])
         for item in receipts.values():
             verify(path, item)
@@ -214,10 +220,13 @@ def inbox(project):
             continue
         try:
             req, state = load(path)
+            status = phase(path, req, state)
+            if 'proposal' in req and status == 'reviewed':
+                status = describe(path, req, state)['status']
             output.append(
                 {
                     'key': req['key'],
-                    'status': phase(path, req, state),
+                    'status': status,
                     'last_seq': len(state['events']),
                 }
             )
