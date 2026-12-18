@@ -1,0 +1,139 @@
+"""Observe local reads in a disposable proposal copy. Never decide task acceptance."""
+
+import unicodedata
+from collections import Counter
+from pathlib import Path
+
+
+def _reason(content):
+    # These labels describe a tool error. Never include the message in a report.
+    if isinstance(content, list):
+        content = ' '.join(
+            p['text'] for p in content if isinstance(p, dict) and isinstance(p.get('text'), str)
+        )
+    text = content.casefold() if isinstance(content, str) else ''
+    for label, fragments in (
+        ('denied', ('permission denied', 'requires approval', 'access denied', 'not allowed')),
+        (
+            'absolute_path_required',
+            (
+                'must be absolute',
+                'must be an absolute',
+                'expected absolute',
+                'absolute path is required',
+                'requires an absolute path',
+            ),
+        ),
+        ('not_found', ('file not found', 'enoent', 'root_not_found', 'no such file')),
+        ('timeout', ('timed out', 'timeout')),
+        ('invalid_range', ('out of range', 'exceeds file length')),
+    ):
+        if any(fragment in text for fragment in fragments):
+            return label
+    return 'other'
+
+
+class CopyReads:
+    """Associate calls with results in stream order within one root session."""
+
+    def __init__(self, root, files):
+        self.names = {}
+        for name in files:
+            for path in (name, str(root / name)):
+                self.names[unicodedata.normalize('NFC', path)] = name
+        self.calls = {}
+        self.duplicate = set()
+        self.sequence = 0
+
+    def event(self, event):
+        message = event.get('message')
+        parts = message.get('content') if isinstance(message, dict) else None
+        for part in parts if isinstance(parts, list) else []:
+            if not isinstance(part, dict):
+                continue
+            self.sequence += 1
+            if part.get('type') == 'tool_use' and event.get('type') == 'assistant':
+                self._call(part)
+            elif part.get('type') == 'tool_result':
+                self._result(part)
+
+    def _call(self, part):
+        ident = part.get('id')
+        if not isinstance(ident, str) or not ident:
+            return
+        if ident in self.calls:
+            self.duplicate.add(ident)
+            return
+        tool = part.get('name')
+        if tool not in ('read_file', 'grep_search', 'glob', 'list_directory'):
+            return
+        args = part.get('input')
+        args = dict(args) if isinstance(args, dict) else {}
+        raw = args.pop('file_path', None) or args.pop('path', None)
+        mode, name = 'unspecified', None
+        if isinstance(raw, str) and raw:
+            # Lexical lookup only. Do not probe paths supplied by the model.
+            path = Path(raw)
+            mode = 'absolute' if path.is_absolute() else 'relative'
+            name = self.names.get(unicodedata.normalize('NFC', str(path)))
+        self.calls[ident] = {
+            'tool': tool,
+            'file': name,
+            'mode': mode,
+            'start': self.sequence,
+            'args': args,
+            'result': 'pending',
+        }
+
+    def _result(self, part):
+        ident = part.get('tool_use_id')
+        if not isinstance(ident, str) or ident not in self.calls:
+            return
+        call = self.calls[ident]
+        if call['result'] != 'pending':
+            self.duplicate.add(ident)
+            return
+        call['end'] = self.sequence
+        if part.get('is_error'):
+            call.update(result='error', reason=_reason(part.get('content')))
+        else:
+            call['result'] = 'returned' if part.get('content') else 'empty'
+
+    def report(self, summary_file):
+        counts = Counter()
+        failures = []
+        waiting = {}
+        delivery = 'unobserved'
+        for ident, call in self.calls.items():
+            if ident in self.duplicate:
+                if call['tool'] == 'read_file':
+                    counts['ambiguous'] += 1
+                continue
+            tool, name = call['tool'], call['file']
+            if tool == 'read_file':
+                counts[call['mode']] += 1
+            if call['result'] == 'error':
+                item = {
+                    'tool_use_id': ident,
+                    'tool': tool,
+                    'file': name,
+                    'mode': call['mode'],
+                    'reason': call['reason'],
+                }
+                failures.append(item)
+                if name:
+                    waiting.setdefault((tool, name), []).append((call, item))
+            elif call['result'] == 'returned' and name:
+                if tool == 'read_file' and name == summary_file:
+                    delivery = 'file'
+                for previous, item in waiting.get((tool, name), ()):
+                    if (
+                        previous['end'] < call['start']
+                        and previous['args'] == call['args']
+                        and 'later_result' not in item
+                    ):
+                        item['later_result'] = {'tool_use_id': ident, 'mode': call['mode']}
+        result = {'read_file_paths': dict(counts), 'read_failures': failures}
+        if summary_file:
+            result['summary_delivery'] = delivery
+        return result

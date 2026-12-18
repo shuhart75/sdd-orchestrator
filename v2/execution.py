@@ -45,6 +45,7 @@ def execution(req, state, *, details=False):
                 'denied': sorted({d.get('tool_name', 'unknown') for d in r.get('denials', [])}),
                 'errors': len(r.get('errors', [])),
                 'pending': r.get('pending', []),
+                **({'read_failures': r['read_failures']} if r.get('read_failures') else {}),
             }
             for r in receipts
             if r.get('errors') or r.get('denials') or r.get('pending')
@@ -55,6 +56,13 @@ def execution(req, state, *, details=False):
     }
     if 'proposal' in req:
         summary.update(edit_sessions=len(edits), observed_edit_peak=_observed_peak(edits))
+        # Preserve the per-file attempt index even after a controller checkpoint.
+        summary['edit_history'] = {}
+        for r in sorted(receipts, key=lambda item: item['id']):
+            if r['role'] == 'edit' and r.get('file'):
+                summary['edit_history'].setdefault(r['file'], []).append(
+                    {'id': r['id'], 'planner': r['planner'], 'action': r.get('action')}
+                )
     if details:
         summary['attempts'] = [
             {
@@ -80,6 +88,7 @@ def execution(req, state, *, details=False):
                         'file',
                         'input_sha256',
                         'output_sha256',
+                        'read_file_paths',
                         'summary_delivery',
                         'undelivered_summary',
                         'recovery',

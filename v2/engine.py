@@ -17,7 +17,15 @@ from transport import run_session
 
 from . import proposals, revisions
 from .execution import execution
-from .protocol import decision, fingerprint, legacy, make_prompt, observe, require
+from .protocol import (
+    decision,
+    fingerprint,
+    legacy,
+    make_prompt,
+    observe,
+    render_prompt,
+    require,
+)
 from .store import (
     attempts,
     checkpoint,
@@ -347,10 +355,11 @@ def execute(project, path, entry, prompt, stop, files=None):
             return {'text': '', 'complete': False, 'errors': ['not_started']}
         directory = proposals.workspace(path, files) if files is not None else nullcontext(project)
         with directory as cwd:
+            copy_root = cwd.resolve() if files is not None else None
             reply = run_session(
                 [find_cli()],
                 cwd,
-                prompt,
+                render_prompt(prompt, copy_root),
                 log,
                 approval_mode='plan',
                 measure_process=True,
@@ -358,7 +367,9 @@ def execute(project, path, entry, prompt, stop, files=None):
                 timeout_seconds=max(0.001, stop.left()),
                 stop_event=stop,
             )
-            evidence = observe(log, reply, entry.get('summary_file'))
+            evidence = observe(
+                log, reply, entry.get('summary_file'), copy_root=copy_root, files=files
+            )
             if files is not None and not proposals.unchanged(cwd, files):
                 evidence['complete'] = False
                 evidence['errors'].append('Изменение рабочей копии вне протокола предложений.')
