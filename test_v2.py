@@ -30,9 +30,19 @@ def emit(**kw):
 emit(type='system',subtype='init')
 summary = data.get('candidate', {}).get('summary_file')
 if summary and mode != 'skip_summary':
+    summary = data['proposal']['read_paths'][summary]
     emit(type='assistant',message={'content':[dict(type='tool_use',id='summary',name='read_file',input={'file_path':summary})]})
     with open(summary, encoding='utf-8') as f:
         emit(type='user',message={'content':[dict(type='tool_result',tool_use_id='summary',content=f.read())]})
+if mode=='retry_path':
+    name=data['proposal']['file']
+    path=data['proposal']['read_paths'][name]
+    assert os.path.isabs(path) and os.path.isfile(path)
+    for idx, arg in [('relative',name),('absolute',path)]:
+        emit(type='assistant',message={'content':[dict(type='tool_use',id=idx,name='read_file',input={'file_path':arg})]})
+        error=idx=='relative'
+        body='Path must be absolute: private details' if error else 'private content'
+        emit(type='user',message={'content':[dict(type='tool_result',tool_use_id=idx,is_error=error,content=body)]})
 if mode in ('deny','pending'):
     emit(type='assistant',message={'content':[dict(type='tool_use',id='t',name='run_shell_command')]})
 if mode=='deny':

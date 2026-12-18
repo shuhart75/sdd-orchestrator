@@ -9,6 +9,7 @@ from controller import digest
 from managed_reads import checked
 from transport import parse_events
 
+from .copy_reads import CopyReads
 from .execution import boundaries
 
 
@@ -53,14 +54,14 @@ def decision(role, text):
     return None, text
 
 
-def observe(folder, reply, summary_file=None):
+def observe(folder, reply, summary_file=None, *, copy_root=None, files=None):
     # Require a real successful root envelope, even if the CLI also emits a
     # fragment ending in a marker. Tool errors never stand in for process health.
     stream = checked(folder / 'stdout.jsonl')
     prompt = checked(folder / 'prompt.txt')
     data = parse_events(stream)
     ids, roots = set(), []
-    summary_calls = set()
+    reads = CopyReads(copy_root, files) if files is not None else None
     malformed = False
     with stream.open('rb') as handle:
         for line in handle:
@@ -75,22 +76,8 @@ def observe(folder, reply, summary_file=None):
                 malformed = True
                 continue
             if obj.get('parent_tool_use_id') is None:
-                if summary_file and obj.get('type') == 'assistant':
-                    message = obj.get('message')
-                    parts = message.get('content') if isinstance(message, dict) else None
-                    for part in parts if isinstance(parts, list) else []:
-                        if not isinstance(part, dict) or part.get('type') != 'tool_use':
-                            continue
-                        args = part.get('input')
-                        if part.get('name') != 'read_file' or not isinstance(args, dict):
-                            continue
-                        name = args.get('file_path') or args.get('path')
-                        if (
-                            isinstance(name, str)
-                            and name.rsplit('/', 1)[-1] == summary_file
-                            and isinstance(part.get('id'), str)
-                        ):
-                            summary_calls.add(part['id'])
+                if reads is not None:
+                    reads.event(obj)
                 if isinstance(obj.get('session_id'), str) and obj['session_id'].strip():
                     ids.add(obj['session_id'])
                 if obj.get('type') in ('error', 'result'):
@@ -112,13 +99,7 @@ def observe(folder, reply, summary_file=None):
         and not malformed
         and len(ids) == 1
     )
-    extra = {}
-    if summary_file:
-        delivered = any(
-            t['tool_use_id'] in summary_calls and not t['is_error'] and t['has_content']
-            for t in data['tool_results']
-        )
-        extra['summary_delivery'] = 'file' if delivered else 'unobserved'
+    extra = reads.report(summary_file) if reads is not None else {}
     return {
         **extra,
         'stream': digest(stream),
@@ -277,8 +258,15 @@ SDD ASK после точного запроса недостающего сви
 READ = """Выполни только назначенное чтение. Дай проверяемые факты, ссылки и существенные пробелы.
 Служебные строки не нужны. Дальше не делегируй."""
 PROPOSAL = """
-Работаешь в отдельной копии. Читай только относительные пути из proposal.sources
-и candidate.summary_file (если указан) штатными средствами чтения и поиска. Без shell, Git, MCP, сети и прямых записей.
+Работаешь в отдельной временной копии. Доступны только файлы из proposal.sources
+и candidate.summary_file (если указан). Для read_file сразу бери готовый абсолютный
+file_path из proposal.read_paths по относительному имени. Для поиска используй
+те же файлы и форму пути, которую принимает инструмент. Не ищи корень через glob.
+Не используй пути проекта или других сессий. В заданиях, ответах и ссылках оставляй
+только относительные имена. Без shell, Git, MCP, сети и прямых записей.
+В execution.incidents для ошибок чтения показаны файл, способ вызова и причина,
+если они известны. later_result означает непустой ответ на повторный вызов
+в той же сессии. Сам проверь, какие сведения получены и чего по-прежнему не хватает.
 Копия уже содержит принятые для рассмотрения замены. proposal.diff показывает
 их суммарное отличие от исходной рабочей версии. Изучи его и проверь источники.
 Патч остаётся предложением. Применение, коммиты и публикация не разрешены.
@@ -290,7 +278,16 @@ proposal.targets, пробел, задание со ссылками и усло
 1 Сверь описание с источником и восстанови пропущенное правило
 2 Исправь примеры в соответствии с этим правилом
 SDD EDIT
-Работы идут параллельно. Зависимые изменения планируй следующим ходом.
+До раздачи работ определи, где подробно описать каждое общее правило, а где
+достаточно ссылки. Согласуй это в заданиях одной серии. Объедини известные
+замечания к каждому файлу. Укажи точный участок и ожидаемый результат без
+пересказа всей спецификации. Зависимые изменения планируй следующим ходом.
+После серии сравни общий патч с целью и замечаниями. В execution.edit_history
+видны выданные поручения по файлам, в proposal.versions номера текущих редакций,
+в proposal.pending незакрытые задачи. Для повторной правки
+укажи в задании оставшееся расхождение, его основание и нужное изменение.
+Не повторяй задания по всем файлам из-за одного замечания. Если достаточно
+уточнить сводку, сохрани готовые правки. Решение о числе проходов принимаешь сам.
 Замечания review учитывай в задании. Для файлов proposal.pending исправь
 неудачное поручение и повтори SDD EDIT. Ранее успешные правки сохранены.
 Если предложение к файлу надо отозвать, поручи исполнителю RESET.
@@ -457,7 +454,7 @@ def make_prompt(
             prior_history=[] if role == 'review' else req.get('prior_history', []),
             materials=req.get('materials', []),
         )
-    return (
+    instructions = (
         RULES
         + {
             'control': CONTROL,
@@ -468,6 +465,19 @@ def make_prompt(
         }[role]
         + guide
         + (FETCH if role in ('control', 'review') else '')
-        + '\n'
-        + json.dumps(packet, ensure_ascii=False)
     )
+    return instructions, packet
+
+
+def render_prompt(prompt, copy_root=None):
+    # The copy exists only after acquiring a worker slot. Its path is never
+    # part of the proposal identity, the next session's packet or the diff.
+    instructions, packet = prompt
+    if copy_root is not None:
+        proposal = packet['proposal']
+        names = list(proposal['sources'])
+        if 'summary_file' in proposal:
+            names.append(proposal['summary_file'])
+        paths = {name: str(copy_root / name) for name in names}
+        packet = dict(packet, proposal=dict(proposal, read_paths=paths))
+    return instructions + '\n' + json.dumps(packet, ensure_ascii=False)

@@ -92,6 +92,37 @@ class Proposals(unittest.TestCase):
             Server(self.project, True, True).call('v2_handoff', {'key': 'demo'})['proposal'],
         )
 
+    def test_absolute_copy_paths_and_sanitized_read_retries(self):
+        self.start()
+        out = self.run_steps(
+            '1 a\nSDD EDIT', (edit('Old', 'New'), 'retry_path'), test_v2.DRAFT, test_v2.OK
+        )
+        self.assertTrue(out['review_passed'])
+        for i, call in enumerate(self.calls, 1):
+            directory, files = self.trees[i]
+            paths = call['proposal']['read_paths']
+            self.assertEqual(set(files), set(paths))
+            for name, path in paths.items():
+                self.assertEqual(directory.resolve() / name, Path(path))
+            self.assertFalse(directory.exists())
+        for text in ('private details', 'private content', str(self.home), 'read_paths'):
+            self.assertNotIn(text, str(out))
+        stats = out['execution']
+        self.assertEqual(stats['attempts'][1]['read_file_paths'], {'relative': 1, 'absolute': 1})
+        self.assertEqual(stats['attempts'][-1]['summary_delivery'], 'file')
+        self.assertEqual(stats['attempts'][-1]['read_file_paths'], {'absolute': 1})
+        failed = stats['incidents'][0]['read_failures'][0]
+        self.assertEqual('absolute_path_required', failed['reason'])
+        self.assertEqual('a.md', failed['file'])
+        self.assertEqual('relative', failed['mode'])
+        self.assertEqual('absolute', failed['later_result']['mode'])
+        for packet in self.calls[2:]:
+            self.assertEqual(stats['incidents'], packet['execution']['incidents'])
+            self.assertEqual(
+                [{'planner': 1, 'id': 2, 'action': 'PATCH'}],
+                packet['execution']['edit_history']['a.md'],
+            )
+
     def test_invalid_plan_and_failed_editor_need_recovery(self):
         self.start()
         out = self.run_steps(
