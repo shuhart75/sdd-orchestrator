@@ -182,7 +182,147 @@ class Proposals(unittest.TestCase):
         self.assertFalse(out['proposal']['changes'])
         self.assertNotIn('diff', out['proposal'])
         summary = self.calls[-1]['candidate']['summary_file']
-        self.assertEqual({**self.trees[1][1], summary: b'answer'}, self.trees[9][1])
+        comparison = self.calls[-1]['proposal']['since_review']
+        self.assertEqual(['a.md'], comparison['files'])
+        self.assertEqual(4, comparison['review_id'])
+        delta = proposals.difference('a.md', 'user draft\r\nNew\r\n', 'user draft\r\nOld\r\n')
+        self.assertEqual(
+            {**self.trees[1][1], summary: b'answer', comparison['diff_file']: delta.encode()},
+            self.trees[9][1],
+        )
+        self.assertNotIn(comparison['diff_file'], out['proposal']['sources'])
+        self.assertFalse(list(self.path.glob('copy-*')))
+
+    def test_shared_intent_is_one_series_only_and_not_a_session_or_review_input(self):
+        self.start(jobs=1, turns=5, facts=['owner statement'])
+        rule = 'One rule for both examples. See source.md.'
+        out = self.run_steps(
+            f'ОБЩЕЕ {rule}\n1 first\n2 second\nSDD EDIT',
+            edit('Old', 'New'),
+            edit('Two', 'Three'),
+            test_v2.DRAFT,
+            test_v2.OK,
+        )
+        self.assertTrue(out['review_passed'])
+        self.assertEqual(5, out['sessions'])
+        self.assertEqual(['first', 'second'], [c['task'] for c in self.calls[1:3]])
+        for call in self.calls[1:3]:
+            self.assertEqual(rule, call['proposal']['shared'])
+            self.assertEqual(['owner statement'], call['boundaries']['facts'])
+            self.assertFalse(call['boundaries']['writes_authorized'])
+        self.assertNotIn(rule, str(self.calls[-1]))
+        self.assertNotIn(rule, out['proposal']['diff'])
+        attempts = out['execution']['attempts']
+        self.assertEqual(rule, attempts[0]['shared'])
+        for r in attempts:
+            raw = (self.path / f'turn-{r["id"]}' / 'prompt.txt').read_bytes()
+            self.assertEqual(len(raw), r['prompt_bytes'])
+
+    def test_shared_intent_does_not_relax_assignment_constraints(self):
+        spec = proposals.selection(['a.md', 'b.md'], [])
+        for lines in (
+            ['ОБЩЕЕ one'],
+            ['ОБЩЕЕ one', 'ОБЩЕЕ two', '1 a'],
+            ['ОБЩЕЕ one', '1 a', '1 again'],
+            ['ОБЩЕЕ one', '3 unknown'],
+        ):
+            with self.subTest(lines=lines), self.assertRaises(ValueError):
+                proposals.assignments(spec, lines)
+        self.assertEqual((None, {'a.md': 'original'}), proposals.assignments(spec, ['1 original']))
+        self.assertEqual(
+            ('rule', {'b.md': 'task'}), proposals.assignments(spec, ['Общее: rule', '2 task'])
+        )
+
+    def test_delta_tracks_last_rejected_revision_even_after_checkpoint(self):
+        self.start(jobs=1)
+        out = self.run_steps(
+            'ОБЩЕЕ first rule\n1 a\n2 b\nSDD EDIT',
+            edit('Old', 'New'),
+            edit('Two', 'Three'),
+            test_v2.DRAFT,
+            '1. Example wrong\n2. Missing reason\nSDD REVISE',
+            'retained evidence\nSDD CHECKPOINT',
+            '2 check again\nSDD EDIT',
+            (edit('Three', 'Four'), 'read_diff'),
+            test_v2.DRAFT,
+            '2. Reason still missing\nSDD REVISE',
+            'now justified\nSDD DRAFT',
+            test_v2.OK,
+        )
+        self.assertTrue(out['review_passed'])
+        plan, editor, draft, review = [self.calls[n - 1] for n in (7, 8, 9, 10)]
+        self.assertEqual([], plan['proposal']['since_review']['files'])
+        self.assertNotIn('shared', editor['proposal'])
+        self.assertNotIn('since_review', editor['proposal'])
+        self.assertNotIn('a.md', editor['proposal']['diff'])
+        self.assertEqual(proposals.difference('b.md', 'Two', 'Three'), editor['proposal']['diff'])
+        name = editor['proposal']['full_diff_file']
+        self.assertEqual(plan['proposal']['diff'].encode(), self.trees[8][1][name])
+        self.assertEqual(plan['proposal']['patch_sha256'], editor['proposal']['patch_sha256'])
+        self.assertEqual(plan['proposal']['revision'], editor['proposal']['revision'])
+        self.assertNotIn(name, editor['proposal']['sources'])
+        self.assertNotIn(name, out['proposal']['diff'])
+        for i, call in ((9, draft), (10, review)):
+            data = call['proposal']['since_review']
+            self.assertEqual(data['revision'], self.calls[4]['proposal']['revision'])
+            self.assertEqual(5, data['review_id'])
+            self.assertEqual(['b.md'], data['files'])
+            self.assertEqual(
+                proposals.difference('b.md', 'Three', 'Four').encode(),
+                self.trees[i][1][data['diff_file']],
+            )
+            self.assertEqual(call['proposal']['diff'], out['proposal']['diff'])
+        final = self.calls[-1]
+        self.assertEqual(10, final['proposal']['since_review']['review_id'])
+        self.assertEqual([], final['proposal']['since_review']['files'])
+        self.assertNotIn('diff_file', final['proposal']['since_review'])
+        self.assertEqual(
+            [i['text'] for i in out['findings']],
+            [i['text'] for i in final['history'] if i['action'] == 'REVISE'],
+        )
+        self.assertEqual(2, len(out['findings']))
+        metrics = out['execution']['attempts'][7]
+        self.assertEqual('full', metrics['diff_attachment'])
+        self.assertTrue(metrics['diff_read_observed'])
+        self.assertEqual(len(editor['proposal']['diff']), metrics['diff_chars'])
+        self.assertEqual(len(plan['proposal']['diff']), metrics['full_diff_chars'])
+
+    def test_copy_attachments_do_not_overwrite_source_directories_or_files(self):
+        files = {}
+        name = proposals.attachment(files, 'changes', 'data')
+        original = {name.upper() + '/child.txt': 'project text', '_' + name: 'keep'}
+        files = dict(original)
+        chosen = proposals.attachment(files, 'changes', 'data')
+        self.assertEqual('__' + name, chosen)
+        self.assertEqual({**original, chosen: 'data'}, files)
+
+    def test_legacy_rejection_without_saved_versions_has_no_inferred_delta(self):
+        history = [{'node': 0, 'action': 'REVISE', 'id': 3, 'text': 'check'}]
+        proposal = {}
+        proposals.since_review(
+            self.path, {'revision_of': {'changed_sources': []}}, {}, history, {}, proposal
+        )
+        self.assertNotIn('since_review', proposal)
+
+    def test_single_path_diff_empty_when_only_another_file_changed(self):
+        self.start(turns=6)
+        out = self.run_steps(
+            '1 a\nSDD EDIT',
+            edit('Old', 'New'),
+            '2 check\nSDD EDIT',
+            'keep\nSDD SKIP',
+            test_v2.DRAFT,
+            test_v2.OK,
+        )
+        self.assertTrue(out['review_passed'])
+        editor = self.calls[3]['proposal']
+        self.assertEqual('', editor['diff'])
+        self.assertEqual(['a.md'], [c['file'] for c in editor['changes']])
+        self.assertEqual(
+            out['proposal']['diff'].encode(), self.trees[4][1][editor['full_diff_file']]
+        )
+        self.assertNotIn('full_diff_file', self.calls[1]['proposal'])
+        self.assertNotIn('full_diff_file', self.calls[-1]['proposal'])
 
     def test_read_only_cannot_enable_edits_by_prompt(self):
         test_v2.Runtime.start(self)

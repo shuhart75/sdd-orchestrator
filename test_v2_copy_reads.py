@@ -81,6 +81,27 @@ class CopyReadTests(unittest.TestCase):
         self.assertEqual('g', item['later_result']['tool_use_id'])
         self.assertEqual('absolute_path_required', item['reason'])
 
+    def test_diff_read_is_independent_of_summary_and_ignores_failed_or_ambiguous_calls(self):
+        self.call('outside', '/outside/one.md')
+        self.result('outside')
+        self.call('summary', 'summary.txt')
+        self.result('summary')
+        self.call('search', 'one.md', 'grep_search')
+        self.result('search')
+        self.call('empty', 'one.md')
+        self.result('empty', body='')
+        self.call('dup', 'one.md')
+        self.result('dup')
+        self.result('dup')
+        self.call('error', 'one.md')
+        self.result('error', error=True)
+        report = self.reads.report('summary.txt', 'one.md')
+        self.assertFalse(report['diff_read_observed'])
+        self.assertEqual('file', report['summary_delivery'])
+        self.call('exact', str(self.root / 'one.md'))
+        self.result('exact')
+        self.assertTrue(self.reads.report(None, 'one.md')['diff_read_observed'])
+
     def test_error_categories_and_redaction(self):
         samples = [
             ('foo/unknown', 'read_file', 'private details', 'other'),

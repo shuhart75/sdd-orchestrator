@@ -99,11 +99,12 @@ class CopyReads:
         else:
             call['result'] = 'returned' if part.get('content') else 'empty'
 
-    def report(self, summary_file):
+    def report(self, summary_file, diff_file=None):
         counts = Counter()
         failures = []
         waiting = {}
         delivery = 'unobserved'
+        diff_read = False
         for ident, call in self.calls.items():
             if ident in self.duplicate:
                 if call['tool'] == 'read_file':
@@ -126,6 +127,8 @@ class CopyReads:
             elif call['result'] == 'returned' and name:
                 if tool == 'read_file' and name == summary_file:
                     delivery = 'file'
+                if tool == 'read_file' and name == diff_file:
+                    diff_read = True
                 for previous, item in waiting.get((tool, name), ()):
                     if (
                         previous['end'] < call['start']
@@ -136,4 +139,6 @@ class CopyReads:
         result = {'read_file_paths': dict(counts), 'read_failures': failures}
         if summary_file:
             result['summary_delivery'] = delivery
+        if diff_file:
+            result['diff_read_observed'] = diff_read
         return result

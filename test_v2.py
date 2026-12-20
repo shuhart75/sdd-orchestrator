@@ -28,6 +28,14 @@ sid, mode, text = sys.argv[1:4]
 def emit(**kw):
     print(json.dumps(dict(session_id=sid, **kw)),flush=True)
 emit(type='system',subtype='init')
+if mode == 'read_diff':
+    proposal = data['proposal']
+    name = proposal.get('full_diff_file') or proposal['since_review']['diff_file']
+    path = proposal['read_paths'][name]
+    assert os.path.isabs(path)
+    emit(type='assistant',message={'content':[dict(type='tool_use',id='patch',name='read_file',input={'file_path':path})]})
+    with open(path, encoding='utf-8') as f:
+        emit(type='user',message={'content':[dict(type='tool_result',tool_use_id='patch',content=f.read())]})
 summary = data.get('candidate', {}).get('summary_file')
 if summary and mode != 'skip_summary':
     summary = data['proposal']['read_paths'][summary]

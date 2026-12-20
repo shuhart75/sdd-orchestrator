@@ -159,12 +159,22 @@ def difference(name, before, after):
     return header + ''.join(lines)
 
 
-def view(path, req, state, versions=None):
+def attachment(files, label, text):
+    """Add a read-only reference to one copy, outside the source and target sets."""
+    name = f'SDD-{label}-{fingerprint(text)}.txt'
+    occupied = {n.split('/')[0].casefold() for n in files}
+    while name.casefold() in occupied:
+        name = '_' + name
+    files[name] = text
+    return name
+
+
+def view(path, req, state, versions=None, *, editor=None):
     """Build one immutable revision for the planner, editors or independent reviewer."""
     original = originals(path, state)
     files = original.copy()
     changes = []
-    diffs = []
+    diffs = {}
     plan = state['proposal']
     if versions is None:
         versions = plan['versions']
@@ -190,13 +200,13 @@ def view(path, req, state, versions=None):
                     'after': sha(text),
                 }
             )
-            diffs.append(difference(name, original[name], text))
-    diff = ''.join(diffs)
+            diffs[name] = difference(name, original[name], text)
+    diff = ''.join(diffs.values())
     identity = [plan['base'], versions, sha(diff)]
     if 'revision_of' in req:
         identity.extend([state['binding'], inherited])
     revision = fingerprint(identity)
-    return files, {
+    proposal = {
         'revision': revision,
         'base': plan['base'],
         'targets': {str(i): name for i, name in enumerate(req['proposal']['targets'], 1)},
@@ -208,9 +218,48 @@ def view(path, req, state, versions=None):
         'diff': diff,
         'patch_sha256': sha(diff) if diff else None,
     }
+    if editor is not None:
+        # The revision and patch digest always cover the entire series, including
+        # edits carried from a previous group. Narrow only the inline text.
+        proposal['file'] = editor
+        proposal['diff'] = diffs.get(editor, '')
+        if proposal['diff'] != diff:
+            proposal['full_diff_file'] = attachment(files, 'changes', diff)
+    return files, proposal
+
+
+def since_review(path, req, state, history, files, proposal):
+    """Compare exact snapshots. Never infer closure or transfer an approval."""
+    previous = next(
+        (r for r in reversed(history) if r['node'] == 0 and r['action'] == 'REVISE'), None
+    )
+    if previous is not None:
+        if 'review_versions' not in previous:  # A receipt from an older engine.
+            return
+        before, snapshot = view(path, req, state, previous['review_versions'])
+        require(snapshot['revision'] == previous['revision'])
+        origin = {'key': req['key'], 'review_id': previous['id'], 'revision': previous['revision']}
+    elif req.get('revision_of', {}).get('changed_sources') == []:
+        # With identical originals the initial carried files reconstruct exactly
+        # what the previous group reviewed. Conflicts have separate evidence.
+        before, _ = view(path, req, state, {})
+        origin = {k: req['revision_of'][k] for k in ('key', 'review_id', 'revision')}
+    else:
+        return
+    names = [n for n in sorted(req['proposal']['targets']) if before[n] != files[n]]
+    proposal['since_review'] = dict(origin, files=names)
+    if names:
+        delta = ''.join(difference(n, before[n], files[n]) for n in names)
+        proposal['since_review']['diff_file'] = attachment(files, 'delta', delta)
 
 
 def assignments(spec, lines):
+    shared = None
+    if lines:
+        header = re.fullmatch(r'ОБЩЕЕ:?\s+(.+)', lines[0], re.IGNORECASE)
+        if header:
+            shared = header[1]
+            lines = lines[1:]
     result = {}
     for line in lines:
         match = re.fullmatch(r'([1-9][0-9]*)\s+(.+)', line)
@@ -223,8 +272,8 @@ def assignments(spec, lines):
         name = spec['targets'][slot - 1]
         require(name not in result, 'Объедини задания для одного файла.')
         result[name] = match[2]
-    require(result)
-    return result
+    require(result, 'После общего условия нужны задания с номерами файлов.')
+    return shared, result
 
 
 def replace(text, body):
