@@ -98,12 +98,31 @@ class Revisions(unittest.TestCase):
         before = {p: p.read_bytes() for p in self.path.rglob('*') if p.is_file()}
         self.assertEqual('queued', self.revise()['status'])
         self.assertFalse(store.snapshot(self.project, 'next', report=True)['review_passed'])
-        out = self.run_group('next', '2 b\nSDD EDIT', edit('Three', 'Four'), DRAFT, OK)
+        out = self.run_group(
+            'next', '2 b\nSDD EDIT', edit('Three', 'Four'), DRAFT, (OK, 'read_diff', 'read-4')
+        )
         self.assertTrue(out['review_passed'])
         self.assertEqual(old['boundaries'], out['boundaries'])
         self.assertEqual(old['proposal']['revision'], out['revision_of']['revision'])
         self.assertNotEqual(out['proposal']['revision'], old['proposal']['revision'])
         self.assertEqual(['a.md'], out['proposal']['inherited'])
+        initial, editor, _, review = self.calls
+        self.assertEqual([], initial['proposal']['since_review']['files'])
+        self.assertNotIn('a.md', editor['proposal']['diff'])
+        full_name = editor['proposal']['full_diff_file']
+        self.assertEqual(old['proposal']['diff'].encode(), self.trees[2][1][full_name])
+        delta = review['proposal']['since_review']
+        self.assertEqual('demo', delta['key'])
+        self.assertEqual(old['proposal']['revision'], delta['revision'])
+        self.assertEqual(['b.md'], delta['files'])
+        self.assertIn(b'-Three', self.trees[4][1][delta['diff_file']])
+        self.assertIn(b'+Four', self.trees[4][1][delta['diff_file']])
+        self.assertNotIn(b'a.md', self.trees[4][1][delta['diff_file']])
+        attempts = out['execution']['attempts']
+        self.assertFalse(attempts[1]['diff_read_observed'])
+        self.assertEqual('delta', attempts[-1]['diff_attachment'])
+        self.assertTrue(attempts[-1]['diff_read_observed'])
+        self.assertEqual('file', attempts[-1]['summary_delivery'])
         self.assertEqual({'b.md': 2}, out['proposal']['versions'])
         self.assertEqual(1, out['execution']['edit_sessions'])
         self.assertIn('+New', out['proposal']['diff'])
@@ -143,6 +162,7 @@ class Revisions(unittest.TestCase):
             OK,
         )
         first = self.calls[0]
+        self.assertTrue(all('since_review' not in call['proposal'] for call in self.calls))
         self.assertEqual(['a.md'], first['proposal']['pending'])
         self.assertEqual(b'Custom\n', self.trees[1][1]['a.md'])
         self.assertIn('+New', first['conflicting_edits']['a.md'])

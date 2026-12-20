@@ -359,7 +359,7 @@ def execute(project, path, entry, prompt, stop, files=None):
             reply = run_session(
                 [find_cli()],
                 cwd,
-                render_prompt(prompt, copy_root),
+                render_prompt(prompt, copy_root, files),
                 log,
                 approval_mode='plan',
                 measure_process=True,
@@ -367,9 +367,22 @@ def execute(project, path, entry, prompt, stop, files=None):
                 timeout_seconds=max(0.001, stop.left()),
                 stop_event=stop,
             )
+            proposal = prompt[1].get('proposal', {})
+            full = proposal.get('full_diff_file')
+            delta = proposal.get('since_review', {}).get('diff_file')
             evidence = observe(
-                log, reply, entry.get('summary_file'), copy_root=copy_root, files=files
+                log,
+                reply,
+                entry.get('summary_file'),
+                copy_root=copy_root,
+                files=files,
+                diff_file=full or delta,
             )
+            if proposal:
+                evidence['diff_chars'] = len(proposal['diff'])
+                evidence['full_diff_chars'] = len(files[full] if full else proposal['diff'])
+                if full or delta:
+                    evidence['diff_attachment'] = 'full' if full else 'delta'
             if files is not None and not proposals.unchanged(cwd, files):
                 evidence['complete'] = False
                 evidence['errors'].append('Изменение рабочей копии вне протокола предложений.')
@@ -427,21 +440,27 @@ def receive(req, state, entry, facts, path=None):
         action = None
     if action in ('READ', 'DELEGATE', 'EDIT'):
         tasks = [line.strip() for line in body.splitlines() if line.strip()]
-        if len(tasks) + 2 > req['turns'] - state['count']:
-            action = None
-            item['recovery'] = (
-                'Список больше остатка сессий. Сократи его и оставь ходы на сводку и ревью.'
-            )
-    if action == 'EDIT':
         try:
+            shared = None
+            count = len(tasks)
+            if action == 'EDIT':
+                require(
+                    'proposal' in req and index == 0,
+                    'Предложения недоступны этому контролёру.',
+                )
+                shared, assigned = proposals.assignments(req['proposal'], tasks)
+                count = len(assigned)
             require(
-                'proposal' in req and index == 0,
-                'Предложения недоступны этому контролёру.',
+                count + 2 <= req['turns'] - state['count'],
+                'Список больше остатка сессий. Сократи его и оставь ходы на сводку и ревью.',
             )
-            assigned = proposals.assignments(req['proposal'], tasks)
+            if shared:
+                item['shared'] = shared
         except ValueError as error:
             action = None
             item['recovery'] = str(error)
+    if action == 'REVISE' and index == 0 and 'proposal' in state:
+        item['review_versions'] = dict(state['proposal']['versions'])
     if role == 'edit' and action:
         try:
             proposals.record(path, req, state, item, action, body)
@@ -536,7 +555,9 @@ def dispatch(path, req, state):
             preflight = verify(path, state['receipts'][str(state['preflight_id'])])
         files = proposal = None
         if 'proposal' in req:
-            files, proposal = proposals.view(path, req, state, current.get('versions'))
+            files, proposal = proposals.view(
+                path, req, state, current.get('versions'), editor=current.get('file')
+            )
             entry['revision'] = proposal['revision']
             if current['role'] == 'edit':
                 name = current['file']
@@ -545,15 +566,15 @@ def dispatch(path, req, state):
                     planner=current['planner'],
                     input_sha256=proposals.sha(files[name]),
                 )
-                proposal['file'] = name
+                planner = verify(path, state['receipts'][str(current['planner'])])
+                if planner.get('shared'):
+                    proposal['shared'] = planner['shared']
+            if index == 0 and current['role'] in ('control', 'review'):
+                proposals.since_review(path, req, state, history, files, proposal)
             if current['role'] == 'review' and index == 0:
                 draft = state['receipts'][str(current['candidate'])]
                 require(draft['revision'] == entry['revision'])
-                name = 'SDD-review-' + fingerprint(draft['text']) + '.txt'
-                occupied = {n.split('/')[0].casefold() for n in files}
-                while name.casefold() in occupied:
-                    name = '_' + name
-                files[name] = draft['text']
+                name = proposals.attachment(files, 'review', draft['text'])
                 proposal['summary_file'] = name
                 if current.get('fetch') == [draft['id'], 0]:
                     entry['summary_in_prompt'] = True
