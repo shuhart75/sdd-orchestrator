@@ -12,6 +12,7 @@ from read_advice import NAME
 
 from . import proposals
 from .execution import boundaries, execution
+from .native import archive_path
 from .protocol import fingerprint, require
 
 
@@ -82,6 +83,12 @@ def verify(path, item):
             digest(checked(directory / 'stdout.jsonl')) == item['stream']
             and digest(checked(directory / 'prompt.txt')) == item['prompt']
         )
+        for child in item.get('native', {}).get('children', ()):
+            if child.get('archive'):
+                require(
+                    digest(archive_path(directory, child['number'])) == child['archive'],
+                    'Изменился сохранённый ответ исполнителя.',
+                )
     return item
 
 
@@ -117,6 +124,8 @@ def approved(state):
     node = state['nodes'][0]
     review = receipts[str(node['final'])]
     candidate = receipts[str(node['candidate'])]
+    if 'native_base' in state:
+        require(candidate['revision'] == review['revision'] == state['native_base'])
     require(
         review['action'] == 'APPROVE'
         and review['role'] == 'review'
@@ -151,6 +160,8 @@ def describe(path, req, state, *, report=False, after=None):
             if activity.is_file():
                 data = read(activity)
                 started |= bool(data.get('root_started_at'))
+                if 'native' in data:
+                    item['native'] = data['native']
                 item.update(
                     calls=data['tool_calls'],
                     results=data['tool_results'],
@@ -217,6 +228,9 @@ def describe(path, req, state, *, report=False, after=None):
         proposals.describe(path, req, state, info, report)
         status = info['status']
     if report:
+        if 'native_base' in state:
+            proposals.inputs(path, state['native_base'])
+            info['source_snapshot'] = state['native_base']
         info.update(
             boundaries=boundaries(req),
             preflight=req.get('preflight'),

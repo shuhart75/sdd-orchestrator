@@ -6,8 +6,9 @@ from itertools import islice
 from controller import read, save
 from managed_reads import checked
 
+from .native import archive_path
 from .protocol import fingerprint, require
-from .store import describe, folder, load, lock, verify
+from .store import attempts, describe, folder, load, lock, verify
 
 
 def _note(path, state):
@@ -34,7 +35,12 @@ def note(project, key, *, revision, after, text):
     with lock(path):
         _, state = load(path)
         old = _note(path, state)
-        data = {'binding': state['binding'], 'revision': revision + 1, 'after': after, 'text': text}
+        data = {
+            'binding': state['binding'],
+            'revision': revision + 1,
+            'after': after,
+            'text': text,
+        }
         if data == old:
             return {'key': key, 'revision': old['revision'], 'duplicate': True}
         require(
@@ -45,7 +51,7 @@ def note(project, key, *, revision, after, text):
         return {'key': key, 'revision': data['revision'], 'duplicate': False}
 
 
-def page(project, key, *, id, offset=0, limit=4000):
+def page(project, key, *, id, offset=0, limit=4000, child=None):
     """Return a bounded window into one immutable receipt, in Unicode characters."""
     require(all(type(n) is int for n in (id, offset, limit)) and id >= 0 and 1 <= limit <= 8000)
     path = folder(project, key)
@@ -53,8 +59,26 @@ def page(project, key, *, id, offset=0, limit=4000):
     require(str(id) in state['receipts'], 'Нет ответа с таким номером.')
     item = verify(path, state['receipts'][str(id)])
     text = item['text']
+    if child is not None:
+        require(not os.environ.get('SDD_LEAD_CHILD'), 'Доступно только ведущему.')
+        rows = item.get('native', {}).get('children', [])
+        require(
+            type(child) is int and 1 <= child <= len(rows) and rows[child - 1].get('archive'),
+            'Нет сохранённого журнала с таким номером.',
+        )
+        text = read(archive_path(attempts(path, id), child))['answer']
     require(0 <= offset <= len(text), 'Смещение за пределами ответа.')
     end = offset + limit
+    if child is not None:
+        return {
+            'key': key,
+            'id': id,
+            'child': child,
+            'offset': offset,
+            'length': len(text),
+            'text': text[offset:end],
+            'next_offset': end if end < len(text) else None,
+        }
     return {
         'key': key,
         'id': id,

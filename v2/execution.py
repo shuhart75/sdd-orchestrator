@@ -54,6 +54,20 @@ def execution(req, state, *, details=False):
             {r['node'] for r in observed if r['node'] and r['role'] == 'control'}
         ),
     }
+    if req.get('native'):
+        # Never add notifications to the number of external sessions or OS processes.
+        groups = [r['native'] for r in observed if 'native' in r]
+        children = [c for group in groups for c in group['children']]
+        summary['native'] = {
+            'attempted': sum(g['attempted'] for g in groups),
+            'started': sum(g['started'] for g in groups),
+            'launch_errors': sum(g['launch_errors'] for g in groups),
+            'outstanding_at_exit': sum(g['outstanding'] for g in groups),
+            'peak_outstanding': max((g['peak_outstanding'] for g in groups), default=0),
+            'notifications': dict(Counter(c['status'] for c in children if 'status' in c)),
+            'saved_journals': sum(c.get('journal') == 'saved' for c in children),
+            'missing_journals': sum(c.get('journal') == 'unavailable' for c in children),
+        }
     if 'proposal' in req:
         summary.update(edit_sessions=len(edits), observed_edit_peak=_observed_peak(edits))
         # Preserve the per-file attempt index even after a controller checkpoint.
@@ -98,6 +112,7 @@ def execution(req, state, *, details=False):
                         'summary_delivery',
                         'undelivered_summary',
                         'recovery',
+                        'native',
                     )
                     if key in r
                 },
@@ -111,6 +126,15 @@ def boundaries(req):
     return {
         'approval_mode': 'plan',
         'writes_authorized': False,
+        **(
+            {
+                'native': True,
+                'temporary_agent': req.get('allow_agent', False),
+                'references': req.get('native_inputs', {}).get('references', []),
+            }
+            if req.get('native')
+            else {}
+        ),
         **({'proposal': req['proposal']} if 'proposal' in req else {}),
         'restrictions': req.get('restrictions', []),
         'facts': req.get('facts', []),
