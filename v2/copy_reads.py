@@ -36,7 +36,8 @@ def _reason(content):
 class CopyReads:
     """Associate calls with results in stream order within one root session."""
 
-    def __init__(self, root, files):
+    def __init__(self, root, files, *, native=False):
+        self.native = native
         self.names = {}
         for name in files:
             for path in (name, str(root / name)):
@@ -46,15 +47,21 @@ class CopyReads:
         self.sequence = 0
 
     def event(self, event):
+        if event.get('parent_call_id') or event.get('parent_tool_use_id'):
+            return
         message = event.get('message')
         parts = message.get('content') if isinstance(message, dict) else None
         for part in parts if isinstance(parts, list) else []:
-            if not isinstance(part, dict):
+            if (
+                not isinstance(part, dict)
+                or part.get('parent_tool_use_id')
+                or part.get('parent_call_id')
+            ):
                 continue
             self.sequence += 1
             if part.get('type') == 'tool_use' and event.get('type') == 'assistant':
                 self._call(part)
-            elif part.get('type') == 'tool_result':
+            elif part.get('type') == 'tool_result' and event.get('type') == 'user':
                 self._result(part)
 
     def _call(self, part):
@@ -65,11 +72,15 @@ class CopyReads:
             self.duplicate.add(ident)
             return
         tool = part.get('name')
+        args = part.get('input')
+        if self.native and tool == 'tool_call' and isinstance(args, dict):
+            tool, args = args.get('name'), args.get('arguments')
         if tool not in ('read_file', 'grep_search', 'glob', 'list_directory'):
             return
-        args = part.get('input')
         args = dict(args) if isinstance(args, dict) else {}
         raw = args.pop('file_path', None) or args.pop('path', None)
+        if self.native and not raw:
+            raw = args.pop('absolute_path', None)
         mode, name = 'unspecified', None
         if isinstance(raw, str) and raw:
             # Lexical lookup only. Do not probe paths supplied by the model.
@@ -101,6 +112,7 @@ class CopyReads:
 
     def report(self, summary_file, diff_file=None):
         counts = Counter()
+        returned = Counter()
         failures = []
         waiting = {}
         delivery = 'unobserved'
@@ -125,6 +137,8 @@ class CopyReads:
                 if name:
                     waiting.setdefault((tool, name), []).append((call, item))
             elif call['result'] == 'returned' and name:
+                if tool == 'read_file':
+                    returned[name] += 1
                 if tool == 'read_file' and name == summary_file:
                     delivery = 'file'
                 if tool == 'read_file' and name == diff_file:
@@ -137,6 +151,8 @@ class CopyReads:
                     ):
                         item['later_result'] = {'tool_use_id': ident, 'mode': call['mode']}
         result = {'read_file_paths': dict(counts), 'read_failures': failures}
+        if self.native:
+            result['read_returns'] = dict(returned)
         if summary_file:
             result['summary_delivery'] = delivery
         if diff_file:

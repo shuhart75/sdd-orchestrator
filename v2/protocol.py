@@ -72,7 +72,7 @@ def observe(
     prompt = checked(folder / 'prompt.txt')
     data = parse_events(stream)
     ids, roots = set(), []
-    reads = CopyReads(copy_root, files) if files is not None else None
+    reads = CopyReads(copy_root, files, native=native) if files is not None else None
     tasks = NativeTasks() if native else None
     malformed = False
     with stream.open('rb') as handle:
@@ -259,6 +259,21 @@ subagent_type=Explore и run_in_background=true, если делегирован
 При доработке используй полученные ответы и замечания, проверь затронутые места.
 Дай итог в свободной форме, без служебных команд. Отдельная сессия проверит его.
 """
+DEPENDENCIES = """Проследи ссылки, которые могут изменить вывод. Учти исключения и границы действия
+смежных правил. Различай прямое правило, следствие и открытый вопрос. Условие для одного
+исхода само по себе не задаёт поведение при другом. Совпадение копий одного правила
+не даёт независимого подтверждения. Для спорных выводов укажи источник и место.
+Если значимого документа нет среди разрешённых материалов, назови недостающий путь,
+откуда на него ссылаются и какой вывод зависит от него. Продолжай независимые части.
+Не выходи за границы доступа по ссылке. Если неизвестность допустима, уточни границы
+вывода. Не подменяй отсутствие доказательства категорическим запретом или разрешением.
+"""
+CHECK_DEPENDENCIES = """Самостоятельно проверь существенные ссылки и применимость источников к этой редакции.
+Проверь, не пропущено ли исключение в связанном документе, даже если все исполнители
+согласны. Если для обязательного критерия не хватает материала в копии, укажи путь,
+ссылку на него и нужный факт в вопросе. При доступном источнике проверь его сам.
+Количество чтений не доказывает их полноту.
+"""
 PREFLIGHT = """Проверь только условие preflight до выдачи основных заданий. Учитывай
 цель, критерии и границы. Используй доступные локальные свидетельства. Не запускай
 пробных записей. Если цель состоит в диагностике препятствия, его наличие само
@@ -306,6 +321,8 @@ CHECK_READS = """Сверь заявления о делегировании с 
 """
 CHECK_NATIVE = """Сверь делегирование с candidate.native.children. Номера относятся к конкретному
 ответу ведущего. read_sessions считает только внешние сессии, без встроенных агентов.
+В копии candidate.read_returns показывает непустые ответы на чтение файлов ведущим.
+Поиск, чтение исполнителями и полноту прочтения по этому полю определить нельзя.
 started означает старт, status означает уведомление клиента. Даже completed не
 доказывает полноту. read_files показывает попытки чтения. Если нет журнала или ответа,
 не приписывай исполнителю результат. Отдельно проверь сами факты по первичным источникам.
@@ -510,12 +527,14 @@ def make_prompt(
     if proposal is not None:
         packet['proposal'] = proposal
         guide = PROPOSAL
+        if role != 'preflight':
+            guide += DEPENDENCIES
         if 'since_review' in proposal:
             guide += SINCE_REVIEW
         if role == 'control' and packet['root']:
             guide += PLANNER
         elif role == 'review' and packet['root']:
-            guide += CHECK_CHANGES
+            guide += CHECK_DEPENDENCIES + CHECK_CHANGES
     if role == 'preflight':
         packet['preflight'] = req['preflight']
         packet['read_tasks'] = req.get('read_tasks', [])
@@ -576,10 +595,28 @@ def make_prompt(
     if req.get('native'):
         packet['native'] = True
         instructions = NATIVE_RULES
+        if role != 'preflight':
+            instructions += DEPENDENCIES
+        if 'source_updates' in req:
+            packet['source_updates'] = req['source_updates']
+            instructions += (
+                'В source_updates перечислены изменения снимка, включая применимые правила. '
+                'Сверь зависящие от них выводы заново. Сохрани проверенные результаты '
+                'по остальным вопросам. Не считай имена файлов доказательством.\n'
+            )
         if role == 'control':
             instructions += NATIVE_CONTROL
+            instructions += (
+                'Поручи исполнителям отметить существенные зависимости и недостающие источники. '
+                'Сопоставь их выводы по связанным вопросам до подготовки общего ответа.\n'
+            )
             if 'previous' in req:
                 instructions += 'Учти previous_answer, feedback и findings. Сверь факты с текущими источниками.\n'
+                if 'review' in req['previous']:
+                    packet['previous_review'] = req['previous']['review']
+                    instructions += (
+                        'Проверь и оговорки из previous_review. Старое одобрение не переносится.\n'
+                    )
         else:
             instructions += 'Проверяй лично, без agent и делегирования.\n'
             if role == 'review':
@@ -594,7 +631,9 @@ def make_prompt(
                     instructions += (
                         'В preliminary сохранено незавершённое ревью. Проверь его независимо.\n'
                     )
-                instructions += REVIEW_START + CHECK_NATIVE + REVIEW_END + FETCH
+                instructions += (
+                    REVIEW_START + CHECK_DEPENDENCIES + CHECK_NATIVE + REVIEW_END + FETCH
+                )
             else:
                 instructions += PREFLIGHT
         return instructions, packet

@@ -129,6 +129,11 @@ def main(args):
                     action='store_true',
                     help='Временно разрешить Agent в копии ведущего --native с --reference.',
                 )
+                cmd.add_argument(
+                    '--references-from',
+                    metavar='KEY',
+                    help='Для --native взять только список исходных файлов проверенной группы.',
+                )
             if name == 'run':
                 cmd.add_argument(
                     '--native',
@@ -147,14 +152,6 @@ def main(args):
                     action='append',
                     metavar='FILE',
                     help='Предложить правки файла в отдельной копии без применения.',
-                )
-                cmd.add_argument(
-                    '--reference',
-                    dest='references',
-                    action='append',
-                    default=[],
-                    metavar='FILE',
-                    help='Включить источник для чтения в копию.',
                 )
             elif name in ('revise', 'combine'):
                 if name == 'combine':
@@ -211,9 +208,18 @@ def main(args):
                 cmd.add_argument('text')
             if name == 'message':
                 cmd.add_argument('--priority', action='store_true')
+        if name in ('run', 'revise', 'answer'):
+            cmd.add_argument(
+                '--reference',
+                dest='references',
+                action='append',
+                default=[],
+                metavar='FILE',
+                help='Включить файл в копию для чтения. При доработке и ответе только для --native.',
+            )
         if name in LAUNCH or name in ('status', 'watch'):
             cmd.add_argument('--brief', dest='compact', action='store_true')
-        if name in LAUNCH or name in ('watch', 'report'):
+        if name in LAUNCH or name in ('watch', 'report', 'answer'):
             cmd.add_argument(
                 '--downloads',
                 action='store_true',
@@ -256,7 +262,10 @@ def main(args):
             return output(download(info))
         output(brief(info) if compact else info)
     else:
-        output(send(project, key, action, **values))
+        info = send(project, key, action, **values)
+        output(info)
+        if downloads:
+            watch(project, key, values['after'], downloads=True)
 
 
 def entry(args):
