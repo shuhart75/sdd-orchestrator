@@ -1,5 +1,6 @@
 """Bounded, incremental journal telemetry. Activity is not completion evidence."""
 from exec_observer import ExecObserver
+from native_agents import NativeTasks
 import json
 import os
 import re
@@ -11,6 +12,7 @@ class SessionActivity:
     def __init__(self, path, clock=time.monotonic):
         self.path = Path(path)
         self.exec = ExecObserver(self.path.parent) if os.getenv('SDD_OBSERVE_EXEC') != '0' else None
+        self.native = NativeTasks()
         self.clock = clock
         self.started = self.last_event = clock()
         self.offset = 0
@@ -73,6 +75,7 @@ class SessionActivity:
         self.recent = (self.recent + [item])[-8:]
 
     def observe(self, event):
+        self.native.observe(event)
         if self.exec:
             self.exec.observe(event)
         self.events += 1
@@ -122,7 +125,8 @@ class SessionActivity:
 
     def summary(self):
         now = self.clock()
-        return {'root_started_at': self.root_started_at, 'elapsed_seconds': round(now - self.started, 1),
+        return {**({'native': self.native.summary()} if self.native.calls or self.native.gaps else {}),
+                'root_started_at': self.root_started_at, 'elapsed_seconds': round(now - self.started, 1),
                 'idle_seconds': round(now - self.last_event, 1),
                 'events': self.events, 'tool_calls': self.calls, 'tool_results': self.results,
                 'pending_calls': len(self.pending), 'recent_events': list(self.recent),

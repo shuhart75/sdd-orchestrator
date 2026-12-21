@@ -9,7 +9,7 @@ from contextlib import nullcontext
 from pathlib import Path
 
 from bootstrap import app_root, find_cli
-from controller import save
+from controller import read, save
 from managed_reads import checked, reserve
 from platform_support import launch_process
 from read_advice import NAME, hints, profile_key
@@ -17,6 +17,7 @@ from transport import run_session
 
 from . import proposals, revisions
 from .execution import execution
+from .native import archive_path
 from .protocol import (
     decision,
     fingerprint,
@@ -98,6 +99,8 @@ def start(
     goal=None,
     criteria=None,
     read_tasks=None,
+    native=False,
+    allow_agent=False,
     propose=None,
     references=(),
     preflight=None,
@@ -121,9 +124,19 @@ def start(
         and all(isinstance(t, str) and NAME.fullmatch(t) for t in advice)
     )
     profile_key(profile)
+    require(type(native) is bool and type(allow_agent) is bool)
+    if native:
+        require(
+            source is None and propose is None and read_tasks is None and turns >= 2,
+            'Для --native нужны новое чтение без --read и --propose и ходы на ответ и ревью.',
+        )
     require(
-        not references or propose is not None,
+        not references or propose is not None or native,
         'Для источников укажите файлы предложений.',
+    )
+    require(
+        not allow_agent or (native and references),
+        'Временное разрешение Agent доступно только для --native в копии с --reference.',
     )
     require(
         propose is None or source is None,
@@ -149,6 +162,12 @@ def start(
             'Нужны цель и критерии.',
         )
         spec = {'goal': goal, 'criteria': list(criteria), 'review': review}
+        if native:
+            spec['native'] = True
+            if references:
+                spec['native_inputs'] = proposals.read_selection(references)
+            if allow_agent:
+                spec['allow_agent'] = True
         for name, entries in (('restrictions', restrictions), ('facts', facts)):
             if entries is not None:
                 require(
@@ -193,9 +212,20 @@ def start(
     return _launch(project, path, req, wait_ready)
 
 
-def revise(project, key, *, source, feedback, jobs=3, budget=5400, turns=64, wait_ready=0):
+def revise(
+    project,
+    key,
+    *,
+    source,
+    feedback,
+    jobs=3,
+    budget=5400,
+    turns=64,
+    wait_ready=0,
+    allow_agent=False,
+):
     require(isinstance(source, str), 'Укажите ключ исходной группы.')
-    return _follow_up(project, key, source, feedback, jobs, budget, turns, wait_ready)
+    return _follow_up(project, key, source, feedback, jobs, budget, turns, wait_ready, allow_agent)
 
 
 def combine(project, key, *, sources, feedback, jobs=3, budget=5400, turns=64, wait_ready=0):
@@ -206,7 +236,7 @@ def combine(project, key, *, sources, feedback, jobs=3, budget=5400, turns=64, w
     return _follow_up(project, key, list(sources), feedback, jobs, budget, turns, wait_ready)
 
 
-def _follow_up(project, key, source, feedback, jobs, budget, turns, wait_ready):
+def _follow_up(project, key, source, feedback, jobs, budget, turns, wait_ready, allow_agent=False):
     require(not os.environ.get('SDD_LEAD_CHILD'), 'Вложенный запуск запрещён.')
     keys = source if isinstance(source, list) else [source]
     for name in keys:
@@ -227,6 +257,9 @@ def _follow_up(project, key, source, feedback, jobs, budget, turns, wait_ready):
         'budget': budget,
         'turns': turns,
     }
+    require(type(allow_agent) is bool)
+    if allow_agent:
+        req['allow_agent'] = True
     return _launch(project, folder(project, key), req, wait_ready, source, feedback)
 
 
@@ -277,6 +310,8 @@ def _launch(project, path, req, wait_ready, source=None, feedback=None):
             }
             if 'proposal' in req:
                 state['proposal'] = plan or proposals.freeze(project, path, req['proposal'])
+            if 'native_inputs' in req:
+                state['native_base'] = proposals.freeze(project, path, req['native_inputs'])['base']
             if 'preflight' in req:
                 root['role'] = 'preflight'
             else:
@@ -372,6 +407,13 @@ def execute(project, path, entry, prompt, stop, files=None):
         directory = proposals.workspace(path, files) if files is not None else nullcontext(project)
         with directory as cwd:
             copy_root = cwd.resolve() if files is not None else None
+            native = bool(prompt[1].get('native'))
+            if prompt[1]['boundaries'].get('temporary_agent') and entry['role'] == 'control':
+                require(native and copy_root is not None)
+                # Never edit existing settings. The whole private copy expires with this turn.
+                settings = copy_root / '.gigacode'
+                settings.mkdir(mode=0o700)
+                save(settings / 'settings.json', {'permissions': {'allow': ['Agent']}})
             reply = run_session(
                 [find_cli()],
                 cwd,
@@ -393,13 +435,14 @@ def execute(project, path, entry, prompt, stop, files=None):
                 copy_root=copy_root,
                 files=files,
                 diff_file=full or delta,
+                native=native,
             )
             if proposal:
                 evidence['diff_chars'] = len(proposal['diff'])
                 evidence['full_diff_chars'] = len(files[full] if full else proposal['diff'])
                 if full or delta:
                     evidence['diff_attachment'] = 'full' if full else 'delta'
-            if files is not None and not proposals.unchanged(cwd, files):
+            if files is not None and not proposals.unchanged(cwd, files, native=native):
                 evidence['complete'] = False
                 evidence['errors'].append('Изменение рабочей копии вне протокола предложений.')
     if 'process_interval_ns' in reply:
@@ -441,7 +484,11 @@ def receive(req, state, entry, facts, path=None):
         or any(r.get('session') == item['session'] for r in state['receipts'].values())
     ):
         item.update(complete=False, reused=True)
-    action, body = decision(role, item['text']) if item['complete'] else (None, item['text'])
+    if req.get('native') and role == 'control':
+        # The controller's output is data. Only the separate review may accept it.
+        action, body = ('DRAFT' if item['complete'] else None), item['text']
+    else:
+        action, body = decision(role, item['text']) if item['complete'] else (None, item['text'])
     if entry['cursor'] != len(state['messages']):
         action = None
         item['superseded'] = True
@@ -536,9 +583,35 @@ def receive(req, state, entry, facts, path=None):
         current.update(candidate=ident, role='review')
     elif action in ('READ', 'DELEGATE'):
         enqueue(state['nodes'], index, tasks, 'read' if action == 'READ' else 'control')
+    elif req.get('native') and role == 'review' and action is None:
+        # A missing review decision does not invalidate the controller's work.
+        # dispatch handles new user messages before the next review.
+        current['role'] = 'review'
     elif action != 'FETCH' and not item.get('undelivered_summary'):
         current['role'] = 'control'
     return item
+
+
+def _native_answers(path, history, files):
+    """Let the next session consult previous public answers without a new CLI call."""
+    previous = next(
+        (
+            item
+            for item in reversed(history)
+            if item['role'] == 'control' and not item.get('reused')
+        ),
+        None,
+    )
+    answers = []
+    if not previous:
+        return answers
+    for child in previous.get('native', {}).get('children', []):
+        if child.get('answer_chars') and child.get('archive'):
+            turn, number = previous['id'], child['number']
+            saved = read(archive_path(attempts(path, turn), number))
+            name = proposals.attachment(files, f'answer-{turn}-{number}', saved['answer'])
+            answers.append({'id': turn, 'child': number, 'file': name})
+    return answers
 
 
 def dispatch(path, req, state):
@@ -570,6 +643,9 @@ def dispatch(path, req, state):
         if 'preflight_id' in state:
             preflight = verify(path, state['receipts'][str(state['preflight_id'])])
         files = proposal = None
+        if 'native_inputs' in req:
+            files = proposals.inputs(path, state['native_base'])
+            entry['revision'] = state['native_base']
         if 'proposal' in req:
             files, proposal = proposals.view(
                 path, req, state, current.get('versions'), editor=current.get('file')
@@ -610,6 +686,8 @@ def dispatch(path, req, state):
             proposal,
             archived,
         )
+        if 'native_inputs' in req:
+            prompt[1]['saved_answers'] = _native_answers(path, history, files)
         prompts[number] = (prompt, files)
         state['active'].append(entry)
         if index == 0:
@@ -674,7 +752,11 @@ def worker(project, key, binding, generation):
                     try:
                         evidence = future.result()
                     except Exception as exc:  # noqa: BLE001 - keep successful siblings
-                        evidence = {'text': '', 'complete': False, 'errors': [type(exc).__name__]}
+                        evidence = {
+                            'text': '',
+                            'complete': False,
+                            'errors': [type(exc).__name__],
+                        }
                     with lock(path):
                         req, state = load(path)
                         state['active'].remove(entry)

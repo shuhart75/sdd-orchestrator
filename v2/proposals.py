@@ -23,6 +23,15 @@ def sha(text):
 
 def selection(targets, references):
     require(isinstance(targets, (list, tuple)) and targets, 'Укажите файлы для предложений.')
+    return _selection(targets, references)
+
+
+def read_selection(references):
+    require(references, 'Укажите источники для чтения.')
+    return _selection([], references)
+
+
+def _selection(targets, references):
     require(isinstance(references, (list, tuple)), 'Проверьте список источников.')
     seen = set()
     for name in [*targets, *references]:
@@ -87,8 +96,12 @@ def freeze(root, path, spec):
 
 
 def originals(path, state):
+    return inputs(path, state['proposal']['base'])
+
+
+def inputs(path, base):
     texts = read(checked(path / 'inputs.json'))
-    require(fingerprint(texts) == state['proposal']['base'], 'Изменился исходный снимок.')
+    require(fingerprint(texts) == base, 'Изменился исходный снимок.')
     return texts
 
 
@@ -138,9 +151,12 @@ def workspace(path, files):
         yield root
 
 
-def unchanged(root, files):
+def unchanged(root, files, *, native=False):
     # Some macOS file systems return decomposed names in directory listings.
     names = {unicodedata.normalize('NFC', name) for name in files}
+    if native:
+        # The CLI can rewrite its own project preferences even in plan mode.
+        names.add('.gigacode/settings.json')
     try:
         return (
             not root.is_symlink()
@@ -256,7 +272,11 @@ def since_review(path, req, state, history, files, proposal):
             return
         before, snapshot = view(path, req, state, previous['review_versions'])
         require(snapshot['revision'] == previous['revision'])
-        origin = {'key': req['key'], 'review_id': previous['id'], 'revision': previous['revision']}
+        origin = {
+            'key': req['key'],
+            'review_id': previous['id'],
+            'revision': previous['revision'],
+        }
     elif req.get('revision_of', {}).get('changed_sources') == []:
         # With identical originals the initial carried files reconstruct exactly
         # what the previous group reviewed. Conflicts have separate evidence.

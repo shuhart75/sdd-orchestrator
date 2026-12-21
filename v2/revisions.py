@@ -106,6 +106,9 @@ def _verified(parent, project, key, combined):
         if combined:
             origin['proposed'] = {c['file']: c['after'] for c in summary['changes']}
         snapshot = (old['proposal'], proposals.originals(parent, state), result)
+    elif 'native_inputs' in old:
+        proposals.inputs(parent, state['native_base'])
+        origin['revision'] = state['native_base']
     return old, state, origin, snapshot
 
 
@@ -159,9 +162,15 @@ def prepare(path, req, source, feedback):
             'materials',
             'proposal',
             'combined_from',
+            'native',
+            'native_inputs',
         ):
             if field in parents[0]:
                 req[field] = parents[0][field]
+    require(
+        not req.get('allow_agent') or req.get('native_inputs'),
+        'Временное разрешение Agent доступно только для копии источников --native.',
+    )
     previous['feedback'].append({'key': req['key'], 'text': feedback})
     previous['sessions'] = sorted(sessions)
     _save_archive(path, previous, list(records.values()))

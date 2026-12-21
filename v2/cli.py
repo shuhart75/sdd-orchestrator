@@ -42,6 +42,8 @@ def download(info):
         'review_passed': info['review_passed'],
         'report': stream.name,
     }
+    if 'native' in info['execution']:
+        result['native'] = info['execution']['native']
     if 'proposal' in info:
         result.update(
             proposal_status=info['proposal']['status'],
@@ -80,14 +82,15 @@ def watch(project, key, after, compact=False, downloads=False):
             return
         if time.monotonic() >= pulse:
             if downloads:
-                change = info['status'], info['last_seq']
+                current = [a['native'] for a in info['active'] if 'native' in a]
+                change = info['status'], info['last_seq'], current
                 if shown != change:
-                    output(
-                        {
-                            k: info[k]
-                            for k in ('key', 'status', 'last_seq', 'sessions', 'remaining_s')
-                        }
-                    )
+                    message = {
+                        k: info[k] for k in ('key', 'status', 'last_seq', 'sessions', 'remaining_s')
+                    }
+                    if current:
+                        message['native'] = current
+                    output(message)
                     shown = change
             else:
                 output(info)
@@ -120,7 +123,18 @@ def main(args):
         cmd = commands.add_parser(name)
         cmd.add_argument('key')
         if name in LAUNCH:
+            if name in ('run', 'revise'):
+                cmd.add_argument(
+                    '--allow-agent',
+                    action='store_true',
+                    help='Временно разрешить Agent в копии ведущего --native с --reference.',
+                )
             if name == 'run':
+                cmd.add_argument(
+                    '--native',
+                    action='store_true',
+                    help='Доверить чтение и выдачу заданий встроенным агентам GigaCode.',
+                )
                 cmd.add_argument('--goal', required=True)
                 cmd.add_argument('--criterion', dest='criteria', required=True, action='append')
                 cmd.add_argument('--review')
@@ -154,10 +168,15 @@ def main(args):
                     )
                 else:
                     cmd.add_argument(
-                        '--from', dest='source', required=True, help='Ключ проверенной группы v2.'
+                        '--from',
+                        dest='source',
+                        required=True,
+                        help='Ключ проверенной группы v2.',
                     )
                 cmd.add_argument(
-                    '--feedback', required=True, help='Что проверить и доработать в новой редакции.'
+                    '--feedback',
+                    required=True,
+                    help='Что проверить и доработать в новой редакции.',
                 )
             else:
                 cmd.add_argument('--from-lead', dest='source', required=True)
@@ -175,6 +194,9 @@ def main(args):
             cmd.add_argument('generation', type=int)
         elif name == 'result':
             cmd.add_argument('id', type=int)
+            cmd.add_argument(
+                '--child', type=int, help='Номер встроенного исполнителя в этой сессии.'
+            )
             cmd.add_argument('--offset', type=int)
             cmd.add_argument('--limit', type=int)
         elif name == 'note':
@@ -221,7 +243,7 @@ def main(args):
         if follow or downloads:
             watch(project, key, 0, compact, downloads)
     elif action == 'result':
-        if values['offset'] is not None or values['limit'] is not None:
+        if any(values[k] is not None for k in ('child', 'offset', 'limit')):
             return output(page(project, key, **{k: v for k, v in values.items() if v is not None}))
         path = folder(project, key)
         _, state = load(path)
