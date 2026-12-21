@@ -31,8 +31,10 @@ class ProjectConnection(unittest.TestCase):
         )
         info = json.loads(result)
         self.assertEqual('available', info['status'])
-        self.assertEqual(18, len(info['stdio']))
-        self.assertTrue({'v2_handoff', 'v2_note', 'v2_result', 'v2_revise'} <= set(info['stdio']))
+        self.assertEqual(19, len(info['stdio']))
+        self.assertTrue(
+            {'v2_handoff', 'v2_note', 'v2_result', 'v2_revise', 'v2_combine'} <= set(info['stdio'])
+        )
         self.assertEqual(str(self.project), info['project'])
         self.assertEqual([], list(self.project.iterdir()))
 
@@ -41,6 +43,7 @@ class ProjectConnection(unittest.TestCase):
             tools = connect.probe(connect.entry(self.project, run, control))
             self.assertEqual(run, 'lead_run' in tools)
             self.assertEqual(control, 'lead_answer' in tools)
+            self.assertNotIn('v2_combine', tools)
 
     def test_install_preserves_other_settings_and_dirty_files(self):
         dirty = self.project / 'uncommitted.md'

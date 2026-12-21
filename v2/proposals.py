@@ -61,16 +61,21 @@ def _read_text(root, name):
         raise ValueError(f'Нужен текст UTF-8: {name}') from None
 
 
+def _rule_paths(spec):
+    for name in spec['targets'] + spec['references']:
+        for parent in PurePosixPath(name).parents:
+            for rule in ('AGENTS.md', 'GIGACODE.md'):
+                yield str(parent / rule)
+
+
 def collect(root, spec):
     """Read working files, even when untracked. Never copy settings or Git databases."""
     texts = {}
     for name in spec['targets'] + spec['references']:
         texts[name] = _read_text(root, name)
-        for parent in PurePosixPath(name).parents:
-            for rule in ('AGENTS.md', 'GIGACODE.md'):
-                key = str(parent / rule)
-                if key not in texts and os.path.lexists(root / key):
-                    texts[key] = _read_text(root, key)
+    for key in dict.fromkeys(_rule_paths(spec)):
+        if os.path.lexists(root / key):
+            texts[key] = _read_text(root, key)
     return texts
 
 
@@ -87,21 +92,34 @@ def originals(path, state):
     return texts
 
 
-def inherit(path, plan, old, result):
-    """Carry edits only over identical originals. Leave conflicts to the model."""
+def inherit(path, plan, snapshots):
+    """Group edits by path before carrying any of them. Never prefer the last writer."""
     current = originals(path, {'proposal': plan})
-    changes = {}
-    carried = {}
-    conflicts = {}
-    for name in sorted(old.keys() | current.keys()):
-        if old.get(name) != current.get(name):
-            changes[name] = difference(name, old.get(name, ''), current.get(name, ''))
-        if name in old and result[name] != old[name]:
-            if name not in changes:
-                carried[name] = result[name]
-            elif result[name] != current.get(name):
-                conflicts[name] = difference(name, old[name], result[name])
-    plan['pending'] = list(conflicts)
+    changes, variants = {}, {}
+    for key, (spec, old, result) in snapshots.items():
+        # Files specific to a different group are not changes to this group's sources.
+        names = old.keys() | (current.keys() & set(_rule_paths(spec)))
+        changes[key] = {
+            name: difference(name, old.get(name, ''), current.get(name, ''))
+            for name in sorted(names)
+            if old.get(name) != current.get(name)
+        }
+        for name in spec['targets']:
+            if result[name] != old[name]:
+                variants.setdefault(name, {})[key] = result[name]
+    carried, pending = {}, []
+    conflicts = {key: {} for key in snapshots}
+    for name, proposals in sorted(variants.items()):
+        texts = set(proposals.values())
+        if texts == {current[name]}:
+            continue
+        if len(texts) == 1 and all(name not in changes[key] for key in proposals):
+            carried[name] = next(iter(texts))
+            continue
+        pending.append(name)
+        for key, text in proposals.items():
+            conflicts[key][name] = difference(name, snapshots[key][1][name], text)
+    plan['pending'] = pending
     plan['carried'] = {k: sha(v) for k, v in carried.items()}
     save(checked(path / 'carried.json'), carried)
     return changes, conflicts
@@ -203,7 +221,7 @@ def view(path, req, state, versions=None, *, editor=None):
             diffs[name] = difference(name, original[name], text)
     diff = ''.join(diffs.values())
     identity = [plan['base'], versions, sha(diff)]
-    if 'revision_of' in req:
+    if 'previous' in req:
         identity.extend([state['binding'], inherited])
     revision = fingerprint(identity)
     proposal = {
@@ -244,6 +262,10 @@ def since_review(path, req, state, history, files, proposal):
         # what the previous group reviewed. Conflicts have separate evidence.
         before, _ = view(path, req, state, {})
         origin = {k: req['revision_of'][k] for k in ('key', 'review_id', 'revision')}
+    elif 'combined_from' in req and 'revision_of' not in req:
+        # This initial assembly has never been approved as a whole.
+        before, _ = view(path, req, state, {})
+        origin = {'basis': 'combined_start'}
     else:
         return
     names = [n for n in sorted(req['proposal']['targets']) if before[n] != files[n]]

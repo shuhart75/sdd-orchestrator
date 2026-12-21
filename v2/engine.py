@@ -194,15 +194,31 @@ def start(
 
 
 def revise(project, key, *, source, feedback, jobs=3, budget=5400, turns=64, wait_ready=0):
+    require(isinstance(source, str), 'Укажите ключ исходной группы.')
+    return _follow_up(project, key, source, feedback, jobs, budget, turns, wait_ready)
+
+
+def combine(project, key, *, sources, feedback, jobs=3, budget=5400, turns=64, wait_ready=0):
+    require(
+        isinstance(sources, (list, tuple)) and len(sources) >= 2,
+        'Нужны как минимум две проверенные группы с предложениями.',
+    )
+    return _follow_up(project, key, list(sources), feedback, jobs, budget, turns, wait_ready)
+
+
+def _follow_up(project, key, source, feedback, jobs, budget, turns, wait_ready):
     require(not os.environ.get('SDD_LEAD_CHILD'), 'Вложенный запуск запрещён.')
-    require(key != source, 'Для новой редакции укажите новый ключ.')
+    keys = source if isinstance(source, list) else [source]
+    for name in keys:
+        folder(project, name)
+    require(len(set(keys)) == len(keys), 'Укажите разные исходные группы.')
+    require(key not in keys, 'Укажите новый ключ.')
     require(
         isinstance(feedback, str) and feedback.strip() and len(feedback) <= 16000,
         'Нужны замечания к результату объёмом до 16000 символов.',
     )
     _limits(jobs, budget, turns, wait_ready)
     require(turns >= 2, 'Оставьте ходы для ответа и ревью.')
-    folder(project, source)
     req = {
         'schema': 1,
         'key': key,
@@ -225,7 +241,7 @@ def _launch(project, path, req, wait_ready, source=None, feedback=None):
         request = checked(path / 'request.json')
         if request.exists():
             saved, _ = load(path)
-            if 'revision_of' in saved:
+            if 'revision_request' in saved:
                 same = source is not None and saved['revision_request'] == identity
             else:
                 same = (

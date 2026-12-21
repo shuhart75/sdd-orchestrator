@@ -1,12 +1,13 @@
 """Thin interactive interface. Only exposed to a client with both run and control grants."""
 
-from .engine import revise, send, start
+from .engine import combine, revise, send, start
 from .handoff import handoff, note, page
 from .store import inbox, snapshot
 
 NAMES = {
     'v2_run',
     'v2_revise',
+    'v2_combine',
     'v2_status',
     'v2_control',
     'v2_inbox',
@@ -31,6 +32,8 @@ GUIDE = (
     'тот же ключ через v2_handoff. Не запускай цикл опроса или повторную группу. '
     'Для доработки уже проверенного результата по просьбе пользователя вызови v2_revise '
     'с новым key, прежним ключом source и замечаниями feedback. Границы остаются прежними. '
+    'По поручению согласовать несколько проверенных предложений используй v2_combine '
+    'с новым key, списком sources и замечаниями feedback. Итог требует нового ревью. '
     'Для v2 используй v2_control с after=last_seq. При question получи недостающее '
     'свидетельство в пределах прав или спроси пользователя. Его решение передавай явно. '
     'При конфликте перечитай состояние. Проверь reviewed, review_passed=true, ответ и '
@@ -133,6 +136,20 @@ def specs(tool, key, text):
             ['key', 'source', 'feedback'],
         ),
         tool(
+            'v2_combine',
+            'Объединить проверенные предложения этого проекта в копии под новым ключом. '
+            'Готовит общий патч без применения. Укажи ключи исходных групп и замечания.',
+            {
+                'key': key,
+                'sources': {'type': 'array', 'items': key, 'minItems': 2, 'uniqueItems': True},
+                'feedback': dict(text, maxLength=16000),
+                'jobs': {'type': 'integer', 'minimum': 1, 'maximum': 3},
+                'budget': {'type': 'integer', 'minimum': 1, 'maximum': 86400},
+                'turns': {'type': 'integer', 'minimum': 4, 'maximum': 1000},
+            },
+            ['key', 'sources', 'feedback'],
+        ),
+        tool(
             'v2_control',
             'Передать команду по последнему last_seq. Для answer и message нужен text.',
             {
@@ -153,7 +170,7 @@ def specs(tool, key, text):
         spec['annotations'].update(
             readOnlyHint=name in ('v2_inbox', 'v2_status', 'v2_handoff', 'v2_result'),
             destructiveHint=name == 'v2_control',
-            openWorldHint=name in ('v2_run', 'v2_revise', 'v2_control'),
+            openWorldHint=name in ('v2_run', 'v2_revise', 'v2_combine', 'v2_control'),
         )
     return items
 
@@ -175,6 +192,8 @@ def call(project, name, args):
         return send(project, **args)
     if name == 'v2_revise':
         return revise(project, wait_ready=45, **args)
+    if name == 'v2_combine':
+        return combine(project, wait_ready=45, **args)
     if name == 'v2_run':
         return start(project, wait_ready=45, **args)
     raise ValueError('Инструмент недоступен.')
