@@ -1,4 +1,4 @@
-"""Create a new assignment from a verified v2 result without reopening the parent."""
+"""Continue verified groups without reopening them or trusting exported patches."""
 
 from pathlib import Path
 
@@ -18,65 +18,26 @@ def archive(path, req):
     return data
 
 
-def prepare(path, req, source, feedback):
-    """A finished source is immutable. Never use an exported report as authority."""
-    project = Path(req['project'])
-    parent = folder(project, source)
-    old, state = load(parent)
-    candidate, review = approved(state)
-    require(old['key'] == source and old['project'] == req['project'])
-    for r in state['receipts'].values():
-        verify(parent, r)
-    for field in (
-        'goal',
-        'criteria',
-        'review',
-        'facts',
-        'restrictions',
-        'preflight',
-        'profile',
-        'topics',
-        'materials',
-        'proposal',
-    ):
-        if field in old:
-            req[field] = old[field]
-    req['prior_messages'] = old.get('prior_messages', []) + state['messages']
-    origin = req['revision_of'] = {
-        'key': source,
-        'binding': state['binding'],
-        'answer_id': candidate['id'],
-        'review_id': review['id'],
-        'last_seq': len(state['events']),
-    }
-    prior = old.get('previous', {})
-    previous = req['previous'] = {
-        'answer': candidate['text'],
-        'feedback': prior.get('feedback', []) + [{'key': req['key'], 'text': feedback}],
-        'findings': findings(old, state),
-        'sessions': sorted(
-            set(prior.get('sessions', []))
-            | {r['session'] for r in state['receipts'].values() if r.get('session')}
-        ),
-    }
+def _records(parent, old, state):
     # Only include responses already visible to the root, never the private lead note.
-    records = archive(parent, old)
+    yield from archive(parent, old)
     for number in state['nodes'][0]['history']:
         item = state['receipts'][str(number)]
-        records.append(
-            {
-                'key': source,
-                'id': number,
-                'role': item['role'],
-                'text': item['text'],
-                'complete': item['complete'],
-                'action': item['action'],
-                'superseded': item.get('superseded', False),
-                'errors': item.get('errors', []),
-                'denials': item.get('denials', []),
-                'pending': item.get('pending', []),
-            }
-        )
+        yield {
+            'key': old['key'],
+            'id': number,
+            'role': item['role'],
+            'text': item['text'],
+            'complete': item['complete'],
+            'action': item['action'],
+            'superseded': item.get('superseded', False),
+            'errors': item.get('errors', []),
+            'denials': item.get('denials', []),
+            'pending': item.get('pending', []),
+        }
+
+
+def _save_archive(path, previous, records):
     save(checked(path / 'archive.json'), records)
     previous['checksum'] = fingerprint(records)
     previous['index'] = [
@@ -91,16 +52,131 @@ def prepare(path, req, source, feedback):
         }
         for i, r in enumerate(records, 1)
     ]
+
+
+def _combined_spec(req, parents, origins):
+    """Only the union of explicit targets is editable. Views can share references."""
+    require(all('proposal' in p for p in parents), 'Для объединения нужны группы с предложениями.')
+    targets = list(dict.fromkeys(name for p in parents for name in p['proposal']['targets']))
+    refs = dict.fromkeys(name for p in parents for name in p['proposal']['references'])
+    req['proposal'] = proposals.selection(targets, [name for name in refs if name not in targets])
+    for old, origin in zip(parents, origins):
+        origin['targets'] = old['proposal']['targets']
+        origin['dependent_references'] = sorted(set(old['proposal']['references']) & set(targets))
+    req['combined_from'] = origins
+    req['goal'] = (
+        'Согласуй предложения по замечаниям ведущего и целям исходных групп.\n'
+        + '\n'.join(f'[{p["key"]}] {p["goal"]}' for p in parents)
+    )
+    req['criteria'] = [f'[{p["key"]}] {c}' for p in parents for c in p['criteria']]
+    req['criteria'].append('Сверь совместимость изменений и их влияние на связанные документы.')
+    for field in ('review', 'preflight'):
+        parts = [f'[{p["key"]}] {p[field]}' for p in parents if p.get(field)]
+        if parts:
+            req[field] = '\n'.join(parts)
+    for field in ('facts', 'restrictions', 'topics'):
+        req[field] = list(dict.fromkeys(s for p in parents for s in p.get(field, [])))
+    # Profile selects local advice only. Never choose one parent's private hints for another.
+    profiles = {p['profile'] for p in parents}
+    req['profile'] = parents[0]['profile'] if len(profiles) == 1 else 'default'
+
+
+def _verified(parent, project, key, combined):
+    """Check the saved draft, review, receipts and files before they enter the union."""
+    old, state = load(parent)
+    candidate, review = approved(state)
+    require(old['key'] == key and old['project'] == str(project))
+    for item in state['receipts'].values():
+        verify(parent, item)
+    origin = {
+        'key': key,
+        'binding': state['binding'],
+        'answer_id': candidate['id'],
+        'review_id': review['id'],
+        'last_seq': len(state['events']),
+    }
+    snapshot = None
+    if 'proposal' in old:
+        result, summary = proposals.view(parent, old, state)
+        require(
+            not summary['pending']
+            and candidate['revision'] == review['revision'] == summary['revision']
+        )
+        origin['revision'] = summary['revision']
+        if combined:
+            origin['proposed'] = {c['file']: c['after'] for c in summary['changes']}
+        snapshot = (old['proposal'], proposals.originals(parent, state), result)
+    return old, state, origin, snapshot
+
+
+def prepare(path, req, source, feedback):
+    """A single source keeps the original revise protocol and saved-report shape."""
+    project = Path(req['project'])
+    combined = isinstance(source, list)
+    parents, origins, snapshots = [], [], {}
+    records, sessions = {}, set()
+    previous = req['previous'] = {'feedback': [], 'findings': []}
+    req['prior_messages'] = []
+    for key in source if combined else [source]:
+        parent = folder(project, key)
+        old, state, origin, snapshot = _verified(parent, project, key, combined)
+        if snapshot is not None:
+            snapshots[key] = snapshot
+        sessions.update(r['session'] for r in state['receipts'].values() if r.get('session'))
+        parents.append(old)
+        origins.append(origin)
+        prior = old.get('previous', {})
+        sessions.update(prior.get('sessions', []))
+        for record in _records(parent, old, state):
+            # Two branches may share an ancestor. Local receipt numbers alone are ambiguous.
+            identity = record['key'], record['id']
+            require(records.setdefault(identity, record) == record)
+        for field, items in (
+            ('feedback', prior.get('feedback', [])),
+            ('findings', findings(old, state)),
+        ):
+            for item in items:
+                if item not in previous[field]:
+                    previous[field].append(item)
+        for message in old.get('prior_messages', []) + state['messages']:
+            req['prior_messages'].append({'key': key, **message} if combined else message)
+        if not combined:
+            previous['answer'] = state['receipts'][str(origin['answer_id'])]['text']
+
+    if combined:
+        _combined_spec(req, parents, origins)
+    else:
+        req['revision_of'] = origins[0]
+        for field in (
+            'goal',
+            'criteria',
+            'review',
+            'facts',
+            'restrictions',
+            'preflight',
+            'profile',
+            'topics',
+            'materials',
+            'proposal',
+            'combined_from',
+        ):
+            if field in parents[0]:
+                req[field] = parents[0][field]
+    previous['feedback'].append({'key': req['key'], 'text': feedback})
+    previous['sessions'] = sorted(sessions)
+    _save_archive(path, previous, list(records.values()))
     if 'proposal' not in req:
         return None
-    result, summary = proposals.view(parent, old, state)
-    require(
-        not summary['pending']
-        and candidate['revision'] == review['revision'] == summary['revision']
-    )
-    origin['revision'] = summary['revision']
     plan = proposals.freeze(project, path, req['proposal'])
-    changes, conflicts = proposals.inherit(path, plan, proposals.originals(parent, state), result)
-    origin.update(changed_sources=sorted(changes), conflicting_targets=sorted(conflicts))
-    previous.update(source_changes=changes, conflicting_edits=conflicts)
+    changes, conflicts = proposals.inherit(path, plan, snapshots)
+    for origin in origins:
+        key = origin['key']
+        origin.update(
+            changed_sources=sorted(changes[key]), conflicting_targets=sorted(conflicts[key])
+        )
+    if combined:
+        previous['source_changes'] = {k: v for k, v in changes.items() if v}
+        previous['conflicting_edits'] = {k: v for k, v in conflicts.items() if v}
+    else:
+        previous.update(source_changes=changes[source], conflicting_edits=conflicts[source])
     return plan

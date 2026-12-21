@@ -189,6 +189,14 @@ def describe(path, req, state, *, report=False, after=None):
     }
     if 'revision_of' in req:
         info['revision_of'] = req['revision_of']
+    if 'combined_from' in req:
+        info['combined_from'] = (
+            req['combined_from']
+            if report
+            else [
+                {'key': item['key'], 'revision': item['revision']} for item in req['combined_from']
+            ]
+        )
     info['phase'] = (
         'autonomous'
         if status == 'running' and (started or state['started'])
