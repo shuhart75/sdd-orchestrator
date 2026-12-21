@@ -103,6 +103,7 @@ def execution(req, state, *, details=False):
                         'input_sha256',
                         'output_sha256',
                         'read_file_paths',
+                        'read_returns',
                         'shared',
                         'prompt_bytes',
                         'diff_chars',
@@ -136,6 +137,7 @@ def boundaries(req):
             else {}
         ),
         **({'proposal': req['proposal']} if 'proposal' in req else {}),
+        **({'references_from': req['references_from']} if 'references_from' in req else {}),
         'restrictions': req.get('restrictions', []),
         'facts': req.get('facts', []),
     }

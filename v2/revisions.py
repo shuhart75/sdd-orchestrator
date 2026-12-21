@@ -5,7 +5,7 @@ from pathlib import Path
 from controller import read, save
 from managed_reads import checked
 
-from . import proposals
+from . import proposals, sources
 from .protocol import fingerprint, require
 from .store import approved, findings, folder, load, verify
 
@@ -107,9 +107,24 @@ def _verified(parent, project, key, combined):
             origin['proposed'] = {c['file']: c['after'] for c in summary['changes']}
         snapshot = (old['proposal'], proposals.originals(parent, state), result)
     elif 'native_inputs' in old:
-        proposals.inputs(parent, state['native_base'])
+        sources.inputs(parent, state, verify_history=True)
+        old = sources.context(old, state)
         origin['revision'] = state['native_base']
     return old, state, origin, snapshot
+
+
+def reference_list(project, key, references, references_from):
+    """Import only explicit source names, never proposed text, prompts or permissions."""
+    selection = proposals.read_selection(references) if references else {'references': []}
+    if references_from is None:
+        return selection['references'], None
+    require(references_from != key, 'Укажите другую группу для списка источников.')
+    parent = folder(project, references_from)
+    old, _, origin, _ = _verified(parent, project, references_from, False)
+    donor = old.get('proposal') or old.get('native_inputs')
+    require(donor, 'У группы нет зафиксированного списка источников.')
+    selection = sources.extend(selection, donor['targets'] + donor['references'])
+    return selection['references'], {'key': references_from, 'revision': origin['revision']}
 
 
 def prepare(path, req, source, feedback):
@@ -123,6 +138,9 @@ def prepare(path, req, source, feedback):
     for key in source if combined else [source]:
         parent = folder(project, key)
         old, state, origin, snapshot = _verified(parent, project, key, combined)
+        if not combined and 'native_inputs' in old:
+            previous['source_hashes'] = sources.hashes(sources.inputs(parent, state))
+            previous['review'] = state['receipts'][str(origin['review_id'])]['text']
         if snapshot is not None:
             snapshots[key] = snapshot
         sessions.update(r['session'] for r in state['receipts'].values() if r.get('session'))
@@ -167,6 +185,12 @@ def prepare(path, req, source, feedback):
         ):
             if field in parents[0]:
                 req[field] = parents[0][field]
+    if req.get('extra_references'):
+        require(
+            'native_inputs' in req,
+            'Дополнить можно только чтение --native с копией источников.',
+        )
+        req['native_inputs'] = sources.extend(req['native_inputs'], req['extra_references'])
     require(
         not req.get('allow_agent') or req.get('native_inputs'),
         'Временное разрешение Agent доступно только для копии источников --native.',

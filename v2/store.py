@@ -10,7 +10,7 @@ from managed_reads import checked
 from platform_support import FileLock
 from read_advice import NAME
 
-from . import proposals
+from . import proposals, sources
 from .execution import boundaries, execution
 from .native import archive_path
 from .protocol import fingerprint, require
@@ -229,8 +229,11 @@ def describe(path, req, state, *, report=False, after=None):
         status = info['status']
     if report:
         if 'native_base' in state:
-            proposals.inputs(path, state['native_base'])
+            req = sources.context(req, state)
+            sources.inputs(path, state, verify_history=True)
             info['source_snapshot'] = state['native_base']
+            if 'source_updates' in state:
+                info['source_updates'] = state['source_updates']
         info.update(
             boundaries=boundaries(req),
             preflight=req.get('preflight'),

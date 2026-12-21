@@ -88,10 +88,10 @@ def collect(root, spec):
     return texts
 
 
-def freeze(root, path, spec):
+def freeze(root, path, spec, *, filename='inputs.json'):
     texts = collect(root, spec)
     require(texts == collect(root, spec), 'Исходные файлы изменились при копировании.')
-    save(checked(path / 'inputs.json'), texts)
+    save(checked(path / filename), texts)
     return {'base': fingerprint(texts), 'versions': {}, 'pending': []}
 
 
@@ -99,8 +99,8 @@ def originals(path, state):
     return inputs(path, state['proposal']['base'])
 
 
-def inputs(path, base):
-    texts = read(checked(path / 'inputs.json'))
+def inputs(path, base, *, filename='inputs.json'):
+    texts = read(checked(path / filename))
     require(fingerprint(texts) == base, 'Изменился исходный снимок.')
     return texts
 

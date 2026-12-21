@@ -15,7 +15,7 @@ from platform_support import launch_process
 from read_advice import NAME, hints, profile_key
 from transport import run_session
 
-from . import proposals, revisions
+from . import proposals, revisions, sources
 from .execution import execution
 from .native import archive_path
 from .protocol import (
@@ -103,6 +103,7 @@ def start(
     allow_agent=False,
     propose=None,
     references=(),
+    references_from=None,
     preflight=None,
     restrictions=None,
     facts=None,
@@ -125,11 +126,13 @@ def start(
     )
     profile_key(profile)
     require(type(native) is bool and type(allow_agent) is bool)
+    require(references_from is None or native, 'Список источников доступен только для --native.')
     if native:
         require(
             source is None and propose is None and read_tasks is None and turns >= 2,
             'Для --native нужны новое чтение без --read и --propose и ходы на ответ и ревью.',
         )
+        references, origin = revisions.reference_list(project, key, references, references_from)
     require(
         not references or propose is not None or native,
         'Для источников укажите файлы предложений.',
@@ -164,6 +167,8 @@ def start(
         spec = {'goal': goal, 'criteria': list(criteria), 'review': review}
         if native:
             spec['native'] = True
+            if origin:
+                spec['references_from'] = origin
             if references:
                 spec['native_inputs'] = proposals.read_selection(references)
             if allow_agent:
@@ -223,9 +228,23 @@ def revise(
     turns=64,
     wait_ready=0,
     allow_agent=False,
+    references=(),
+    references_from=None,
 ):
     require(isinstance(source, str), 'Укажите ключ исходной группы.')
-    return _follow_up(project, key, source, feedback, jobs, budget, turns, wait_ready, allow_agent)
+    return _follow_up(
+        project,
+        key,
+        source,
+        feedback,
+        jobs,
+        budget,
+        turns,
+        wait_ready,
+        allow_agent,
+        references,
+        references_from,
+    )
 
 
 def combine(project, key, *, sources, feedback, jobs=3, budget=5400, turns=64, wait_ready=0):
@@ -236,7 +255,19 @@ def combine(project, key, *, sources, feedback, jobs=3, budget=5400, turns=64, w
     return _follow_up(project, key, list(sources), feedback, jobs, budget, turns, wait_ready)
 
 
-def _follow_up(project, key, source, feedback, jobs, budget, turns, wait_ready, allow_agent=False):
+def _follow_up(
+    project,
+    key,
+    source,
+    feedback,
+    jobs,
+    budget,
+    turns,
+    wait_ready,
+    allow_agent=False,
+    references=(),
+    references_from=None,
+):
     require(not os.environ.get('SDD_LEAD_CHILD'), 'Вложенный запуск запрещён.')
     keys = source if isinstance(source, list) else [source]
     for name in keys:
@@ -260,6 +291,11 @@ def _follow_up(project, key, source, feedback, jobs, budget, turns, wait_ready, 
     require(type(allow_agent) is bool)
     if allow_agent:
         req['allow_agent'] = True
+    if references or references_from is not None:
+        extra, origin = revisions.reference_list(project, key, references, references_from)
+        req['extra_references'] = extra
+        if origin:
+            req['references_from'] = origin
     return _launch(project, folder(project, key), req, wait_ready, source, feedback)
 
 
@@ -311,7 +347,7 @@ def _launch(project, path, req, wait_ready, source=None, feedback=None):
             if 'proposal' in req:
                 state['proposal'] = plan or proposals.freeze(project, path, req['proposal'])
             if 'native_inputs' in req:
-                state['native_base'] = proposals.freeze(project, path, req['native_inputs'])['base']
+                sources.freeze(project, path, req, state)
             if 'preflight' in req:
                 root['role'] = 'preflight'
             else:
@@ -332,7 +368,7 @@ def _launch(project, path, req, wait_ready, source=None, feedback=None):
         time.sleep(0.25)
 
 
-def send(project, key, action, after, text=None, priority=False):
+def send(project, key, action, after, text=None, priority=False, references=()):
     require(not os.environ.get('SDD_LEAD_CHILD'), 'Недоступно из дочерней сессии.')
     require(
         action in ('pause', 'resume', 'message', 'cancel', 'answer')
@@ -345,6 +381,9 @@ def send(project, key, action, after, text=None, priority=False):
     else:
         require(text is None)
     cmd = {'action': action, 'after': after, 'text': text, 'priority': priority}
+    if references:
+        require(action == 'answer', 'Дополнительные источники доступны только при ответе.')
+        cmd['references'] = proposals.read_selection(references)['references']
     path = folder(project, key)
     with lock(path):
         req, state = load(path)
@@ -373,6 +412,17 @@ def send(project, key, action, after, text=None, priority=False):
             state['messages'].append(cmd)
         if action in ('resume', 'answer'):
             require(remaining(req) > 0, 'Срок группы истёк.')
+            if references:
+                require('native_inputs' in req, 'Нужна группа --native с копией источников.')
+                root = state['nodes'][0]
+                require(
+                    req['turns'] - state['count'] >= 2 + int('preflight' in req),
+                    'Недостаточно ходов для нового снимка и его независимой проверки.',
+                )
+                sources.freeze(project, path, req, state, after=after, references=references)
+                if 'preflight' in req:
+                    state.pop('preflight_id', None)
+                    root['role'] = 'preflight'
             state.update(pause=False, active=[])
             queue(project, path, req, state)
         else:
@@ -615,6 +665,7 @@ def _native_answers(path, history, files):
 
 
 def dispatch(path, req, state):
+    req = sources.context(req, state)
     prompts = {}
     prior = execution(req, state)
     busy = {entry['node'] for entry in state['active']}
@@ -644,8 +695,10 @@ def dispatch(path, req, state):
             preflight = verify(path, state['receipts'][str(state['preflight_id'])])
         files = proposal = None
         if 'native_inputs' in req:
-            files = proposals.inputs(path, state['native_base'])
+            files = sources.inputs(path, state)
             entry['revision'] = state['native_base']
+            if current['role'] == 'review':
+                require(state['receipts'][str(entry['target'])]['revision'] == entry['revision'])
         if 'proposal' in req:
             files, proposal = proposals.view(
                 path, req, state, current.get('versions'), editor=current.get('file')
@@ -770,6 +823,8 @@ def worker(project, key, binding, generation):
                                 'cancelled' if stop.path.exists() else 'budget_exhausted'
                             )
                         if state['status'] == 'reviewed':
+                            if 'native_base' in state:
+                                sources.inputs(path, state, verify_history=True)
                             for saved in state['receipts'].values():
                                 verify(path, saved)
                         checkpoint(
