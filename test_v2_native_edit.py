@@ -74,6 +74,28 @@ class NativeEdit(unittest.TestCase):
         sid = 'same' if 'reuse' in modes else f'native-test-{self.serial}'
         rows = [event('system', subtype='init', permission_mode=kwargs['approval_mode'])]
         denials = []
+        if packet['role'] == 'review' and 'proposal' in packet and 'no-attachments' not in modes:
+            for label in ('brief_file', 'summary_file'):
+                name = packet['proposal'][label]
+                rows += [
+                    event(
+                        'assistant',
+                        {
+                            'type': 'tool_use',
+                            'id': label,
+                            'name': 'read_file',
+                            'input': {'file_path': packet['read_paths'][name]},
+                        },
+                    ),
+                    event(
+                        'user',
+                        {
+                            'type': 'tool_result',
+                            'tool_use_id': label,
+                            'content': self.copies[-1][name],
+                        },
+                    ),
+                ]
         if 'explore' in modes:
             rows += [
                 event('assistant', launch('a', bridge=True)),
@@ -181,8 +203,9 @@ class NativeEdit(unittest.TestCase):
             self.assertNotIn('.gigacode/settings.json', files)
             self.assertEqual('more rules', files['docs/GIGACODE.md'])
             self.assertEqual(packet['role'] == 'edit', packet['boundaries']['writes_authorized'])
-            if packet['role'] in ('edit', 'review'):
+            if packet['role'] == 'edit':
                 self.assertEqual(plan, packet['planner']['text'])
+            if packet['role'] in ('edit', 'review'):
                 self.assertEqual('private answer', files[packet['saved_answers'][0]['file']])
         self.assertNotIn('<<<<<<< SEARCH', self.guides[1])
         self.assertNotIn('SDD EDIT', self.guides[0])
@@ -195,7 +218,17 @@ class NativeEdit(unittest.TestCase):
                 self.originals[name],
                 self.copies[-1][review['proposal']['originals'][name]],
             )
-        self.assertEqual(answer, review['candidate']['text'])
+        for field, name, content in (
+            ('planner', 'brief_file', plan),
+            ('candidate', 'summary_file', answer),
+        ):
+            self.assertNotIn('text', review[field])
+            self.assertNotIn(content.splitlines()[0], json.dumps(review, ensure_ascii=False))
+            self.assertEqual(content, self.copies[-1][review[field][name]])
+        self.assertNotIn('private answer', json.dumps(review))
+        attempt = out['execution']['attempts'][-1]
+        self.assertEqual('file', attempt['brief_delivery'])
+        self.assertEqual('file', attempt['summary_delivery'])
         self.assertEqual(review['candidate']['revision'], out['proposal']['revision'])
         self.assertEqual(review['proposal']['diff'], out['proposal']['diff'])
         self.assertEqual('permissions_unchanged', review['candidate']['editor_settings'])

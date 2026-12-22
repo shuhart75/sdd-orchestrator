@@ -176,7 +176,7 @@ def specs(tool, key, text):
 
 
 def call(project, name, args):
-    if 'native_edit' in args or 'from_proposal' in args:
+    if 'native_edit' in args or 'from_proposal' in args or 'analysis_from' in args:
         raise ValueError('Штатное редактирование доступно только из CLI.')
     if name == 'v2_inbox':
         return inbox(project)

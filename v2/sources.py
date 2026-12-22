@@ -70,9 +70,7 @@ def freeze(project, path, req, state, *, after=None, references=()):
     change = {
         'previous': previous,
         'snapshot': base,
-        'added': sorted(current.keys() - before.keys()),
-        'removed': sorted(before.keys() - current.keys()),
-        'changed': sorted(k for k in current.keys() & before.keys() if current[k] != before[k]),
+        **proposals.compare_hashes(before, current),
     }
     if after is not None:
         change.update(after=after, references=list(references))

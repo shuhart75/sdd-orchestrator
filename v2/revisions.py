@@ -127,6 +127,38 @@ def reference_list(project, key, references, references_from):
     return selection['references'], {'key': references_from, 'revision': origin['revision']}
 
 
+def _sessions(old, state):
+    return (
+        {r['session'] for r in state['receipts'].values() if r.get('session')}
+        | set(old.get('previous', {}).get('sessions', []))
+        | set(old.get('seed_sessions', []))
+    )
+
+
+def select_analysis(req, project, key, donor):
+    """Freeze two verified public replies as evidence, with no executable request fields."""
+    require('native_edit' in req, 'Для --analysis-from укажите --native-edit.')
+    require(donor != key, 'Для разбора укажите другую группу.')
+    parent = folder(project, donor)
+    old, state, origin, snapshot = _verified(parent, project, donor, False)
+    hashes = None
+    if snapshot is not None:
+        hashes = sources.hashes(snapshot[2])
+    elif 'native_inputs' in old:
+        hashes = sources.hashes(sources.inputs(parent, state))
+    req['analysis'] = {
+        'key': donor,
+        'revision': origin.get('revision'),
+        'binding': origin['binding'],
+        'answer_id': origin['answer_id'],
+        'review_id': origin['review_id'],
+        'hashes': hashes,
+        'answer': state['receipts'][str(origin['answer_id'])]['text'],
+        'review': state['receipts'][str(origin['review_id'])]['text'],
+    }
+    req['seed_sessions'] = sorted(set(req.get('seed_sessions', [])) | _sessions(old, state))
+
+
 def select_editor(req, project, key, targets, references, donor):
     """Select editable files explicitly. An optional proposal supplies text, never authority."""
     req['native_edit'] = targets
@@ -142,11 +174,7 @@ def select_editor(req, project, key, targets, references, donor):
         references = list(dict.fromkeys(spec['references'] + list(references)))
         origin['base'] = state['proposal']['base']
         req['seed_proposal'] = origin
-        req['seed_sessions'] = sorted(
-            {r['session'] for r in state['receipts'].values() if r.get('session')}
-            | set(old.get('previous', {}).get('sessions', []))
-            | set(old.get('seed_sessions', []))
-        )
+        req['seed_sessions'] = sorted(_sessions(old, state))
     req['proposal'] = proposals.selection(paths, [n for n in references if n not in paths])
     return saved
 
@@ -182,12 +210,10 @@ def prepare(path, req, source, feedback):
             previous['review'] = state['receipts'][str(origin['review_id'])]['text']
         if snapshot is not None:
             snapshots[key] = snapshot
-        sessions.update(r['session'] for r in state['receipts'].values() if r.get('session'))
-        sessions.update(old.get('seed_sessions', []))
+        sessions.update(_sessions(old, state))
         parents.append(old)
         origins.append(origin)
         prior = old.get('previous', {})
-        sessions.update(prior.get('sessions', []))
         for record in _records(parent, old, state):
             # Two branches may share an ancestor. Local receipt numbers alone are ambiguous.
             identity = record['key'], record['id']
@@ -249,7 +275,17 @@ def prepare(path, req, source, feedback):
         not req.get('allow_agent') or req.get('native_inputs') or req.get('native_edit'),
         'Временное разрешение Agent доступно только для копии источников --native.',
     )
-    previous['feedback'].append({'key': req['key'], 'text': feedback})
+    previous['feedback'].append(
+        {
+            'key': req['key'],
+            'text': feedback,
+            'source': 'lead',
+            'about': [
+                {'key': o['key'], 'target': o['answer_id'], 'revision': o.get('revision')}
+                for o in origins
+            ],
+        }
+    )
     previous['sessions'] = sorted(sessions)
     _save_archive(path, previous, list(records.values()))
     if 'proposal' not in req:

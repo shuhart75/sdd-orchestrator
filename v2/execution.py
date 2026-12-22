@@ -123,6 +123,7 @@ def execution(req, state, *, details=False):
                         'diff_attachment',
                         'diff_read_observed',
                         'summary_delivery',
+                        'brief_delivery',
                         'undelivered_summary',
                         'recovery',
                         'native',
