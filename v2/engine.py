@@ -20,6 +20,7 @@ from . import proposals, revisions, sources
 from .execution import execution
 from .native import archive_path
 from .protocol import (
+    author_requested,
     decision,
     fingerprint,
     legacy,
@@ -103,6 +104,7 @@ def start(
     native=False,
     native_edit=None,
     from_proposal=None,
+    analysis_from=None,
     allow_agent=False,
     propose=None,
     references=(),
@@ -238,6 +240,8 @@ def start(
         topics=list(advice),
         **spec,
     )
+    if analysis_from is not None:
+        revisions.select_analysis(req, project, key, analysis_from)
     return _launch(project, path, req, wait_ready, seed=seed)
 
 
@@ -255,6 +259,7 @@ def revise(
     references=(),
     references_from=None,
     native_edit=None,
+    analysis_from=None,
 ):
     require(isinstance(source, str), 'Укажите ключ исходной группы.')
     return _follow_up(
@@ -270,6 +275,7 @@ def revise(
         references,
         references_from,
         native_edit,
+        analysis_from,
     )
 
 
@@ -294,6 +300,7 @@ def _follow_up(
     references=(),
     references_from=None,
     native_edit=None,
+    analysis_from=None,
 ):
     require(not os.environ.get('SDD_LEAD_CHILD'), 'Вложенный запуск запрещён.')
     keys = source if isinstance(source, list) else [source]
@@ -318,6 +325,8 @@ def _follow_up(
     require(type(allow_agent) is bool)
     if native_edit is not None:
         req['native_edit'] = editor.targets(native_edit)
+    if analysis_from is not None:
+        revisions.select_analysis(req, project, key, analysis_from)
     if allow_agent:
         req['allow_agent'] = True
     if references or references_from is not None:
@@ -531,6 +540,11 @@ def execute(project, path, entry, prompt, stop, files=None):
                 evidence['full_diff_chars'] = len(files[full] if full else proposal['diff'])
                 if full or delta:
                     evidence['diff_attachment'] = 'full' if full else 'delta'
+                if 'brief_file' in entry:
+                    evidence['brief_delivery'] = (
+                        'file' if entry['brief_file'] in evidence.get('read_returns', {})
+                        else 'unobserved'
+                    )
             if editing:
                 editor.capture(copy_root, files, names, settings, evidence)
             elif files is not None and not proposals.unchanged(cwd, files, native=native):
@@ -592,6 +606,8 @@ def receive(req, state, entry, facts, path=None):
     current.pop('fetch', None)
     if entry.get('summary_in_prompt'):
         item['summary_delivery'] = 'prompt'
+    if entry.get('brief_in_prompt'):
+        item['brief_delivery'] = 'prompt'
     if action == 'APPROVE' and item.get('summary_delivery') == 'unobserved':
         # Preserve the independent assessment. Deliver the draft directly once if
         # the CLI provided no evidence of delivery, regardless of the reason.
@@ -781,6 +797,15 @@ def dispatch(path, req, state):
                     proposal['shared'] = planner['shared']
             if index == 0 and (current['role'] in ('control', 'review') or 'native_edit' in req):
                 proposals.since_review(path, req, state, history, files, proposal)
+            if 'analysis' in req and current['role'] != 'preflight':
+                for field in ('answer', 'review'):
+                    text = req['analysis'][field]
+                    if current['role'] == 'review':
+                        proposal['analysis'][field + '_file'] = proposals.attachment(
+                            files, 'analysis-' + field, text
+                        )
+                    else:
+                        proposal['analysis'][field] = text
             if current['role'] == 'review' and index == 0:
                 draft = state['receipts'][str(current['candidate'])]
                 require(draft['revision'] == entry['revision'])
@@ -791,14 +816,18 @@ def dispatch(path, req, state):
                         name: proposals.attachment(files, 'original', originals[name])
                         for name in (change['file'] for change in proposal['changes'])
                     }
+                    brief = proposals.attachment(files, 'brief', planner['text'])
+                    proposal['brief_file'] = brief
+                    if author_requested(current):
+                        entry['brief_in_prompt'] = True
+                    else:
+                        entry['brief_file'] = brief
+                name = proposals.attachment(files, 'review', draft['text'])
+                proposal['summary_file'] = name
+                if author_requested(current):
                     entry['summary_in_prompt'] = True
                 else:
-                    name = proposals.attachment(files, 'review', draft['text'])
-                    proposal['summary_file'] = name
-                    if current.get('fetch') == [draft['id'], 0]:
-                        entry['summary_in_prompt'] = True
-                    else:
-                        entry['summary_file'] = name
+                    entry['summary_file'] = name
         fetch = current.get('fetch', [])
         archived = revisions.archive(path, req)[fetch[1] - 1] if fetch[:1] == ['prior'] else None
         prompt = make_prompt(

@@ -112,8 +112,19 @@ def phase(path, req, state):
 
 
 def findings(req, state):
-    return req.get('previous', {}).get('findings', []) + [
-        {'key': req['key'], 'id': r['id'], 'target': r['target'], 'text': r['text']}
+    return [
+        dict(item, source='review', action='REVISE')
+        for item in req.get('previous', {}).get('findings', [])
+    ] + [
+        {
+            'key': req['key'],
+            'id': r['id'],
+            'target': r['target'],
+            'text': r['text'],
+            'source': 'review',
+            'action': 'REVISE',
+            'revision': r.get('revision'),
+        }
         for r in state['receipts'].values()
         if r['action'] == 'REVISE' and r['role'] == 'review' and r['node'] == 0
     ]
@@ -260,7 +271,7 @@ def describe(path, req, state, *, report=False, after=None):
         info.update(goal=req['goal'], criteria=req['criteria'], messages=state['messages'])
         info['findings'] = findings(req, state)
         if 'previous' in req:
-            info['feedback'] = req['previous']['feedback']
+            info['feedback'] = [dict(f, source='lead') for f in req['previous']['feedback']]
             info['prior_messages'] = req.get('prior_messages', [])
         for item in receipts.values():
             verify(path, item)

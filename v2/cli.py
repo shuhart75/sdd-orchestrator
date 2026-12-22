@@ -132,6 +132,11 @@ def main(args):
                     'Повторите для каждого файла.',
                 )
                 cmd.add_argument(
+                    '--analysis-from',
+                    metavar='KEY',
+                    help='Передать проверенный разбор этой группы для сверки при --native-edit.',
+                )
+                cmd.add_argument(
                     '--allow-agent',
                     action='store_true',
                     help='Временно разрешить Agent в копии ведущего --native или --native-edit.',

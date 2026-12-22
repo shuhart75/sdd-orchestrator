@@ -21,6 +21,14 @@ def sha(text):
     return hashlib.sha256(text.encode('utf-8')).hexdigest()
 
 
+def compare_hashes(before, current):
+    return {
+        'added': sorted(current.keys() - before.keys()),
+        'removed': sorted(before.keys() - current.keys()),
+        'changed': sorted(k for k in current.keys() & before.keys() if current[k] != before[k]),
+    }
+
+
 def selection(targets, references):
     require(isinstance(targets, (list, tuple)) and targets, 'Укажите файлы для предложений.')
     return _selection(targets, references)
@@ -214,6 +222,43 @@ def batch(path, item):
     return texts
 
 
+def _file_sets(req, state, versions, changes, original):
+    """Separate a writer's last pass (including reverts) from the net patch."""
+    spec = req['proposal']
+    receipts = state['receipts']
+    patch = {c['file'] for c in changes}
+    carried = state['proposal'].get('carried', {})
+    inherited = {c['file'] for c in changes if carried.get(c['file']) == c['after']}
+    if 'native_edit' in req:
+        # An empty batch still supersedes the preceding pass for this comparison.
+        latest = next(
+            (
+                receipts[str(i)]
+                for i in reversed(state['nodes'][0]['history'])
+                if 'outputs' in receipts[str(i)]
+            ),
+            {},
+        )
+        current = {n for n in latest.get('outputs', {}) if versions.get(n) == latest['id']}
+    else:
+        edits = [receipts[str(i)] for i in versions.values()]
+        planner = max((r['planner'] for r in edits), default=None)
+        current = {
+            r['file']
+            for r in edits
+            if r['planner'] == planner and r['input_sha256'] != r['output_sha256']
+        }
+    return {
+        'patch': sorted(patch),
+        'this_pass': sorted(current),
+        'inherited': sorted(inherited - current),
+        'earlier_passes': sorted(patch - current - inherited),
+        'references': spec['references'],
+        'rules': sorted(original.keys() - set(spec['targets']) - set(spec['references'])),
+        'editable': req.get('native_edit', spec['targets']),
+    }
+
+
 def view(path, req, state, versions=None, *, editor=None):
     """Build one immutable revision for the planner, editors or independent reviewer."""
     original = originals(path, state)
@@ -221,7 +266,8 @@ def view(path, req, state, versions=None, *, editor=None):
     changes = []
     diffs = {}
     plan = state['proposal']
-    if versions is None:
+    latest = versions is None
+    if latest:
         versions = plan['versions']
     inherited = plan.get('carried', {})
     if inherited:
@@ -271,6 +317,22 @@ def view(path, req, state, versions=None, *, editor=None):
         'diff': diff,
         'patch_sha256': sha(diff) if diff else None,
     }
+    if latest:
+        proposal['file_sets'] = _file_sets(req, state, versions, changes, original)
+        parent = req.get('revision_of') or req.get('seed_proposal')
+        parents = [parent] if parent else req.get('combined_from', [])
+        proposal['prior_approvals'] = [_approval(p) for p in parents]
+        if 'analysis' in req:
+            prior = req['analysis']
+            # Compare only the actual documents and rules, before adding any attachments.
+            proposal['analysis'] = {
+                k: prior[k] for k in ('key', 'binding', 'revision', 'answer_id', 'review_id')
+            }
+            proposal['analysis']['source_changes'] = (
+                compare_hashes(prior['hashes'], {k: sha(v) for k, v in files.items()})
+                if prior['hashes'] is not None
+                else None
+            )
     if editor is not None:
         # The revision and patch digest always cover the entire series, including
         # edits carried from a previous group. Narrow only the inline text.
@@ -281,7 +343,7 @@ def view(path, req, state, versions=None, *, editor=None):
     return files, proposal
 
 
-def since_review(path, req, state, history, files, proposal):
+def since_review(path, req, state, history, files, proposal, *, report=False):
     """Compare exact snapshots. Never infer closure or transfer an approval."""
     previous = next(
         (r for r in reversed(history) if r['node'] == 0 and r['action'] == 'REVISE'),
@@ -296,15 +358,17 @@ def since_review(path, req, state, history, files, proposal):
             'key': req['key'],
             'review_id': previous['id'],
             'revision': previous['revision'],
+            'action': 'REVISE',
+            'target': previous['target'],
         }
     elif req.get('revision_of', {}).get('changed_sources') == []:
         # With identical originals the initial carried files reconstruct exactly
         # what the previous group reviewed. Conflicts have separate evidence.
         before, _ = view(path, req, state, {})
-        origin = {k: req['revision_of'][k] for k in ('key', 'review_id', 'revision')}
+        origin = _approval(req['revision_of'])
     elif 'seed_proposal' in req:
         before, _ = view(path, req, state, {})
-        origin = {k: req['seed_proposal'][k] for k in ('key', 'review_id', 'revision')}
+        origin = _approval(req['seed_proposal'])
     elif 'combined_from' in req and 'revision_of' not in req:
         # This initial assembly has never been approved as a whole.
         before, _ = view(path, req, state, {})
@@ -315,7 +379,20 @@ def since_review(path, req, state, history, files, proposal):
     proposal['since_review'] = dict(origin, files=names)
     if names:
         delta = ''.join(difference(n, before[n], files[n]) for n in names)
-        proposal['since_review']['diff_file'] = attachment(files, 'delta', delta)
+        if not report:
+            proposal['since_review']['diff_file'] = attachment(files, 'delta', delta)
+        elif proposal['status'] in ('ready', 'no_changes'):
+            proposal['since_review']['diff'] = delta
+
+
+def _approval(origin):
+    return {
+        'key': origin['key'],
+        'revision': origin['revision'],
+        'action': 'APPROVE',
+        'review_id': origin['review_id'],
+        'target': origin['answer_id'],
+    }
 
 
 def assignments(spec, lines):
@@ -412,7 +489,7 @@ def describe(path, req, state, info, report):
     info['pending_edits'] = plan['pending']
     if not report and info['status'] != 'reviewed':
         return
-    _, summary = view(path, req, state)
+    files, summary = view(path, req, state)
     diff = summary.pop('diff')
     summary['status'] = 'unreviewed'
     if info['status'] == 'reviewed':
@@ -433,4 +510,6 @@ def describe(path, req, state, info, report):
                 summary['diff'] = diff
         summary['sources_current'] = fresh
     if report:
+        history = [state['receipts'][str(i)] for i in state['nodes'][0]['history']]
+        since_review(path, req, state, history, files, summary, report=True)
         info['proposal'] = summary

@@ -110,6 +110,7 @@ def handoff(project, key):
     info.pop('preflight_result', None)
     if 'proposal' in info:
         info['proposal'].pop('diff', None)
+        info['proposal'].get('since_review', {}).pop('diff', None)
     receipts = state['receipts']
     root = state['nodes'][0]
     info['revision'] = saved['revision']
