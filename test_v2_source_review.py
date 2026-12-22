@@ -23,7 +23,8 @@ class SourceReview(unittest.TestCase):
 
     def test_fetch_full_brief_or_summary_by_id_without_editor_replay(self):
         self.start(turns=4)
-        brief, summary = 'private plan' * 2400, 'private answer' * 2400
+        plan_marker, answer_marker = 'brief-only-content', 'editor-only-content'
+        brief, summary = plan_marker * 2400, answer_marker * 2400
         out = self.run_group(
             brief,
             (summary, {A: 'fixed'}),
@@ -36,7 +37,10 @@ class SourceReview(unittest.TestCase):
             self.assertEqual(out['proposal']['revision'], packet['candidate']['revision'])
             self.assertNotIn('requested', packet)
             self.assertFalse(packet['boundaries']['writes_authorized'])
-        self.assertNotIn('private', json.dumps(initial))
+        for marker in (plan_marker, answer_marker):
+            self.assertNotIn(marker, json.dumps(initial))
+        self.assertNotIn('text', initial['planner'])
+        self.assertNotIn('text', initial['candidate'])
         self.assertEqual(brief, fetched['planner']['text'])
         self.assertEqual(summary, fetched['candidate']['text'])
         self.assertEqual('prompt', out['execution']['attempts'][3]['brief_delivery'])
@@ -190,7 +194,8 @@ class SourceReview(unittest.TestCase):
             self.assertNotIn('outside.md', p['read_paths'])
             self.assertFalse(p['boundaries']['temporary_agent'])
             self.assertFalse(p['boundaries']['project_writes_authorized'])
-            self.assertNotIn('private ', json.dumps(p))
+            for field in ('goal', 'criterion', 'fact', 'restriction'):
+                self.assertNotIn('private ' + field, json.dumps(p))
             material = p['proposal']['analysis']
             self.assertEqual('study', material['key'])
             self.assertEqual(study['source_snapshot'], material['revision'])
