@@ -77,6 +77,8 @@ def attempts(path, number):
 
 
 def verify(path, item):
+    if item.get('outputs'):
+        proposals.batch(path, item)
     if item.get('id') and item.get('stream'):
         directory = attempts(path, item['id'])
         require(
@@ -126,13 +128,25 @@ def approved(state):
     candidate = receipts[str(node['candidate'])]
     if 'native_base' in state:
         require(candidate['revision'] == review['revision'] == state['native_base'])
+    if 'outputs' in candidate:
+        planner = receipts[str(candidate['planner'])]
+        require(
+            planner['role'] == 'control'
+            and planner['action'] == 'BRIEF'
+            and planner['complete']
+            and candidate['complete']
+            and planner['session'] not in (candidate['session'], review['session'])
+            and planner['revision'] == candidate['input_revision']
+            and planner['cursor'] == candidate['cursor'] == review['cursor']
+            and candidate['revision'] == review['revision']
+        )
     require(
         review['action'] == 'APPROVE'
         and review['role'] == 'review'
         and review['complete']
         and review['session']
         and review['session'] != candidate['session']
-        and candidate['role'] == 'control'
+        and candidate['role'] == ('edit' if 'outputs' in candidate else 'control')
         and candidate['action'] == 'DRAFT'
         and review['target'] == candidate['id']
         and review['node'] == candidate['node'] == 0
@@ -200,6 +214,8 @@ def describe(path, req, state, *, report=False, after=None):
     }
     if 'revision_of' in req:
         info['revision_of'] = req['revision_of']
+    if 'seed_proposal' in req:
+        info['seed_proposal'] = req['seed_proposal']
     if 'combined_from' in req:
         info['combined_from'] = (
             req['combined_from']

@@ -36,8 +36,9 @@ def _reason(content):
 class CopyReads:
     """Associate calls with results in stream order within one root session."""
 
-    def __init__(self, root, files, *, native=False):
+    def __init__(self, root, files, *, native=False, editor=False):
         self.native = native
+        self.editor = editor
         self.names = {}
         for name in files:
             for path in (name, str(root / name)):
@@ -76,7 +77,13 @@ class CopyReads:
         if self.native and tool == 'tool_call' and isinstance(args, dict):
             tool, args = args.get('name'), args.get('arguments')
         if tool not in ('read_file', 'grep_search', 'glob', 'list_directory'):
-            return
+            if not self.editor:
+                return
+            if tool == 'tool_search':
+                return
+            if tool != 'edit':
+                # An error or denial remains evidence, not a successful out-of-scope use.
+                tool = 'outside_editor_scope'
         args = dict(args) if isinstance(args, dict) else {}
         raw = args.pop('file_path', None) or args.pop('path', None)
         if self.native and not raw:
@@ -108,16 +115,37 @@ class CopyReads:
         if part.get('is_error'):
             call.update(result='error', reason=_reason(part.get('content')))
         else:
-            call['result'] = 'returned' if part.get('content') else 'empty'
+            call['result'] = (
+                'returned'
+                if part.get('content') or call['tool'] in ('edit', 'outside_editor_scope')
+                else 'empty'
+            )
 
-    def report(self, summary_file, diff_file=None):
+    def report(self, summary_file, diff_file=None, *, denials=()):
         counts = Counter()
         returned = Counter()
         failures = []
         waiting = {}
         delivery = 'unobserved'
         diff_read = False
+        edits = []
+        outside = []
+        denied = {d.get('tool_use_id') for d in denials}
         for ident, call in self.calls.items():
+            if call['tool'] == 'outside_editor_scope':
+                if call['result'] == 'returned' and ident not in denied:
+                    outside.append(ident)
+                continue
+            if call['tool'] == 'edit':
+                outcome = 'ambiguous' if ident in self.duplicate else call['result']
+                edits.append(
+                    {
+                        'tool_use_id': ident,
+                        'file': call['file'],
+                        'result': 'denied' if ident in denied else outcome,
+                    }
+                )
+                continue
             if ident in self.duplicate:
                 if call['tool'] == 'read_file':
                     counts['ambiguous'] += 1
@@ -153,6 +181,10 @@ class CopyReads:
         result = {'read_file_paths': dict(counts), 'read_failures': failures}
         if self.native:
             result['read_returns'] = dict(returned)
+        if self.editor:
+            result['edit_calls'] = edits
+            if outside:
+                result['outside_editor_scope'] = outside
         if summary_file:
             result['summary_delivery'] = delivery
         if diff_file:

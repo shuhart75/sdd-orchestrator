@@ -127,6 +127,44 @@ def reference_list(project, key, references, references_from):
     return selection['references'], {'key': references_from, 'revision': origin['revision']}
 
 
+def select_editor(req, project, key, targets, references, donor):
+    """Select editable files explicitly. An optional proposal supplies text, never authority."""
+    req['native_edit'] = targets
+    paths = targets
+    saved = None
+    if donor is not None:
+        require(donor != key, 'Для доработки предложения нужен новый ключ.')
+        old, state, origin, saved = _verified(folder(project, donor), project, donor, False)
+        require(saved is not None, 'У группы нет проверенного предложения.')
+        spec = old['proposal']
+        paths = spec['targets']
+        require(set(targets) <= set(paths), 'Файл не входит в цели исходного предложения.')
+        references = list(dict.fromkeys(spec['references'] + list(references)))
+        origin['base'] = state['proposal']['base']
+        req['seed_proposal'] = origin
+        req['seed_sessions'] = sorted(
+            {r['session'] for r in state['receipts'].values() if r.get('session')}
+            | set(old.get('previous', {}).get('sessions', []))
+            | set(old.get('seed_sessions', []))
+        )
+    req['proposal'] = proposals.selection(paths, [n for n in references if n not in paths])
+    return saved
+
+
+def seed(path, req, plan, saved):
+    """Use the already verified texts, never read a second revision of the parent."""
+    key = req['seed_proposal']['key']
+    spec, old, _ = saved
+    current = proposals.originals(path, {'proposal': plan})
+    names = set(spec['targets'] + spec['references']) | set(proposals._rule_paths(spec))
+    require(
+        {name: current[name] for name in names if name in current} == old,
+        'Исходники предложения изменились. Сначала сверьте изменения через revise.',
+    )
+    proposals.inherit(path, plan, {key: saved})
+    require(not plan['pending'])
+
+
 def prepare(path, req, source, feedback):
     """A single source keeps the original revise protocol and saved-report shape."""
     project = Path(req['project'])
@@ -138,12 +176,14 @@ def prepare(path, req, source, feedback):
     for key in source if combined else [source]:
         parent = folder(project, key)
         old, state, origin, snapshot = _verified(parent, project, key, combined)
-        if not combined and 'native_inputs' in old:
-            previous['source_hashes'] = sources.hashes(sources.inputs(parent, state))
+        if not combined and ('native_inputs' in old or 'native_edit' in req):
+            if 'native_inputs' in old:
+                previous['source_hashes'] = sources.hashes(sources.inputs(parent, state))
             previous['review'] = state['receipts'][str(origin['review_id'])]['text']
         if snapshot is not None:
             snapshots[key] = snapshot
         sessions.update(r['session'] for r in state['receipts'].values() if r.get('session'))
+        sessions.update(old.get('seed_sessions', []))
         parents.append(old)
         origins.append(origin)
         prior = old.get('previous', {})
@@ -185,14 +225,28 @@ def prepare(path, req, source, feedback):
         ):
             if field in parents[0]:
                 req[field] = parents[0][field]
-    if req.get('extra_references'):
+    if 'native_edit' in req:
+        require(
+            'proposal' in req and set(req['native_edit']) <= set(req['proposal']['targets']),
+            'Укажите только файлы исходного предложения.',
+        )
+        req['native'] = True
+        spec = req['proposal']
+        extra = req.get('extra_references', [])
+        refs = list(dict.fromkeys(spec['references'] + extra))
+        req['proposal'] = proposals.selection(
+            spec['targets'], [name for name in refs if name not in spec['targets']]
+        )
+    elif not combined and 'native_edit' in parents[0]:
+        raise ValueError('Для новой редакции повторно укажите файлы через --native-edit.')
+    elif req.get('extra_references'):
         require(
             'native_inputs' in req,
             'Дополнить можно только чтение --native с копией источников.',
         )
         req['native_inputs'] = sources.extend(req['native_inputs'], req['extra_references'])
     require(
-        not req.get('allow_agent') or req.get('native_inputs'),
+        not req.get('allow_agent') or req.get('native_inputs') or req.get('native_edit'),
         'Временное разрешение Agent доступно только для копии источников --native.',
     )
     previous['feedback'].append({'key': req['key'], 'text': feedback})
@@ -202,6 +256,11 @@ def prepare(path, req, source, feedback):
         return None
     plan = proposals.freeze(project, path, req['proposal'])
     changes, conflicts = proposals.inherit(path, plan, snapshots)
+    if 'native_edit' in req:
+        require(
+            set(plan['pending']) <= set(req['native_edit']),
+            'Конфликтующие файлы требуют явного разрешения --native-edit.',
+        )
     for origin in origins:
         key = origin['key']
         origin.update(

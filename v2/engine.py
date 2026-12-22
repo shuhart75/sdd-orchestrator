@@ -15,6 +15,7 @@ from platform_support import launch_process
 from read_advice import NAME, hints, profile_key
 from transport import run_session
 
+from . import native_edit as editor
 from . import proposals, revisions, sources
 from .execution import execution
 from .native import archive_path
@@ -100,6 +101,8 @@ def start(
     criteria=None,
     read_tasks=None,
     native=False,
+    native_edit=None,
+    from_proposal=None,
     allow_agent=False,
     propose=None,
     references=(),
@@ -126,11 +129,26 @@ def start(
     )
     profile_key(profile)
     require(type(native) is bool and type(allow_agent) is bool)
-    require(references_from is None or native, 'Список источников доступен только для --native.')
+    seed = None
+    require(
+        from_proposal is None or native_edit is not None,
+        'Укажите --native-edit для копии.',
+    )
+    if native_edit is not None:
+        require(
+            not native,
+            'Укажите один режим, --native для чтения или --native-edit для правок.',
+        )
+        native_edit = editor.targets(native_edit)
+        native = True
+    require(
+        references_from is None or native,
+        'Для списка источников выберите --native или --native-edit.',
+    )
     if native:
         require(
             source is None and propose is None and read_tasks is None and turns >= 2,
-            'Для --native нужны новое чтение без --read и --propose и ходы на ответ и ревью.',
+            'Штатный режим требует нового поручения без --read и --propose и ходов на ревью.',
         )
         references, origin = revisions.reference_list(project, key, references, references_from)
     require(
@@ -138,8 +156,8 @@ def start(
         'Для источников укажите файлы предложений.',
     )
     require(
-        not allow_agent or (native and references),
-        'Временное разрешение Agent доступно только для --native в копии с --reference.',
+        not allow_agent or (native and (references or native_edit)),
+        'Временное разрешение Agent требует копии в режиме --native или --native-edit.',
     )
     require(
         propose is None or source is None,
@@ -169,7 +187,13 @@ def start(
             spec['native'] = True
             if origin:
                 spec['references_from'] = origin
-            if references:
+            if native_edit:
+                seed = revisions.select_editor(spec, project, key, native_edit, references, from_proposal)
+                require(
+                    turns >= 3 + int(preflight is not None),
+                    'Оставьте ходы для ведущего, редактора и независимой проверки.',
+                )
+            elif references:
                 spec['native_inputs'] = proposals.read_selection(references)
             if allow_agent:
                 spec['allow_agent'] = True
@@ -214,7 +238,7 @@ def start(
         topics=list(advice),
         **spec,
     )
-    return _launch(project, path, req, wait_ready)
+    return _launch(project, path, req, wait_ready, seed=seed)
 
 
 def revise(
@@ -230,6 +254,7 @@ def revise(
     allow_agent=False,
     references=(),
     references_from=None,
+    native_edit=None,
 ):
     require(isinstance(source, str), 'Укажите ключ исходной группы.')
     return _follow_up(
@@ -244,6 +269,7 @@ def revise(
         allow_agent,
         references,
         references_from,
+        native_edit,
     )
 
 
@@ -267,6 +293,7 @@ def _follow_up(
     allow_agent=False,
     references=(),
     references_from=None,
+    native_edit=None,
 ):
     require(not os.environ.get('SDD_LEAD_CHILD'), 'Вложенный запуск запрещён.')
     keys = source if isinstance(source, list) else [source]
@@ -289,6 +316,8 @@ def _follow_up(
         'turns': turns,
     }
     require(type(allow_agent) is bool)
+    if native_edit is not None:
+        req['native_edit'] = editor.targets(native_edit)
     if allow_agent:
         req['allow_agent'] = True
     if references or references_from is not None:
@@ -299,7 +328,7 @@ def _follow_up(
     return _launch(project, folder(project, key), req, wait_ready, source, feedback)
 
 
-def _launch(project, path, req, wait_ready, source=None, feedback=None):
+def _launch(project, path, req, wait_ready, source=None, feedback=None, *, seed=None):
     key = req['key']
     spec = dict(req)
     if source is not None:
@@ -324,7 +353,9 @@ def _launch(project, path, req, wait_ready, source=None, feedback=None):
             if source is not None:
                 plan = revisions.prepare(path, req, source, feedback)
                 req['revision_request'] = identity
-                minimum = (4 if plan else 2) + int('preflight' in req)
+                minimum = (3 if 'native_edit' in req else 4 if plan else 2) + int(
+                    'preflight' in req
+                )
                 require(req['turns'] >= minimum, 'Оставьте ходы на доработку и ревью.')
             req.update(
                 started=time.time(),
@@ -346,6 +377,8 @@ def _launch(project, path, req, wait_ready, source=None, feedback=None):
             }
             if 'proposal' in req:
                 state['proposal'] = plan or proposals.freeze(project, path, req['proposal'])
+                if 'seed_proposal' in req:
+                    revisions.seed(path, req, state['proposal'], seed)
             if 'native_inputs' in req:
                 sources.freeze(project, path, req, state)
             if 'preflight' in req:
@@ -458,6 +491,11 @@ def execute(project, path, entry, prompt, stop, files=None):
         with directory as cwd:
             copy_root = cwd.resolve() if files is not None else None
             native = bool(prompt[1].get('native'))
+            editing = native and entry['role'] == 'edit'
+            if editing:
+                require(copy_root is not None and entry['node'] == 0)
+                names = prompt[1]['boundaries']['copy_edit_targets']
+                settings = editor.configure(copy_root, names)
             if prompt[1]['boundaries'].get('temporary_agent') and entry['role'] == 'control':
                 require(native and copy_root is not None)
                 # Never edit existing settings. The whole private copy expires with this turn.
@@ -469,7 +507,7 @@ def execute(project, path, entry, prompt, stop, files=None):
                 cwd,
                 render_prompt(prompt, copy_root, files),
                 log,
-                approval_mode='plan',
+                approval_mode='default' if editing else 'plan',
                 measure_process=True,
                 env={**os.environ, 'SDD_LEAD_CHILD': '1', 'PWD': str(cwd)},
                 timeout_seconds=max(0.001, stop.left()),
@@ -486,13 +524,16 @@ def execute(project, path, entry, prompt, stop, files=None):
                 files=files,
                 diff_file=full or delta,
                 native=native,
+                editor=editing,
             )
             if proposal:
                 evidence['diff_chars'] = len(proposal['diff'])
                 evidence['full_diff_chars'] = len(files[full] if full else proposal['diff'])
                 if full or delta:
                     evidence['diff_attachment'] = 'full' if full else 'delta'
-            if files is not None and not proposals.unchanged(cwd, files, native=native):
+            if editing:
+                editor.capture(copy_root, files, names, settings, evidence)
+            elif files is not None and not proposals.unchanged(cwd, files, native=native):
                 evidence['complete'] = False
                 evidence['errors'].append('Изменение рабочей копии вне протокола предложений.')
     if 'process_interval_ns' in reply:
@@ -529,14 +570,20 @@ def receive(req, state, entry, facts, path=None):
     index, ident, role = entry['node'], entry['id'], entry['role']
     current = state['nodes'][index]
     item = dict(facts, **entry, task=current['task'])
+    updates = item.pop('_updates', None)
+    writing = 'native_edit' in req
     if item.get('session') and (
         item['session'] in req.get('previous', {}).get('sessions', [])
+        or item['session'] in req.get('seed_sessions', [])
         or any(r.get('session') == item['session'] for r in state['receipts'].values())
     ):
         item.update(complete=False, reused=True)
-    if req.get('native') and role == 'control':
-        # The controller's output is data. Only the separate review may accept it.
-        action, body = ('DRAFT' if item['complete'] else None), item['text']
+    if req.get('native') and role in ('control', 'edit'):
+        # Free text never selects paths, authorizes writes or approves work.
+        action = 'BRIEF' if writing and role == 'control' else 'DRAFT'
+        if not item['complete']:
+            action = None
+        body = item['text']
     else:
         action, body = decision(role, item['text']) if item['complete'] else (None, item['text'])
     if entry['cursor'] != len(state['messages']):
@@ -574,13 +621,13 @@ def receive(req, state, entry, facts, path=None):
             item['recovery'] = str(error)
     if action == 'REVISE' and index == 0 and 'proposal' in state:
         item['review_versions'] = dict(state['proposal']['versions'])
-    if role == 'edit' and action:
+    if role == 'edit' and action and not writing:
         try:
             proposals.record(path, req, state, item, action, body)
         except ValueError as error:
             action = None
             item['recovery'] = str(error)
-    if 'proposal' in state and index == 0 and action == 'DRAFT':
+    if 'proposal' in state and not writing and index == 0 and action == 'DRAFT':
         plan = state['proposal']
         if plan['pending'] or not plan['versions']:
             action = None
@@ -614,7 +661,18 @@ def receive(req, state, entry, facts, path=None):
     item.update(action=action, text=body if action else item['text'])
     state['receipts'][str(ident)] = item
     current['history'].append(ident)
-    if role in ('read', 'edit') or action in ('APPROVE', 'ASK', 'BLOCKED'):
+    if writing and role == 'edit' and action == 'DRAFT':
+        require(isinstance(updates, dict))
+        editor.record(path, req, state, item, updates)
+    if writing and item.get('rejected_copy'):
+        state['status'] = 'blocked'
+    elif action == 'BRIEF':
+        current.update(role='edit', planner=ident)
+    elif (role in ('read', 'edit') and not writing) or action in (
+        'APPROVE',
+        'ASK',
+        'BLOCKED',
+    ):
         finish(state, index, item)
     elif action == 'EDIT':
         plan = state['proposal']
@@ -704,7 +762,14 @@ def dispatch(path, req, state):
                 path, req, state, current.get('versions'), editor=current.get('file')
             )
             entry['revision'] = proposal['revision']
-            if current['role'] == 'edit':
+            if 'native_edit' in req and current['role'] in ('edit', 'review'):
+                entry['planner'] = current['planner']
+                planner = verify(path, state['receipts'][str(current['planner'])])
+                if current['role'] == 'edit':
+                    require(
+                        planner['revision'] == entry['revision'] and planner['cursor'] == cursor
+                    )
+            elif current['role'] == 'edit':
                 name = current['file']
                 entry.update(
                     file=name,
@@ -714,17 +779,26 @@ def dispatch(path, req, state):
                 planner = verify(path, state['receipts'][str(current['planner'])])
                 if planner.get('shared'):
                     proposal['shared'] = planner['shared']
-            if index == 0 and current['role'] in ('control', 'review'):
+            if index == 0 and (current['role'] in ('control', 'review') or 'native_edit' in req):
                 proposals.since_review(path, req, state, history, files, proposal)
             if current['role'] == 'review' and index == 0:
                 draft = state['receipts'][str(current['candidate'])]
                 require(draft['revision'] == entry['revision'])
-                name = proposals.attachment(files, 'review', draft['text'])
-                proposal['summary_file'] = name
-                if current.get('fetch') == [draft['id'], 0]:
+                if 'native_edit' in req:
+                    require(draft['planner'] == entry['planner'] and draft['role'] == 'edit')
+                    originals = proposals.originals(path, state)
+                    proposal['originals'] = {
+                        name: proposals.attachment(files, 'original', originals[name])
+                        for name in (change['file'] for change in proposal['changes'])
+                    }
                     entry['summary_in_prompt'] = True
                 else:
-                    entry['summary_file'] = name
+                    name = proposals.attachment(files, 'review', draft['text'])
+                    proposal['summary_file'] = name
+                    if current.get('fetch') == [draft['id'], 0]:
+                        entry['summary_in_prompt'] = True
+                    else:
+                        entry['summary_file'] = name
         fetch = current.get('fetch', [])
         archived = revisions.archive(path, req)[fetch[1] - 1] if fetch[:1] == ['prior'] else None
         prompt = make_prompt(
@@ -739,7 +813,7 @@ def dispatch(path, req, state):
             proposal,
             archived,
         )
-        if 'native_inputs' in req:
+        if 'native_inputs' in req or 'native_edit' in req:
             prompt[1]['saved_answers'] = _native_answers(path, history, files)
         prompts[number] = (prompt, files)
         state['active'].append(entry)

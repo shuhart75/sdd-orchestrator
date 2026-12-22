@@ -14,6 +14,7 @@ TOOLS = (
     'exec',
     'run_shell_command',
     'agent',
+    'edit',
     'write_file',
     'edit_file',
     'replace',

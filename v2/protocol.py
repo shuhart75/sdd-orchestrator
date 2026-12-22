@@ -65,6 +65,7 @@ def observe(
     files=None,
     diff_file=None,
     native=False,
+    editor=False,
 ):
     # Require a real successful root envelope, even if the CLI also emits a
     # fragment ending in a marker. Tool errors never stand in for process health.
@@ -72,7 +73,7 @@ def observe(
     prompt = checked(folder / 'prompt.txt')
     data = parse_events(stream)
     ids, roots = set(), []
-    reads = CopyReads(copy_root, files, native=native) if files is not None else None
+    reads = CopyReads(copy_root, files, native=native, editor=editor) if files is not None else None
     tasks = NativeTasks() if native else None
     malformed = False
     with stream.open('rb') as handle:
@@ -113,7 +114,11 @@ def observe(
         and not malformed
         and len(ids) == 1
     )
-    extra = reads.report(summary_file, diff_file) if reads is not None else {}
+    extra = (
+        reads.report(summary_file, diff_file, denials=data['permission_denials'])
+        if reads is not None
+        else {}
+    )
     text = data['text']
     if tasks is not None:
         # Only the terminal result can become a draft or a review decision.
@@ -253,11 +258,60 @@ subagent_type=Explore и run_in_background=true, если делегирован
 делегирование, shell, exec, Git, MCP, сеть, запись и выход за границы задания.
 После выдачи заданий кратко сообщи о запуске и закончи текущий ход. Клиент сам
 доставит уведомления. Не опрашивай исполнителей. Дождись каждого ответа.
-Запуск ещё не подтверждает получение результата. Проверь источники и расхождения.
+Запуск ещё не подтверждает получение результата. Используй ответы исполнителей.
+Перепроверь ключевые места и расхождения по источникам. Повторяй чтение, когда это нужно для вывода.
 Если агент недоступен, не меняй права. Сам выбери разрешённый способ продолжить.
 Сохрани полезные выводы и явно отметь, какие сведения получить не удалось.
 При доработке используй полученные ответы и замечания, проверь затронутые места.
-Дай итог в свободной форме, без служебных команд. Отдельная сессия проверит его.
+Дай ответ в свободной форме, без служебных команд.
+"""
+EDIT_CONTEXT = """
+В proposal.diff передано полное отличие от рабочей версии, включая унаследованные правки.
+На диске в копии уже находится последняя предложенная редакция. Сверь её с источниками.
+Используй абсолютные пути из read_paths. Пути предыдущих копий устарели.
+В ответе ссылайся на относительные имена и строки. Предложение не применяется к проекту.
+В boundaries.copy_edit_targets перечислены единственные пути для штатного редактора.
+Файлы вне этого списка могут быть частью прежнего предложения, их нельзя менять.
+"""
+EDIT_BRIEF = """
+Передай одному редактору единое поручение по всем связанным изменениям. Укажи цель,
+основания, исключения и места, которые следует оставить без изменений. Проверь,
+что при буквальном исполнении рекомендаций сохранятся условия и открытые вопросы.
+Не составляй блоков замены. При повторной работе уточни оставшиеся замечания с учётом
+фактических изменений, прошлых отказов и ответа пользователя. Не поручай обходить запреты.
+"""
+NATIVE_EDITOR = """Ты единственный редактор временной копии в режиме default.
+Проверь поручение planner.text по цели, критериям и исходным документам. Исправь связанные
+места в одном проходе по заданию. В saved_answers доступны ответы исполнителей для сверки.
+Соблюдай правила проекта и boundaries.restrictions. Разрешены штатное чтение и поиск
+по read_paths, а также встроенный edit только для существующих файлов из
+boundaries.copy_edit_targets в этой копии. Для edit бери точный абсолютный file_path
+из read_paths и задавай old_string и new_string. Сначала прочти файл. После правки
+перечитай результат. При необходимости найди edit через tool_search и вызови через tool_call.
+Не запускай другие сессии. Запрещены write_file, shell, exec, Git, MCP, сеть,
+изменения настроек, создание и удаление файлов, правки проекта и применение патча.
+Если edit отклонён, не повторяй отказанный вызов и не ищи обход. Сохрани уже сделанное,
+сообщи о препятствии и нужном решении. При неполных основаниях сохрани оговорки.
+Дай итоговую сводку для пользователя в свободной форме. Укажи фактические изменения,
+обоснования, исключения, нерешённые замечания и отказы. Поясни, если изменять нечего.
+Патч строится по файлам. Не присылай JSON, блоки замены или служебные команды.
+"""
+CHECK_QUALIFICATIONS = """
+Прочти каждую существенную рекомендацию отдельно, как получивший её исполнитель.
+Найди контрпример, при котором буквальное исполнение нарушит источник. Проверь исключения
+и в других разделах того же документа. Проследи условия от источника через вывод до
+поручения и итоговой формулировки. Если оговорка потерялась, укажи место, условие,
+источник и последствие. При существенной ошибке верни SDD REVISE.
+"""
+CHECK_EDITOR = """
+Проверь именно итоговые файлы в read_paths и весь proposal.diff, включая унаследованное.
+В proposal.originals для каждого изменённого пути указано имя копии исходника в read_paths.
+Сравни результат с исходниками, критериями, поручением planner.text, сводкой candidate.text
+и замечаниями. Сверь заявление редактора с candidate.edit_calls, candidate.outputs,
+отказами и текущей редакцией. Успешное завершение CLI не подтверждает правку.
+При отсутствии изменений проверь обоснование. Если нужные изменения остались только
+в ответе, не одобряй предложение. Когда без решения пользователя продолжать нельзя,
+верни SDD ASK. Не проси повторять отказанный вызов или расширять права.
 """
 DEPENDENCIES = """Проследи ссылки, которые могут изменить вывод. Учти исключения и границы действия
 смежных правил. Различай прямое правило, следствие и открытый вопрос. Условие для одного
@@ -319,9 +373,9 @@ REVIEW_START = """Ты независимый проверяющий. Снача
 CHECK_READS = """Сверь заявления о делегировании с execution и номерами в history. При read_sessions=0
 исполнители чтения не подтверждены. Не засчитывай заголовки и планы за выполненную работу.
 """
-CHECK_NATIVE = """Сверь делегирование с candidate.native.children. Номера относятся к конкретному
+CHECK_NATIVE = """Сверь делегирование с {lead}.native.children. Номера относятся к конкретному
 ответу ведущего. read_sessions считает только внешние сессии, без встроенных агентов.
-В копии candidate.read_returns показывает непустые ответы на чтение файлов ведущим.
+В копии {lead}.read_returns показывает непустые ответы на чтение файлов ведущим.
 Поиск, чтение исполнителями и полноту прочтения по этому полю определить нельзя.
 started означает старт, status означает уведомление клиента. Даже completed не
 доказывает полноту. read_files показывает попытки чтения. Если нет журнала или ответа,
@@ -405,7 +459,7 @@ EDITOR = """
 SINCE_REVIEW = """
 В proposal.since_review указаны файлы, изменённые с прошлой проверки, и её реквизиты.
 При basis=combined_start сравнение идёт с начальной сборкой до общего ревью.
-Для сравнения используй diff_file из этого раздела через proposal.read_paths,
+Для сравнения используй diff_file из этого раздела через {paths},
 если он указан. Учитывай отменённые изменения и связанные места. Полный итоговый патч
 относительно рабочего снимка остаётся в proposal.diff. Пустой список не закрывает замечаний.
 """
@@ -428,8 +482,10 @@ REVISION = """
 поступления. Проверь прежние замечания findings и изменения источников source_changes.
 Изменчивые факты проверь заново. Старый ответ и материалы служат исходными данными.
 В копиях proposal.inherited уже входит в общий патч. Для conflicting_edits старая
-правка показана отдельно. Сверь её с новой рабочей версией и дай задание по каждому
-такому пути. Сохрани пользовательские изменения. Не повторяй уже выполненные работы.
+правка показана отдельно. Сверь её с новой рабочей версией по каждому такому пути.
+Сохрани пользовательские изменения. Не повторяй уже выполненные работы.
+"""
+ARCHIVE = """
 В archive_index перечислены прошлые ответы. Для фрагмента укажи «prior 3 0» без кавычек
 (индекс в архиве и смещение), затем SDD FETCH. Номера разных групп не смешивай.
 """
@@ -508,7 +564,7 @@ def make_prompt(
         if item.get('action') == 'CHECKPOINT':
             compact = True
     packet = {
-        'boundaries': boundaries(req),
+        'boundaries': boundaries(req, role),
         'execution': execution,
         'goal': req['goal'],
         'criteria': req['criteria'],
@@ -523,14 +579,21 @@ def make_prompt(
         'history': list(reversed(context)),
         'advice': req['advice'],
     }
+    writing = 'native_edit' in req
     guide = ''
     if proposal is not None:
         packet['proposal'] = proposal
+    if writing:
+        if role in ('edit', 'review'):
+            packet['planner'] = next(r for r in history if r['id'] == node['planner'])
+        if 'seed_proposal' in req:
+            packet['seed_proposal'] = req['seed_proposal']
+    elif proposal is not None:
         guide = PROPOSAL
         if role != 'preflight':
             guide += DEPENDENCIES
         if 'since_review' in proposal:
-            guide += SINCE_REVIEW
+            guide += SINCE_REVIEW.format(paths='proposal.read_paths')
         if role == 'control' and packet['root']:
             guide += PLANNER
         elif role == 'review' and packet['root']:
@@ -542,7 +605,7 @@ def make_prompt(
         packet['preflight_result'] = {k: preflight[k] for k in ('id', 'text')}
     if role == 'review':
         candidate = next(i for i in history if i['id'] == node['candidate'])
-        if proposal is not None and packet['root']:
+        if proposal is not None and packet['root'] and not writing:
             candidate = dict(candidate, summary_file=proposal['summary_file'])
             if node.get('fetch') != [candidate['id'], 0]:
                 candidate.pop('text')
@@ -552,6 +615,8 @@ def make_prompt(
     if 'previous' in req:
         previous = req['previous']
         guide += REVISION
+        if role == 'review' or (role == 'control' and not writing):
+            guide += ARCHIVE
         if 'combined_from' in req:
             packet['combined_from'] = req['combined_from']
             guide += COMBINATION
@@ -572,6 +637,7 @@ def make_prompt(
     if node.get('fetch') and not (
         role == 'review'
         and proposal is not None
+        and not writing
         and packet['root']
         and node['fetch'] == [node['candidate'], 0]
     ):
@@ -594,7 +660,11 @@ def make_prompt(
         )
     if req.get('native'):
         packet['native'] = True
-        instructions = NATIVE_RULES
+        instructions = NATIVE_EDITOR + EVIDENCE if role == 'edit' else NATIVE_RULES
+        if writing:
+            instructions += EDIT_CONTEXT + guide
+            if 'since_review' in proposal:
+                instructions += SINCE_REVIEW.format(paths='read_paths')
         if role != 'preflight':
             instructions += DEPENDENCIES
         if 'source_updates' in req:
@@ -606,10 +676,17 @@ def make_prompt(
             )
         if role == 'control':
             instructions += NATIVE_CONTROL
-            instructions += (
-                'Поручи исполнителям отметить существенные зависимости и недостающие источники. '
-                'Сопоставь их выводы по связанным вопросам до подготовки общего ответа.\n'
-            )
+            if writing:
+                instructions += EDIT_BRIEF
+                if not req.get('allow_agent'):
+                    instructions += 'В этой группе изучи документы лично, без agent.\n'
+            else:
+                instructions += 'Отдельная сессия независимо проверит твой ответ.\n'
+            if not writing or req.get('allow_agent'):
+                instructions += (
+                    'Поручи исполнителям отметить существенные зависимости и недостающие источники. '
+                    'Сопоставь их выводы по связанным вопросам до подготовки общего ответа.\n'
+                )
             if 'previous' in req:
                 instructions += 'Учти previous_answer, feedback и findings. Сверь факты с текущими источниками.\n'
                 if 'review' in req['previous']:
@@ -617,7 +694,7 @@ def make_prompt(
                     instructions += (
                         'Проверь и оговорки из previous_review. Старое одобрение не переносится.\n'
                     )
-        else:
+        elif role != 'edit':
             instructions += 'Проверяй лично, без agent и делегирования.\n'
             if role == 'review':
                 previous = history[-1]
@@ -631,9 +708,11 @@ def make_prompt(
                     instructions += (
                         'В preliminary сохранено незавершённое ревью. Проверь его независимо.\n'
                     )
-                instructions += (
-                    REVIEW_START + CHECK_DEPENDENCIES + CHECK_NATIVE + REVIEW_END + FETCH
-                )
+                instructions += REVIEW_START + CHECK_DEPENDENCIES + CHECK_QUALIFICATIONS
+                instructions += CHECK_NATIVE.format(lead='planner' if writing else 'candidate')
+                if writing:
+                    instructions += CHECK_EDITOR
+                instructions += REVIEW_END + FETCH
             else:
                 instructions += PREFLIGHT
         return instructions, packet
@@ -641,7 +720,7 @@ def make_prompt(
         RULES
         + {
             'control': CONTROL,
-            'review': REVIEW,
+            'review': REVIEW + (CHECK_QUALIFICATIONS if proposal else ''),
             'read': READ,
             'preflight': PREFLIGHT,
             'edit': EDITOR,
