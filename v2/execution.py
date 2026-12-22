@@ -77,6 +77,10 @@ def execution(req, state, *, details=False):
                 summary['edit_history'].setdefault(r['file'], []).append(
                     {'id': r['id'], 'planner': r['planner'], 'action': r.get('action')}
                 )
+            for name in r.get('outputs', {}):
+                summary['edit_history'].setdefault(name, []).append(
+                    {'id': r['id'], 'planner': r['planner'], 'action': r['action']}
+                )
     if details:
         summary['attempts'] = [
             {
@@ -98,6 +102,14 @@ def execution(req, state, *, details=False):
                     key: r[key]
                     for key in (
                         'revision',
+                        'input_revision',
+                        'input_hashes',
+                        'outputs',
+                        'edit_calls',
+                        'outside_editor_scope',
+                        'editor_settings',
+                        'rejected_copy',
+                        'conflicting_targets',
                         'planner',
                         'file',
                         'input_sha256',
@@ -123,15 +135,36 @@ def execution(req, state, *, details=False):
     return summary
 
 
-def boundaries(req):
+def boundaries(req, role=None):
+    writing = 'native_edit' in req
+    editor = writing and role == 'edit'
+    modes = {'control': 'plan', 'edit': 'default', 'review': 'plan'}
+    if 'preflight' in req:
+        modes['preflight'] = 'plan'
     return {
-        'approval_mode': 'plan',
-        'writes_authorized': False,
+        **(
+            {'approval_modes': modes}
+            if writing and role is None
+            else {'approval_mode': 'default' if editor else 'plan'}
+        ),
+        'writes_authorized': editor,
+        **(
+            {
+                'editor_mode': 'default',
+                'copy_edit_targets': req['native_edit'],
+                'project_writes_authorized': False,
+            }
+            if writing
+            else {}
+        ),
         **(
             {
                 'native': True,
-                'temporary_agent': req.get('allow_agent', False),
-                'references': req.get('native_inputs', {}).get('references', []),
+                'temporary_agent': req.get('allow_agent', False)
+                and (not writing or role in (None, 'control')),
+                'references': req.get('native_inputs', req.get('proposal', {})).get(
+                    'references', []
+                ),
             }
             if req.get('native')
             else {}

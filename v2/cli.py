@@ -125,16 +125,28 @@ def main(args):
         if name in LAUNCH:
             if name in ('run', 'revise'):
                 cmd.add_argument(
+                    '--native-edit',
+                    metavar='FILE',
+                    action='append',
+                    help='Разрешить штатный edit только для этого файла в одноразовой копии. '
+                    'Повторите для каждого файла.',
+                )
+                cmd.add_argument(
                     '--allow-agent',
                     action='store_true',
-                    help='Временно разрешить Agent в копии ведущего --native с --reference.',
+                    help='Временно разрешить Agent в копии ведущего --native или --native-edit.',
                 )
                 cmd.add_argument(
                     '--references-from',
                     metavar='KEY',
-                    help='Для --native взять только список исходных файлов проверенной группы.',
+                    help='Взять только список исходных файлов проверенной группы.',
                 )
             if name == 'run':
+                cmd.add_argument(
+                    '--from-proposal',
+                    metavar='KEY',
+                    help='Взять проверенное предложение целиком за основу нового --native-edit.',
+                )
                 cmd.add_argument(
                     '--native',
                     action='store_true',
@@ -215,7 +227,7 @@ def main(args):
                 action='append',
                 default=[],
                 metavar='FILE',
-                help='Включить файл в копию для чтения. При доработке и ответе только для --native.',
+                help='Включить файл в копию для чтения. При ответе доступно только для --native.',
             )
         if name in LAUNCH or name in ('status', 'watch'):
             cmd.add_argument('--brief', dest='compact', action='store_true')

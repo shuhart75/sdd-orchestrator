@@ -1,4 +1,4 @@
-"""Isolated text proposals. Only the lead selects paths. Workers return literal edits."""
+"""Isolated text proposals. Only the lead selects paths."""
 
 import difflib
 import hashlib
@@ -203,6 +203,17 @@ def attachment(files, label, text):
     return name
 
 
+def batch(path, item):
+    texts = read(checked(path / f'edit-{item["id"]}.json'))
+    require(
+        isinstance(texts, dict)
+        and all(isinstance(text, str) for text in texts.values())
+        and {name: sha(text) for name, text in texts.items()} == item['outputs'],
+        'Изменилась сохранённая редакция файлов.',
+    )
+    return texts
+
+
 def view(path, req, state, versions=None, *, editor=None):
     """Build one immutable revision for the planner, editors or independent reviewer."""
     original = originals(path, state)
@@ -217,12 +228,20 @@ def view(path, req, state, versions=None, *, editor=None):
         carried = read(checked(path / 'carried.json'))
         require({k: sha(v) for k, v in carried.items()} == inherited)
         files.update(carried)
+    batches = {}
     for name, number in sorted(versions.items()):
         item = state['receipts'][str(number)]
-        require(item['file'] == name and item['role'] == 'edit' and item['complete'])
-        text = read(checked(path / f'edit-{number}.json'))
-        require(sha(text) == item['output_sha256'], 'Изменился результат исполнителя.')
-        files[name] = text
+        require(item['role'] == 'edit' and item['complete'])
+        if 'outputs' in item:
+            require(name in req['native_edit'] and name in item['outputs'])
+            if number not in batches:
+                batches[number] = batch(path, item)
+            files[name] = batches[number][name]
+        else:
+            require(item['file'] == name)
+            text = read(checked(path / f'edit-{number}.json'))
+            require(sha(text) == item['output_sha256'], 'Изменился результат исполнителя.')
+            files[name] = text
     for name in sorted(versions.keys() | inherited.keys()):
         text = files[name]
         if text != original[name]:
@@ -237,7 +256,7 @@ def view(path, req, state, versions=None, *, editor=None):
             diffs[name] = difference(name, original[name], text)
     diff = ''.join(diffs.values())
     identity = [plan['base'], versions, sha(diff)]
-    if 'previous' in req:
+    if 'previous' in req or 'native_edit' in req:
         identity.extend([state['binding'], inherited])
     revision = fingerprint(identity)
     proposal = {
@@ -265,7 +284,8 @@ def view(path, req, state, versions=None, *, editor=None):
 def since_review(path, req, state, history, files, proposal):
     """Compare exact snapshots. Never infer closure or transfer an approval."""
     previous = next(
-        (r for r in reversed(history) if r['node'] == 0 and r['action'] == 'REVISE'), None
+        (r for r in reversed(history) if r['node'] == 0 and r['action'] == 'REVISE'),
+        None,
     )
     if previous is not None:
         if 'review_versions' not in previous:  # A receipt from an older engine.
@@ -282,6 +302,9 @@ def since_review(path, req, state, history, files, proposal):
         # what the previous group reviewed. Conflicts have separate evidence.
         before, _ = view(path, req, state, {})
         origin = {k: req['revision_of'][k] for k in ('key', 'review_id', 'revision')}
+    elif 'seed_proposal' in req:
+        before, _ = view(path, req, state, {})
+        origin = {k: req['seed_proposal'][k] for k in ('key', 'review_id', 'revision')}
     elif 'combined_from' in req and 'revision_of' not in req:
         # This initial assembly has never been approved as a whole.
         before, _ = view(path, req, state, {})
