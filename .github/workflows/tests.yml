@@ -13,17 +13,11 @@ concurrency:
 
 jobs:
   mac:
-    name: macOS 27 arm64 (${{ matrix.shard }})
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1, 2, 3, 4]
+    name: macOS 27 arm64
     runs-on: xcode-27
-    timeout-minutes: 15
+    timeout-minutes: 35
     env:
       PYTHONUTF8: '1'
-      SDD_TEST_SHARD: ${{ matrix.shard }}
-      SDD_TEST_SHARDS: ${{ strategy.job-total }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -36,28 +30,5 @@ jobs:
           python -VV
           test "$(sw_vers -productVersion | cut -d. -f1)" = 27
           test "$(python -c 'import platform; print(platform.machine())')" = arm64
-      - name: Test native paths, processes, locks and SDD orchestration
-        working-directory: .
-        shell: bash
-        run: |
-          python - <<'PY'
-          import os
-          import unittest
-
-          def cases(suite):
-              for test in suite:
-                  if isinstance(test, unittest.TestSuite):
-                      yield from cases(test)
-                  else:
-                      yield test
-
-          tests = list(cases(unittest.defaultTestLoader.discover('.')))
-          shard = int(os.environ['SDD_TEST_SHARD'])
-          shards = int(os.environ['SDD_TEST_SHARDS'])
-          selected = tests[shard::shards]
-          print(f'Shard {shard + 1}/{shards}: {len(selected)}/{len(tests)} tests', flush=True)
-          if not selected:
-              raise SystemExit('Empty test shard')
-          result = unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite(selected))
-          raise SystemExit(not result.wasSuccessful())
-          PY
+      - name: Run the full suite in parallel on this Mac
+        run: python -B tools/run_ci_tests.py

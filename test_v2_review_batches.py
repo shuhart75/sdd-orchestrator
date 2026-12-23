@@ -28,7 +28,6 @@ class Batches(unittest.TestCase):
         self.probe = self.mock(tool_guard, 'prepare', side_effect=lambda *args: ['protected'])
         self.skip = {}
         self.commands = []
-        self.mock(engine.time, 'sleep')
 
     def start(self, key='demo', **kw):
         return fixture.NativeEdit.start(self, key, **({'review_batches': True, 'turns': 4} | kw))

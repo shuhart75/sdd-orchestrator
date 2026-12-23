@@ -13,7 +13,15 @@ import operator_questions as oq
 from operator_web import OperatorServer
 
 
-class OperatorWebTests(unittest.TestCase):
+class OperatorWebFixture:
+    """Share server setup with dialogue tests without inheriting the web test cases."""
+
+    @staticmethod
+    def server_for_test(config=None):
+        # HTTPServer resolves the hostname on bind. These tests only use numeric loopback.
+        with patch('socket.getfqdn', return_value='127.0.0.1'):
+            return OperatorServer(config)
+
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -25,7 +33,7 @@ class OperatorWebTests(unittest.TestCase):
         save(self.root/'plan.json', {'tasks': [{'id': 'be', 'title': 'Backend', 'depends_on': []}]})
         save(self.root/'state.json', {'status': 'running', 'tasks': {'be': {'status': 'running'}}})
         save(self.root/'console-status.json', {'observed_at': time.time(), 'operations': []})
-        self.server = OperatorServer(self.root/'config.json')
+        self.server = self.server_for_test(self.root/'config.json')
         self.thread = threading.Thread(target=self.server.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
         self.thread.start()
         self.addCleanup(self.close)
@@ -57,6 +65,8 @@ class OperatorWebTests(unittest.TestCase):
         q = oq.questions(self.root)[0]
         return {'id': key, 'revision': oq.question_revision(q), 'text': 'Отложить', 'explanation': ''}
 
+
+class OperatorWebTests(OperatorWebFixture, unittest.TestCase):
     def test_startup_failure_is_preserved_after_diagnostics_and_scoped_to_run(self):
         failed = {'id': 'resume', 'action': 'resume', 'status': 'failed',
                   'config': str(self.server.config), 'error': 'Existing process requires handoff'}
@@ -183,7 +193,7 @@ class OperatorWebTests(unittest.TestCase):
         self.assertIsNone(oq.response(self.root, payload['id']))
 
     def test_empty_launcher_can_create_work_without_a_saved_run(self):
-        other = OperatorServer()
+        other = self.server_for_test()
         try:
             view = other.view()
             self.assertEqual(view['management']['runs'], [])
@@ -198,7 +208,7 @@ class OperatorWebTests(unittest.TestCase):
         folder.mkdir()
         save(folder/'request.json', {'action': 'new', 'created_at': time.time(), 'config': None})
         save(folder/'state.json', {'status': 'succeeded', 'config': str(self.root/'config.json')})
-        other = OperatorServer()
+        other = self.server_for_test()
         try:
             self.assertIsNone(other.config)
             self.assertEqual(len(other.management()['operations']), 1)
