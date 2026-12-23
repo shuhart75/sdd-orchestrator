@@ -19,6 +19,7 @@ from . import native_edit as editor
 from . import proposals, revisions, sources
 from .execution import execution
 from .native import archive_path
+from .observations import MODEL
 from .protocol import (
     author_requested,
     decision,
@@ -94,6 +95,24 @@ def _limits(jobs, budget, turns, wait_ready):
     )
 
 
+def _models(spec, choices):
+    if choices is None:
+        return
+    require('native_edit' in spec, 'Выбор моделей доступен для --native-edit.')
+    require(isinstance(choices, (list, tuple)) and choices, 'Укажите модель для роли.')
+    selected = {}
+    for pair in choices:
+        require(isinstance(pair, str))
+        role, _, model = pair.partition('=')
+        require(
+            role in ('control', 'edit', 'review', 'preflight')
+            and role not in selected and MODEL.fullmatch(model),
+            'Укажите по одной модели для каждой выбранной роли в формате РОЛЬ=МОДЕЛЬ.',
+        )
+        selected[role] = model
+    spec['role_models'] = selected
+
+
 def start(
     project,
     key,
@@ -103,6 +122,7 @@ def start(
     read_tasks=None,
     native=False,
     native_edit=None,
+    role_model=None,
     from_proposal=None,
     analysis_from=None,
     allow_agent=False,
@@ -242,6 +262,7 @@ def start(
     )
     if analysis_from is not None:
         revisions.select_analysis(req, project, key, analysis_from)
+    _models(req, role_model)
     return _launch(project, path, req, wait_ready, seed=seed)
 
 
@@ -260,6 +281,7 @@ def revise(
     references_from=None,
     native_edit=None,
     analysis_from=None,
+    role_model=None,
 ):
     require(isinstance(source, str), 'Укажите ключ исходной группы.')
     return _follow_up(
@@ -276,6 +298,7 @@ def revise(
         references_from,
         native_edit,
         analysis_from,
+        role_model,
     )
 
 
@@ -301,6 +324,7 @@ def _follow_up(
     references_from=None,
     native_edit=None,
     analysis_from=None,
+    role_model=None,
 ):
     require(not os.environ.get('SDD_LEAD_CHILD'), 'Вложенный запуск запрещён.')
     keys = source if isinstance(source, list) else [source]
@@ -325,6 +349,7 @@ def _follow_up(
     require(type(allow_agent) is bool)
     if native_edit is not None:
         req['native_edit'] = editor.targets(native_edit)
+    _models(req, role_model)
     if analysis_from is not None:
         revisions.select_analysis(req, project, key, analysis_from)
     if allow_agent:
@@ -366,6 +391,10 @@ def _launch(project, path, req, wait_ready, source=None, feedback=None, *, seed=
                     'preflight' in req
                 )
                 require(req['turns'] >= minimum, 'Оставьте ходы на доработку и ревью.')
+            require(
+                'preflight' not in req.get('role_models', {}) or 'preflight' in req,
+                'Модель preflight требует предварительной проверки.',
+            )
             req.update(
                 started=time.time(),
                 advice=hints(app_root(), req['profile'], ['session', 'shell', *req['topics']]),
@@ -485,8 +514,12 @@ class Stop:
     def left(self):
         return max(0, self.deadline - time.monotonic())
 
+    @property
+    def reason(self):
+        return 'cancelled' if self.path.exists() else 'budget' if self.left() <= 0 else None
+
     def is_set(self):
-        return self.left() <= 0 or self.path.exists()
+        return self.reason is not None
 
 
 def execute(project, path, entry, prompt, stop, files=None):
@@ -495,7 +528,8 @@ def execute(project, path, entry, prompt, stop, files=None):
     log = attempts(path, entry['id'])
     with reserve(slots, stop, stop.left()) as acquired:
         if not acquired or stop.is_set():
-            return {'text': '', 'complete': False, 'errors': ['not_started']}
+            return {'text': '', 'complete': False, 'errors': ['not_started'],
+                    'stop_reason': stop.reason or 'not_started'}
         directory = proposals.workspace(path, files) if files is not None else nullcontext(project)
         with directory as cwd:
             copy_root = cwd.resolve() if files is not None else None
@@ -511,8 +545,14 @@ def execute(project, path, entry, prompt, stop, files=None):
                 settings = copy_root / '.gigacode'
                 settings.mkdir(mode=0o700)
                 save(settings / 'settings.json', {'permissions': {'allow': ['Agent']}})
+            cli = [find_cli()]
+            model = entry.get('model_requested')
+            if model:
+                cli.extend(['--model', model])
+            started_at = time.time()
+            started = time.monotonic()
             reply = run_session(
-                [find_cli()],
+                cli,
                 cwd,
                 render_prompt(prompt, copy_root, files),
                 log,
@@ -522,6 +562,7 @@ def execute(project, path, entry, prompt, stop, files=None):
                 timeout_seconds=max(0.001, stop.left()),
                 stop_event=stop,
             )
+            elapsed = time.monotonic() - started
             proposal = prompt[1].get('proposal', {})
             full = proposal.get('full_diff_file')
             delta = proposal.get('since_review', {}).get('diff_file')
@@ -534,7 +575,9 @@ def execute(project, path, entry, prompt, stop, files=None):
                 diff_file=full or delta,
                 native=native,
                 editor=editing,
+                requested_model=model,
             )
+            evidence.update(started_at=started_at, elapsed_s=round(elapsed, 3))
             if proposal:
                 evidence['diff_chars'] = len(proposal['diff'])
                 evidence['full_diff_chars'] = len(files[full] if full else proposal['diff'])
@@ -586,6 +629,12 @@ def receive(req, state, entry, facts, path=None):
     item = dict(facts, **entry, task=current['task'])
     updates = item.pop('_updates', None)
     writing = 'native_edit' in req
+    requested = req.get('role_models', {}).get(role)
+    if requested and (item.get('model_identity') != 'exact' or item.get('model') != requested):
+        reason = 'Клиент не подтвердил выбранную модель для этой роли.'
+        item.update(complete=False, recovery=reason, stop_reason=item.get('stop_reason') or 'model')
+        item.setdefault('errors', []).append(reason)
+        state['status'] = 'blocked'
     if item.get('session') and (
         item['session'] in req.get('previous', {}).get('sessions', [])
         or item['session'] in req.get('seed_sessions', [])
@@ -600,6 +649,8 @@ def receive(req, state, entry, facts, path=None):
         body = item['text']
     else:
         action, body = decision(role, item['text']) if item['complete'] else (None, item['text'])
+        if role == 'review' and item['complete'] and action is None:
+            item['stop_reason'] = 'no_verdict'
     if entry['cursor'] != len(state['messages']):
         action = None
         item['superseded'] = True
@@ -764,6 +815,9 @@ def dispatch(path, req, state):
             'cursor': cursor,
             'target': current['candidate'] if current['role'] == 'review' else None,
         }
+        model = req.get('role_models', {}).get(current['role'])
+        if model:
+            entry['model_requested'] = model
         preflight = None
         if 'preflight_id' in state:
             preflight = verify(path, state['receipts'][str(state['preflight_id'])])
@@ -919,6 +973,8 @@ def worker(project, key, binding, generation):
                         stopping = stop.is_set()
                         if stopping or (state['pause'] and entry['role'] != 'read'):
                             evidence['complete'] = False
+                            if not evidence.get('stop_reason'):
+                                evidence['stop_reason'] = stop.reason if stopping else 'paused'
                         item = receive(req, state, entry, evidence, path)
                         state['started'] |= bool(item.get('session'))
                         if stopping and not futures:

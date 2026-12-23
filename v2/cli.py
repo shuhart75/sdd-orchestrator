@@ -8,6 +8,7 @@ import tempfile
 import time
 from pathlib import Path
 
+from . import model_notes
 from .engine import combine, revise, send, start, worker
 from .handoff import brief, handoff, note, page
 from .store import folder, inbox, load, snapshot, verify
@@ -105,6 +106,14 @@ def main(args):
     )
     commands = parser.add_subparsers(dest='action', required=True)
     commands.add_parser('inbox')
+    models = commands.add_parser('models', help='Наблюдения по выбранным моделям в этом проекте.')
+    models.add_argument('--role', required=True, choices=('control', 'review', 'edit', 'read', 'preflight'))
+    models.add_argument('--model', dest='models', action='append', required=True)
+    models.add_argument('--limit', type=int, default=5)
+    annotation = commands.add_parser('model-note', help='Локальная заметка о модели в этой попытке.')
+    annotation.add_argument('key')
+    annotation.add_argument('id', type=int)
+    annotation.add_argument('text')
     for name in (
         *LAUNCH,
         'status',
@@ -124,6 +133,13 @@ def main(args):
         cmd.add_argument('key')
         if name in LAUNCH:
             if name in ('run', 'revise'):
+                cmd.add_argument(
+                    '--role-model',
+                    metavar='ROLE=MODEL',
+                    action='append',
+                    help='Выбрать модель для control, edit, review или preflight при '
+                    '--native-edit. Повторите для другой роли.',
+                )
                 cmd.add_argument(
                     '--native-edit',
                     metavar='FILE',
@@ -247,6 +263,10 @@ def main(args):
     project = Path.cwd().resolve()
     if action == 'inbox':
         return output(inbox(project))
+    if action == 'models':
+        return output(model_notes.history(project, **values))
+    if action == 'model-note':
+        return output(model_notes.add(project, **values))
     key = values.pop('key')
     if action == '_worker':
         return worker(project, key, **values)

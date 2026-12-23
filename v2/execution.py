@@ -37,6 +37,21 @@ def execution(req, state, *, details=False):
         'usable_reads': sum(r['complete'] and not r.get('superseded') for r in reads),
         'timed_reads': sum('live_ns' in r for r in reads),
         'observed_read_peak': _observed_peak(reads),
+        # Include successes, even when this attempt has no incidents. Old
+        # receipts only have aggregate calls, never infer their outcomes.
+        'tool_activity': [
+            {
+                'id': r['id'],
+                'role': r['role'],
+                **({'outcomes': r['tool_outcomes']} if 'tool_outcomes' in r else
+                   {'calls_only': r.get('tools')}),
+                **({'gaps': r['tool_gaps']} if r.get('tool_gaps') else {}),
+                **({'nested_events': r['nested_tool_events']} if r.get('nested_tool_events') else {}),
+            }
+            for r in receipts
+            if r.get('tools') or r.get('tool_outcomes') or r.get('tool_gaps')
+            or r.get('nested_tool_events')
+        ],
         'incidents': [
             {
                 'id': r['id'],
@@ -101,6 +116,23 @@ def execution(req, state, *, details=False):
                 **{
                     key: r[key]
                     for key in (
+                        'model_requested',
+                        'model',
+                        'model_identity',
+                        'client_version',
+                        'permission_mode',
+                        'usage',
+                        'started_at',
+                        'elapsed_s',
+                        'tool_events',
+                        'tool_gaps',
+                        'nested_tool_events',
+                        'exit_code',
+                        'terminal',
+                        'cancelled',
+                        'timed_out',
+                        'idle_timeout',
+                        'stop_reason',
                         'revision',
                         'input_revision',
                         'input_hashes',

@@ -255,6 +255,8 @@ def describe(path, req, state, *, report=False, after=None):
         proposals.describe(path, req, state, info, report)
         status = info['status']
     if report:
+        if 'role_models' in req:
+            info['role_models'] = req['role_models']
         if 'native_base' in state:
             req = sources.context(req, state)
             sources.inputs(path, state, verify_history=True)
