@@ -383,6 +383,7 @@ def since_review(path, req, state, history, files, proposal, *, report=False):
             proposal['since_review']['diff_file'] = attachment(files, 'delta', delta)
         elif proposal['status'] in ('ready', 'no_changes'):
             proposal['since_review']['diff'] = delta
+    return before
 
 
 def _approval(origin):

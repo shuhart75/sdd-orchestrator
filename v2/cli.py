@@ -107,7 +107,8 @@ def main(args):
     commands = parser.add_subparsers(dest='action', required=True)
     commands.add_parser('inbox')
     models = commands.add_parser('models', help='Наблюдения по выбранным моделям в этом проекте.')
-    models.add_argument('--role', required=True, choices=('control', 'review', 'edit', 'read', 'preflight'))
+    models.add_argument('--role', required=True,
+                        choices=('control', 'review', 'inspect', 'edit', 'read', 'preflight'))
     models.add_argument('--model', dest='models', action='append', required=True)
     models.add_argument('--limit', type=int, default=5)
     annotation = commands.add_parser('model-note', help='Локальная заметка о модели в этой попытке.')
@@ -134,6 +135,12 @@ def main(args):
         if name in LAUNCH:
             if name in ('run', 'revise'):
                 cmd.add_argument(
+                    '--review-batches',
+                    action='store_true',
+                    help='Проверить изменения по частям перед общим ревью. '
+                    'Требует --native-edit и включает --guarded-tools.',
+                )
+                cmd.add_argument(
                     '--guarded-tools',
                     action='store_true',
                     help='Проверить ограничения процессов и файлов до каждого запуска '
@@ -144,7 +151,7 @@ def main(args):
                     metavar='ROLE=MODEL',
                     action='append',
                     help='Выбрать модель для control, edit, review или preflight при '
-                    '--native-edit. Повторите для другой роли.',
+                    '--native-edit. Для inspect нужен --review-batches. Повторите для другой роли.',
                 )
                 cmd.add_argument(
                     '--native-edit',

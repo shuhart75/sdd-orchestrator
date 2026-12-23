@@ -107,6 +107,7 @@ def handoff(project, key):
         saved = _note(path, state)
     info = brief(describe(path, req, state, report=True))
     info['execution'].pop('attempts')
+    info.get('batch_review', {}).pop('plan', None)
     info.pop('preflight_result', None)
     if 'proposal' in info:
         info['proposal'].pop('diff', None)
@@ -127,7 +128,7 @@ def handoff(project, key):
     info['goal_truncated'] = len(info['goal']) > 800
     info['goal'] = info['goal'][:800]
     info['pending_nodes'] = sum(node['final'] is None for node in state['nodes'][1:])
-    if root['role'] == 'review' and not info['review_passed']:
+    if root['role'] in ('inspect', 'review') and not info['review_passed']:
         info['candidate_id'] = root['candidate']
     reads = (r for r in reversed(receipts.values()) if r['role'] == 'read')
     info['recent_reads'] = [

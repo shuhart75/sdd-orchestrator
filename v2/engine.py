@@ -18,6 +18,7 @@ from transport import run_session
 
 from . import native_edit as editor
 from . import proposals, revisions, sources, tool_guard
+from . import review_batches as batches
 from .execution import execution
 from .native import archive_path
 from .observations import MODEL
@@ -96,9 +97,11 @@ def _limits(jobs, budget, turns, wait_ready):
     )
 
 
-def _edit_options(spec, choices, guarded):
-    require(type(guarded) is bool)
-    if guarded:
+def _edit_options(spec, choices, guarded, review_batches):
+    require(type(guarded) is bool and type(review_batches) is bool)
+    if review_batches:
+        spec.update(review_batches=True, batch_bytes=batches.INLINE_BYTES)
+    if guarded or review_batches:
         require(
             'native_edit' in spec and not spec.get('allow_agent'),
             'Для --guarded-tools укажите --native-edit без --allow-agent.',
@@ -113,7 +116,7 @@ def _edit_options(spec, choices, guarded):
         require(isinstance(pair, str))
         role, _, model = pair.partition('=')
         require(
-            role in ('control', 'edit', 'review', 'preflight')
+            (role in ('control', 'edit', 'review', 'preflight') or role == 'inspect' and review_batches)
             and role not in selected and MODEL.fullmatch(model),
             'Укажите по одной модели для каждой выбранной роли в формате РОЛЬ=МОДЕЛЬ.',
         )
@@ -132,6 +135,7 @@ def start(
     native_edit=None,
     role_model=None,
     guarded_tools=False,
+    review_batches=False,
     from_proposal=None,
     analysis_from=None,
     allow_agent=False,
@@ -271,7 +275,7 @@ def start(
     )
     if analysis_from is not None:
         revisions.select_analysis(req, project, key, analysis_from)
-    _edit_options(req, role_model, guarded_tools)
+    _edit_options(req, role_model, guarded_tools, review_batches)
     return _launch(project, path, req, wait_ready, seed=seed)
 
 
@@ -292,6 +296,7 @@ def revise(
     analysis_from=None,
     role_model=None,
     guarded_tools=False,
+    review_batches=False,
 ):
     require(isinstance(source, str), 'Укажите ключ исходной группы.')
     return _follow_up(
@@ -310,6 +315,7 @@ def revise(
         analysis_from,
         role_model,
         guarded_tools,
+        review_batches,
     )
 
 
@@ -337,6 +343,7 @@ def _follow_up(
     analysis_from=None,
     role_model=None,
     guarded_tools=False,
+    review_batches=False,
 ):
     require(not os.environ.get('SDD_LEAD_CHILD'), 'Вложенный запуск запрещён.')
     keys = source if isinstance(source, list) else [source]
@@ -365,7 +372,7 @@ def _follow_up(
         revisions.select_analysis(req, project, key, analysis_from)
     if allow_agent:
         req['allow_agent'] = True
-    _edit_options(req, role_model, guarded_tools)
+    _edit_options(req, role_model, guarded_tools, review_batches)
     if references or references_from is not None:
         extra, origin = revisions.reference_list(project, key, references, references_from)
         req['extra_references'] = extra
@@ -403,6 +410,12 @@ def _launch(project, path, req, wait_ready, source=None, feedback=None, *, seed=
                     'preflight' in req
                 )
                 require(req['turns'] >= minimum, 'Оставьте ходы на доработку и ревью.')
+            if req.get('review_batches'):
+                minimum = 4 + int('preflight' in req)
+                require(
+                    min(req['turns'], req['budget']) >= minimum,
+                    f'Для проверки по частям нужно хотя бы {minimum} ходов и столько же секунд.',
+                )
             require(
                 'preflight' not in req.get('role_models', {}) or 'preflight' in req,
                 'Модель preflight требует предварительной проверки.',
@@ -578,6 +591,10 @@ def execute(project, path, entry, prompt, stop, files=None):
             model = entry.get('model_requested')
             if model:
                 cli.extend(['--model', model])
+            timeout = stop.left() - entry.get('reserve_s', 0)
+            if 'reserve_s' in entry and timeout <= 0:
+                return {'text': '', 'complete': False, 'errors': ['not_started'],
+                        'stop_reason': 'budget', 'tool_guard': 'passed'}
             started_at = time.time()
             started = time.monotonic()
             reply = run_session(
@@ -588,7 +605,7 @@ def execute(project, path, entry, prompt, stop, files=None):
                 approval_mode='default' if editing else 'plan',
                 measure_process=True,
                 env=env,
-                timeout_seconds=max(0.001, stop.left()),
+                timeout_seconds=max(0.001, timeout),
                 stop_event=stop,
             )
             elapsed = time.monotonic() - started
@@ -692,6 +709,10 @@ def receive(req, state, entry, facts, path=None):
     if entry['cursor'] != len(state['messages']):
         action = None
         item['superseded'] = True
+    if action in ('INSPECTED', 'APPROVE') and batches.missing_files(item):
+        item.update(missing_files=batches.missing_files(item), stop_reason='undelivered',
+                    recovery='Не подтверждена доставка обязательных материалов этой проверки.')
+        action = None
     current.pop('fetch', None)
     if entry.get('summary_in_prompt'):
         item['summary_delivery'] = 'prompt'
@@ -769,8 +790,34 @@ def receive(req, state, entry, facts, path=None):
     if writing and role == 'edit' and action == 'DRAFT':
         require(isinstance(updates, dict))
         editor.record(path, req, state, item, updates)
+        if req.get('review_batches'):
+            item['review_plan'] = batches.rebuild(path, req, state)
     if writing and item.get('rejected_copy'):
         state['status'] = 'blocked'
+    elif req.get('review_batches') and not item.get('superseded') and (
+        item.get('stop_reason') == 'budget' or item.get('timed_out')
+    ):
+        batches.stop(state, item, 'budget_exhausted')
+    elif (req.get('review_batches') and role not in ('inspect', 'review')
+          and item.get('stop_reason') == 'context-limit' and not item.get('superseded')):
+        # Only read-only checks have a smaller retry. Never replay an editor on this signal.
+        batches.stop(state, item, 'context-limit')
+    elif req.get('review_batches') and role in ('inspect', 'review') and action is None:
+        # A failed read-only call never invalidates the writer or completed portions.
+        if item.get('superseded'):
+            current['role'] = 'control'
+        elif not state['pause']:
+            reason = item.get('stop_reason')
+            if state['status'] == 'blocked':
+                batches.stop(state, item, reason or 'blocked')
+            elif reason == 'context-limit' and 'retry_of' not in entry and not item.get('reused'):
+                item['recovery'] = 'Один повтор этой проверки с меньшим запросом в новой сессии.'
+            elif (role == 'inspect' or reason in ('context-limit', 'undelivered')
+                  or item.get('reused') or 'retry_of' in entry and not item['complete']):
+                batches.stop(state, item, reason or 'incomplete_inspection')
+    elif action == 'INSPECTED':
+        if batches.all_inspected(state):
+            current['role'] = 'review'
     elif action == 'BRIEF':
         current.update(role='edit', planner=ident)
     elif (role in ('read', 'edit') and not writing) or action in (
@@ -793,7 +840,7 @@ def receive(req, state, entry, facts, path=None):
             current['role'] = 'control'
             enqueue(state['nodes'], index, req.get('read_tasks', []), 'read')
     elif action == 'DRAFT':
-        current.update(candidate=ident, role='review')
+        current.update(candidate=ident, role='inspect' if req.get('review_batches') else 'review')
     elif action in ('READ', 'DELEGATE'):
         enqueue(state['nodes'], index, tasks, 'read' if action == 'READ' else 'control')
     elif req.get('native') and role == 'review' and action is None:
@@ -843,16 +890,18 @@ def dispatch(path, req, state):
             current['role'] = 'control'
             current.pop('fetch', None)
         history = [verify(path, state['receipts'][str(i)]) for i in current['history']]
-        state['count'] += 1
-        number = state['count']
+        number = state['count'] + 1
         entry = {
             'node': index,
             'generation': state['generation'],
             'id': number,
             'role': current['role'],
             'cursor': cursor,
-            'target': current['candidate'] if current['role'] == 'review' else None,
+            'target': current['candidate'] if current['role'] in ('review', 'inspect') else None,
         }
+        if req.get('review_batches') and not batches.schedule(req, state, entry, remaining(req)):
+            break
+        state['count'] = number
         model = req.get('role_models', {}).get(current['role'])
         if model:
             entry['model_requested'] = model
@@ -890,11 +939,13 @@ def dispatch(path, req, state):
                 if planner.get('shared'):
                     proposal['shared'] = planner['shared']
             if index == 0 and (current['role'] in ('control', 'review') or 'native_edit' in req):
-                proposals.since_review(path, req, state, history, files, proposal)
-            if 'analysis' in req and current['role'] != 'preflight':
+                previous = proposals.since_review(path, req, state, history, files, proposal)
+                if req.get('review_batches'):
+                    batches.attach(path, req, state, entry, previous, files, proposal)
+            if 'analysis' in req and current['role'] not in ('preflight', 'inspect'):
                 for field in ('answer', 'review'):
                     text = req['analysis'][field]
-                    if current['role'] == 'review':
+                    if current['role'] == 'review' or req.get('review_batches'):
                         proposal['analysis'][field + '_file'] = proposals.attachment(
                             files, 'analysis-' + field, text
                         )
@@ -905,11 +956,12 @@ def dispatch(path, req, state):
                 require(draft['revision'] == entry['revision'])
                 if 'native_edit' in req:
                     require(draft['planner'] == entry['planner'] and draft['role'] == 'edit')
-                    originals = proposals.originals(path, state)
-                    proposal['originals'] = {
-                        name: proposals.attachment(files, 'original', originals[name])
-                        for name in (change['file'] for change in proposal['changes'])
-                    }
+                    if 'originals' not in proposal:
+                        originals = proposals.originals(path, state)
+                        proposal['originals'] = {
+                            name: proposals.attachment(files, 'original', originals[name])
+                            for name in (change['file'] for change in proposal['changes'])
+                        }
                     brief = proposals.attachment(files, 'brief', planner['text'])
                     proposal['brief_file'] = brief
                     if author_requested(current):
@@ -935,8 +987,11 @@ def dispatch(path, req, state):
             preflight,
             proposal,
             archived,
+            retry='retry_of' in entry,
         )
-        if 'native_inputs' in req or 'native_edit' in req:
+        if req.get('review_batches'):
+            prompt = batches.compact(req, entry, files, prompt)
+        elif 'native_inputs' in req or 'native_edit' in req:
             prompt[1]['saved_answers'] = _native_answers(path, history, files)
         prompts[number] = (prompt, files)
         state['active'].append(entry)
@@ -982,11 +1037,18 @@ def worker(project, key, binding, generation):
                             if state['pause']
                             else 'turns_exhausted'
                         )
+                        if req.get('review_batches') and state['status'] in (
+                            'budget_exhausted', 'turns_exhausted'
+                        ):
+                            batches.stop(state, state['nodes'][0], state['status'])
                         checkpoint(path, state, state['status'])
                         return
                     prompts = {}
                     if state['status'] == 'running' and not stopping and not state['pause']:
                         prompts = dispatch(path, req, state)
+                    if not prompts and not futures and state['status'] != 'running':
+                        checkpoint(path, state, state['status'])
+                        return
                     require(prompts or futures)
                     batch = [e for e in state['active'] if e['id'] in prompts]
                     if batch:

@@ -55,7 +55,7 @@ def add(project, key, *, id, text):
 def history(project, *, role, models, limit=5):
     """Display recent observations for an explicit candidate list, without ranking."""
     require(not os.environ.get('SDD_LEAD_CHILD'), 'Недоступно из дочерней сессии.')
-    require(role in ('control', 'review', 'edit', 'read', 'preflight'))
+    require(role in ('control', 'review', 'inspect', 'edit', 'read', 'preflight'))
     require(
         isinstance(models, list) and 1 <= len(models) <= 50
         and all(isinstance(m, str) and MODEL.fullmatch(m) for m in models)

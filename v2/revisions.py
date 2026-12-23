@@ -84,7 +84,7 @@ def _combined_spec(req, parents, origins):
 def _verified(parent, project, key, combined):
     """Check the saved draft, review, receipts and files before they enter the union."""
     old, state = load(parent)
-    candidate, review = approved(state)
+    candidate, review = approved(state, path=parent, req=old)
     require(old['key'] == key and old['project'] == str(project))
     for item in state['receipts'].values():
         verify(parent, item)
