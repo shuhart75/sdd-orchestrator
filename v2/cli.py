@@ -134,6 +134,12 @@ def main(args):
         if name in LAUNCH:
             if name in ('run', 'revise'):
                 cmd.add_argument(
+                    '--guarded-tools',
+                    action='store_true',
+                    help='Проверить ограничения процессов и файлов до каждого запуска '
+                    'в --native-edit на macOS. Делегирование отключено.',
+                )
+                cmd.add_argument(
                     '--role-model',
                     metavar='ROLE=MODEL',
                     action='append',

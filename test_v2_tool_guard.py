@@ -1,0 +1,159 @@
+"""Guarded copy sessions never fall back to an unguarded client."""
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import test_v2_native_edit as fixture
+from v2 import engine, mcp, native_edit, tool_guard
+
+
+class GuardedEdit(unittest.TestCase):
+    mock = fixture.NativeEdit.mock
+    start = fixture.NativeEdit.start
+    run_group = fixture.NativeEdit.run_group
+    setUp = fixture.NativeEdit.setUp
+    tearDown = fixture.NativeEdit.tearDown
+
+    def session(self, executable, cwd, prompt, path, **kwargs):
+        self.assertEqual('protected-cli', executable[0])
+        self.assertEqual(cwd.parent, Path(kwargs['env']['TMPDIR']).parent)
+        return fixture.NativeEdit.session(self, executable, cwd, prompt, path, **kwargs)
+
+    def test_client_never_starts_without_enforcement(self):
+        with patch.object(tool_guard, 'prepare', side_effect=ValueError('probe failed')):
+            self.start(guarded_tools=True, turns=8)
+            out = self.run_group()
+        self.assertEqual([], self.calls)
+        self.assertEqual('blocked', out['status'])
+        attempt, = out['execution']['attempts']
+        self.assertEqual('unavailable', attempt['tool_guard'])
+        self.assertEqual('guard', attempt['stop_reason'])
+        self.assertNotIn('diff', out['proposal'])
+
+    def test_per_session_probe_only_editor_gets_paths(self):
+        with patch.object(tool_guard, 'prepare', side_effect=lambda *args: ['protected-cli']) as probe:
+            self.start(guarded_tools=True, native_edit=[fixture.A])
+            out = self.run_group('plan', ('draft', {fixture.A: 'new'}), fixture.OK)
+        self.assertTrue(out['review_passed'])
+        self.assertTrue(out['boundaries']['guarded_tools'])
+        self.assertEqual([[], [fixture.A], []], [args.args[2] for args in probe.call_args_list])
+        for args, rules in zip(probe.call_args_list, self.rules):
+            self.assertFalse(args.args[5].exists())
+            self.assertIn('run_shell_command', rules['permissions']['deny'])
+            self.assertIn('exec', rules['tools']['exclude'])
+        self.assertEqual([[], [f'Edit(./{fixture.A})'], []],
+                         [r['permissions']['allow'] for r in self.rules])
+        self.assertEqual(['passed'] * 3, [r['tool_guard'] for r in out['execution']['attempts']])
+
+    def test_out_of_scope_review_cannot_release_a_patch(self):
+        with patch.object(tool_guard, 'prepare', return_value=['protected-cli']):
+            self.start(guarded_tools=True)
+            out = self.run_group('plan', ('draft', {fixture.A: 'new'}), (fixture.OK, {}, 'outside'))
+        self.assertEqual('blocked', out['status'])
+        self.assertFalse(out['review_passed'])
+        self.assertNotIn('diff', out['proposal'])
+        self.assertEqual('rejected', out['execution']['attempts'][-1]['tool_guard'])
+
+    def test_incompatible_options(self):
+        with self.assertRaises(ValueError):
+            self.start(guarded_tools=True, allow_agent=True)
+        with self.assertRaises(ValueError):
+            engine.start(self.project, 'read', goal='g', criteria=['c'], guarded_tools=True)
+        with self.assertRaises(ValueError):
+            mcp.call(self.project, 'v2_run', {'guarded_tools': True})
+        self.launch.assert_not_called()
+
+
+class Isolation(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name).resolve()
+        self.project = path / 'project'
+        self.store = path / 'run'
+        self.root = self.store / 'private copy'
+        self.scratch = self.store / 'cache'
+        self.log = self.store / 'turn-1'
+        for folder in (self.project, self.store, self.root, self.scratch, self.log):
+            folder.mkdir()
+        (self.project / 'source').write_text('not selected')
+        (self.store / 'request.json').write_text('{}')
+        (self.root / 'doc.md').write_text('old')
+        (self.root / 'ref.md').write_text('source')
+        native_edit.configure(self.root, ['doc.md'], guarded=True)
+
+    def prepare(self, names):
+        return tool_guard.prepare(sys.executable, self.root, names, self.project,
+                                  self.log, self.scratch, 10)
+
+    def test_no_shell_wrapper_or_unavailable_backend(self):
+        script = self.scratch / 'wrapper'
+        script.write_text('#!/bin/sh\nexit 0')
+        with self.assertRaises(ValueError):
+            tool_guard._executable(script)
+        with patch.object(tool_guard, 'SANDBOX', self.scratch / 'absent'):
+            with self.assertRaises(ValueError):
+                self.prepare([])
+
+    def test_reject_false_probe_and_path_substitution(self):
+        with patch.object(tool_guard.sys, 'platform', 'darwin'), \
+                patch.object(tool_guard, 'SANDBOX', Path(sys.executable)), \
+                patch.object(tool_guard, '_executable', return_value=[sys.executable]), \
+                patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, b'')) as probe:
+            with self.assertRaises(ValueError):
+                self.prepare(['../request.json'])
+            probe.assert_not_called()
+            with self.assertRaises(ValueError):
+                self.prepare(['doc.md'])
+            probe.assert_called_once()
+            self.assertNotIn('old', probe.call_args.args[0])
+            self.assertEqual(subprocess.DEVNULL, probe.call_args.kwargs['stdin'])
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'Seatbelt on the pilot Mac')
+    def test_real_mac_shell_read_and_edit_boundaries(self):
+        program = """
+import os, subprocess, sys
+from pathlib import Path
+def denied(action):
+    try:
+        action()
+    except PermissionError:
+        return
+    raise SystemExit('unexpected grant')
+denied(lambda: subprocess.run(['/bin/sh', '-c', 'exit 0']))
+denied(lambda: Path(sys.argv[1]).read_bytes())
+denied(lambda: Path('ref.md').write_text('bad'))
+denied(lambda: Path('.gigacode/settings.json').write_text('bad'))
+assert Path('ref.md').read_text() == 'source'
+if sys.argv[2] == 'editor':
+    Path('doc.md').write_text('edited')
+else:
+    denied(lambda: Path('doc.md').write_text('bad'))
+print('verified')
+"""
+        for names in ([], ['doc.md']):
+            # Only a synthetic fixture may expose diagnostic stderr in CI.
+            run = subprocess.run
+            def checked_probe(*args, **kwargs):
+                result = run(*args, **kwargs)
+                self.assertEqual(0, result.returncode, result.stderr.decode(errors='replace'))
+                return result
+
+            with patch.object(subprocess, 'run', side_effect=checked_probe):
+                cmd = self.prepare(names)
+            with (self.log / 'stdout.jsonl').open('wb') as stream:
+                result = subprocess.run(
+                    [*cmd, '-I', '-B', '-S', '-c', program, str(self.project / 'source'),
+                     'editor' if names else 'reader'],
+                    cwd=self.root, stdout=stream, stderr=subprocess.PIPE, timeout=10,
+                )
+            self.assertEqual(0, result.returncode, result.stderr.decode())
+            self.assertEqual('verified', (self.log / 'stdout.jsonl').read_text().strip())
+            self.assertEqual('edited' if names else 'old', (self.root / 'doc.md').read_text())
+        self.assertEqual('source', (self.root / 'ref.md').read_text())
+        self.assertTrue(json.loads((self.root / '.gigacode/settings.json').read_text()))
