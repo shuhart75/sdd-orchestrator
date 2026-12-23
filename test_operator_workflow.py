@@ -68,6 +68,59 @@ class MailboxTests(unittest.TestCase):
         save(self.root/'plan.json', {'tasks': []})
         save(self.root/'state.json', {'status': 'running', 'tasks': {}})
 
+    def test_journal_reports_recorded_candidates_and_fresh_operation_separately(self):
+        from operator_journal import development
+        import time
+        now = time.time()
+        root = self.root/'runs'/'journal'
+        save(root/'config.json', {'execution_models': ['one']})
+        save(root/'state.json', {'status': 'running', 'tasks': {'feature': {'status': 'running'}}})
+        save(root/'plan.json', {'tasks': [{'id': 'feature', 'depends_on': []}]})
+        save(root/'progress'/'one.json', {'task': 'feature', 'model': 'one', 'stage': 'checks',
+                                        'status': 'running', 'attempt': 2,
+                                        'metrics_events': [{'at': now, 'attempt': 1, 'stage': 'execute', 'ok': False}]})
+        save(root/'console-status.json', {'observed_at': now, 'operations': [
+            {'task_id': 'feature', 'title': 'Проверяем результат', 'model': 'one', 'activity': {}},
+            {'task_id': 'integration', 'title': 'Не этот шаг'}]})
+        journal = development(root, 'feature', True)
+        self.assertEqual(journal['variants'][0]['events'][0]['attempt'], 1)
+        self.assertEqual([op['title'] for op in journal['operations']], ['Проверяем результат'])
+        self.assertEqual(development(root, 'feature', False)['operations'], [])
+        self.assertEqual(development(root, 'stage:integration', True)['operations'][0]['title'], 'Не этот шаг')
+
+    def test_candidate_question_is_visible_and_notified_only_when_task_waits(self):
+        import operator_questions as mailbox
+        from run_status import snapshot
+        root = self.root/'runs'/'comparison'
+        save(root/'config.json', {'requirements_sha256': 'pinned'})
+        save(root/'plan.json', {'tasks': [{'id': 'stand', 'depends_on': []}]})
+        record = {'status': 'running'}
+        state = {'status': 'running', 'tasks': {'stand': record}}
+        save(root/'state.json', state)
+        with patch('desktop_notifications.notify_question') as notify:
+            key = mailbox.request(root, 'stand', 'input', 'Which fixture?', model='candidate-A')
+            notify.assert_not_called()
+            self.assertEqual(snapshot(root, state)['questions'], [])
+            self.assertEqual([q['id'] for q in mailbox.questions(root)], [key])
+            question = mailbox.questions(root)[0]
+            with self.assertRaisesRegex(ValueError, 'пока не требует ответа'):
+                mailbox.answer(root, key, 'Fixture A', expected_revision=mailbox.question_revision(question))
+
+            record.update(status='waiting-user', question_ids=[key])
+            save(root/'state.json', state)
+            mailbox.notify_actionable(root, state, [key])
+            notify.assert_called_once_with(root, key)
+            self.assertEqual([q['id'] for q in snapshot(root, state)['questions']], [key])
+
+            record.update(status='done', error='Previous integration error')
+            save(root/'state.json', state)
+            mailbox.resolve_task(root, 'stand')
+            self.assertEqual(snapshot(root, state)['questions'], [])
+            self.assertTrue(mailbox.questions(root)[0]['resolved'])
+            task, = snapshot(root, state)['tasks']
+            self.assertIsNone(task['error'])
+            self.assertEqual(task['resolved_errors'][0]['message'], 'Previous integration error')
+
     def test_concurrent_models_share_question_and_second_terminal_avoids_run_lock(self):
         with FileLock(self.root/'run.lock'):
             with ThreadPoolExecutor(max_workers=2) as pool:
@@ -297,7 +350,7 @@ class SchedulerQuestionTests(unittest.TestCase):
         self.assertFalse(summary['ready'])
 
 
-class ManagedServicesTests(unittest.TestCase):
+class ManagedServicesFixture:
     setUp = fixtures.ControllerE2E.setUp
     task = fixtures.ControllerE2E.task
 
@@ -320,30 +373,8 @@ class ManagedServicesTests(unittest.TestCase):
             'ports': read(self.runner.services.folder / identity / 'service.json')['spec']['ports']}
             for identity, proc in self.runner.services.active.items()]}
 
-    def test_web_scope_helper_does_not_hide_service_listener(self):
-        from web_process_scope import Scope, ENV
-        scope = Scope(self.root / 'web-scopes')
-        self.addCleanup(scope.close)
-        self.addCleanup(self.runner.services.close)
-        spec = self.spec()
-        value = self.prepared(spec)
-        self.runner.env[ENV] = str(scope.folder)
-        self.runner.cfg['service_startup_timeout'] = 15
-        try:
-            started = self.runner.services.ensure(value['identity'], self.runner.stop)
-        except RuntimeError as exc:
-            # Only synthetic test-server output, never arbitrary user service logs.
-            # TemporaryDirectory cleanup would otherwise destroy the root cause.
-            failed = read(self.runner.services.folder/value['identity']/'service.json')
-            log = Path(failed['log'])
-            tail = log.read_bytes()[-8192:].decode('utf-8', errors='replace') if log.is_file() else '(missing)'
-            scope_errors = {name: read(scope.folder/name) for name in ('error.json', 'guardian.json')
-                            if (scope.folder/name).is_file()}
-            self.fail(str(exc) + '\nSynthetic server launch output:\n' + tail
-                      + '\nScope diagnostics: ' + json.dumps(scope_errors))
-        self.assertEqual(started['status'], 'ready')
-        self.assertTrue(started['listener_identities'])
 
+class ManagedServicesTests(ManagedServicesFixture, unittest.TestCase):
     def test_top_level_artifact_link_is_frozen_without_changing_source(self):
         source = self.runner.main
         (source/'backend/output').mkdir()
@@ -463,45 +494,6 @@ class ManagedServicesTests(unittest.TestCase):
             self.runner.services.ensure(replacement['identity'], self.runner.stop)
             self.assertTrue(ms.port_open(spec['ports'][0]))
             self.assertEqual((Path(value['workspace'])/'backend/value.txt').read_text(), '0')
-
-    def test_completed_assignment_can_reopen_and_stop_a_saved_stand(self):
-        import threading
-        import time
-        from operator_worker import perform
-        from operator_project import reachable
-        spec = self.spec()
-        runner = self.runner
-        value = self.prepared(spec)
-        self.addCleanup(runner.services.close)
-        with patch('managed_services.inspect_services', side_effect=self.owned_inventory):
-            runner.services.ensure(value['identity'], runner.stop)
-            runner.services.release('preview')
-            runner.state.update(status='complete', tasks={'be': {
-                'status': 'done', 'requested_services': [value['identity']]}})
-            runner.persist()
-            save(runner.root/'readiness.json', {'required_complete': True})
-            folder = self.root/'preview-op'
-            save(folder/'request.json', {'action': 'preview', 'config': str(self.config),
-                                         'config_sha256': digest(self.config)})
-            outcomes = []
-            with patch('operator_worker.Runner', return_value=runner):
-                thread = threading.Thread(target=lambda: outcomes.append(perform(folder)))
-                thread.start()
-                try:
-                    deadline = time.monotonic() + 12
-                    status = folder/'state.json'
-                    while thread.is_alive() and time.monotonic() < deadline:
-                        if status.is_file() and read(status).get('phase') == 'preview-ready':
-                            break
-                        time.sleep(.025)
-                    self.assertEqual(read(status).get('phase'), 'preview-ready', read(status))
-                    self.assertTrue(reachable(spec['health']['url']))
-                    self.assertEqual(read(runner.root/'state.json')['status'], 'complete')
-                finally:
-                    runner.stop.set()
-                    thread.join(15)
-            self.assertEqual(outcomes, [0])
-            self.assertFalse(ms.port_open(spec['ports'][0]))
 
     def test_health_cannot_reach_external_host_or_undeclared_port(self):
         spec = self.spec()
