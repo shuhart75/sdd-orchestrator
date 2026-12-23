@@ -14,6 +14,7 @@ from controller import read, save
 from managed_reads import checked
 from workspace import _forbidden
 
+from . import rule_review
 from .protocol import fingerprint, require
 
 
@@ -27,6 +28,34 @@ def compare_hashes(before, current):
         'removed': sorted(before.keys() - current.keys()),
         'changed': sorted(k for k in current.keys() & before.keys() if current[k] != before[k]),
     }
+
+
+def basis(req, state):
+    """Compare assumptions without importing another group's instructions or messages."""
+    fields = {k: req.get(k) for k in ('goal', 'criteria', 'review', 'restrictions', 'facts', 'preflight')}
+    fields['messages'] = req.get('prior_messages', []) + state['messages']
+    fields['feedback'] = req.get('previous', {}).get('feedback', [])
+    return {k: fingerprint(v) for k, v in fields.items()}
+
+
+def _recheck(req, state, proposal):
+    current = basis(req, state)
+    changes = []
+    for kind, old in req.get('evidence_basis', {}).items():
+        changed = [k for k, value in current.items() if old.get(k) != value]
+        if kind == 'analysis':
+            delta = proposal['analysis']['source_changes']
+            if delta is None or any(delta.values()):
+                changed.append('sources' if delta is not None else 'unknown_sources')
+        elif req[kind].get('changed_sources'):
+            changed.append('sources')
+        if changed:
+            changes.append({'kind': kind, 'key': req[kind]['key'], 'fields': changed})
+    if state['messages']:
+        changes.append({'kind': 'clarifications', 'cursor': len(state['messages'])})
+    if changes:
+        # The graph of semantic dependencies is not known to Python.
+        proposal['recheck'] = {'scope': 'all', 'reasons': changes}
 
 
 def selection(targets, references):
@@ -333,6 +362,8 @@ def view(path, req, state, versions=None, *, editor=None):
                 if prior['hashes'] is not None
                 else None
             )
+        if rule_review.tracks_findings(req):
+            _recheck(req, state, proposal)
     if editor is not None:
         # The revision and patch digest always cover the entire series, including
         # edits carried from a previous group. Narrow only the inline text.
@@ -493,15 +524,24 @@ def describe(path, req, state, info, report):
     files, summary = view(path, req, state)
     diff = summary.pop('diff')
     summary['status'] = 'unreviewed'
+    if info['status'] == 'reviewed' or rule_review.tracks_findings(req):
+        try:
+            live = collect(Path(req['project']), req['proposal'])
+        except (ValueError, OSError):
+            live = None
+        fresh = live is not None and fingerprint(live) == plan['base']
+        summary['sources_current'] = fresh
+        if not fresh and rule_review.tracks_findings(req):
+            original = originals(path, state)
+            changes = compare_hashes(original, live) if live is not None else None
+            summary.setdefault('recheck', {'scope': 'all', 'reasons': []})['reasons'].append(
+                {'kind': 'working_files', 'changes': changes}
+            )
     if info['status'] == 'reviewed':
         node = state['nodes'][0]
         for number in (node['candidate'], node['final']):
             item = state['receipts'][str(number)]
             require(item['revision'] == summary['revision'] and not plan['pending'])
-        try:
-            fresh = fingerprint(collect(Path(req['project']), req['proposal'])) == plan['base']
-        except (ValueError, OSError):
-            fresh = False
         if not fresh:
             info.update(status='stale', phase='attention', review_passed=False)
             summary['status'] = 'stale'
@@ -509,7 +549,6 @@ def describe(path, req, state, info, report):
             summary['status'] = 'ready' if diff else 'no_changes'
             if report and diff:
                 summary['diff'] = diff
-        summary['sources_current'] = fresh
     if report:
         history = [state['receipts'][str(i)] for i in state['nodes'][0]['history']]
         since_review(path, req, state, history, files, summary, report=True)

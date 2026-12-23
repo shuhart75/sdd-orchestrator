@@ -2,10 +2,14 @@
 
 from .protocol import require
 
-SCHEMA = 2
+SCHEMA = 3
 
 
 def enabled(req):
+    return req.get('schema') in (2, SCHEMA)
+
+
+def tracks_findings(req):
     return req.get('schema') == SCHEMA
 
 
@@ -78,12 +82,34 @@ def checks(done):
     return [row for _, r in sorted(done.items()) for row in r['rule_checks']]
 
 
-def resolve(plan, done, body, action):
+def _recheck(decision, refs, text, addresses, index, plan):
+    require(refs[0] in addresses, 'Нужен один адрес прежнего замечания.')
+    address = addresses[refs[0]]
+    path = address['path']
+    fragments = {r['id'] for r in plan['fragments'] if r['path'] == path}
+    related = {key for key, row in index.items()
+               if path is None or fragments.intersection(row['fragments'])}
+    ids, sources = _links(refs[1:], related or {'NONE'}, plan)
+    if decision == 'FIXED':
+        require(address['changed'], 'Файл по адресу ' + refs[0] + ' не изменился после возврата.')
+    linked = {f for key in ids if key in index for f in index[key]['fragments']}
+    return {'address': refs[0], 'decision': decision, 'checks': ids if related else [],
+            'locations': [r for r in plan['fragments'] if r['id'] in linked],
+            'sources': sources, 'text': text}
+
+
+def resolve(plan, done, body, action, addresses=None):
     """Every recorded conclusion needs a disposition, including editorial claims."""
     index = {row['id']: row for row in checks(done)}
     pending = set(index)
-    rows = []
-    for decision, refs, text in _blocks(body, ('KEEP', 'FIX')):
+    rows, rechecks = [], []
+    remaining = dict(addresses or {})
+    kinds = ('KEEP', 'FIX') + (('FIXED', 'OPEN', 'DISMISS') if remaining else ())
+    for decision, refs, text in _blocks(body, kinds):
+        if decision not in ('KEEP', 'FIX'):
+            rechecks.append(_recheck(decision, refs, text, remaining, index, plan))
+            del remaining[refs[0]]
+            continue
         ids, sources = _links(refs, index, plan)
         require(pending.issuperset(ids), 'Повторное решение по одному выводу.')
         if decision == 'KEEP' and any(index[k]['kind'] == 'ISSUE' for k in ids):
@@ -93,6 +119,14 @@ def resolve(plan, done, body, action):
         rows.append({'decision': decision, 'checks': ids, 'fragments': fragments,
                      'sources': sources, 'text': text})
     require(not pending, 'Нет решения по ' + ', '.join(sorted(pending)))
-    require((action == 'REVISE') == any(r['decision'] == 'FIX' for r in rows),
+    require(not remaining, 'Нет повторной проверки ' + ', '.join(remaining))
+    fixes = [row for row in rows if row['decision'] == 'FIX']
+    unresolved = [row for row in rechecks if row['decision'] == 'OPEN']
+    for row in unresolved:
+        if row['checks']:
+            fix = next((r for r in fixes if set(row['checks']) <= set(r['checks'])), None)
+            require(fix, 'Для открытого замечания нужно единое решение FIX по его выводам.')
+            fix.setdefault('continues', []).append(row['address'])
+    require((action == 'REVISE') == bool(fixes or unresolved),
             'Итоговое решение расходится с перечнем необходимых исправлений.')
-    return rows
+    return rows, rechecks

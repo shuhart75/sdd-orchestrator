@@ -364,6 +364,35 @@ KEEP и объясни, какое условие источника снима�
 и разбери ошибку в его решении. При любом FIX заверши ответ строкой SDD REVISE.
 Для SDD APPROVE все выводы должны получить KEEP. При пропусках не одобряй.
 """
+RETURNED = """
+В proposal.returned или proposal.findings_file переданы прежние возвраты. Для файла
+используй read_file по read_paths. У каждого замечания есть номер D, у каждого адреса
+полный код address. Координаты относятся к редакции возврата. Сопоставь их с текущим
+текстом по смыслу, включая переносы и отмены. Проверь связанные правила, исключения
+и новые изменения. Не считай исчезновение строки из патча подтверждением исправления.
+"""
+RETURN_TO_EDITOR = """
+Разбери все адреса вместе. Сохрани уже верные изменения. Для каждого адреса укажи
+в ответе фактическое состояние, основание и что осталось сделать. При нехватке факта
+назови точный вопрос. Не придумывай обязательное правило вместо допустимой оговорки.
+"""
+RECHECK = """
+Прочти proposal.findings_file после собственной проверки. Прочти через read_file также
+каждый путь из proposal.recheck_files, если список есть. Эти места исчезли из обеих разниц.
+Помимо KEEP или FIX для каждого текущего R дай отдельное решение по КАЖДОМУ прежнему
+адресу, даже если его уже проверяли. Формат строки с последующим обоснованием
+SDD FIXED D4.1.F1 R7.1 S2
+SDD OPEN D4.1.F2 R7.2 S2
+SDD DISMISS D4.2.F3 NONE TASK
+Укажи один полный address, текущий R по тому же файлу и основание S либо TASK.
+Если для файла больше нет R, поставь NONE вместо R. Объясни со ссылкой на текущий
+текст, что стало с условием и его последствиями. FIXED допустим при changed=true
+и проверенном исправлении. Если замечание неприменимо, обоснуй DISMISS отдельно.
+При оставшейся ошибке укажи OPEN и заверши ответ SDD REVISE. Для R из OPEN также
+нужен FIX. Отдельные новые дефекты оформляй отдельными FIX. При отсутствии обязательного
+свидетельства задай конкретный вопрос через SDD ASK. Допустимую неопределённость
+сверь со связанными документами. Сама по себе она не требует возврата.
+"""
 BATCH_FINAL = """
 Проверь всю редакцию целиком. Прочти полный патч из proposal.full_diff_file и разницу
 из proposal.since_review.diff_file, если они есть. Сверь изменения с перечнем и источниками.
@@ -665,6 +694,7 @@ def _review_material(item, label, proposal, node):
             'input_hashes',
             'outputs',
             'edit_calls',
+            'file_check',
             'conflicting_targets',
             'editor_settings',
             'native',
@@ -721,7 +751,11 @@ def make_prompt(
     context = []
     compact = bool(pilot)
     for item in reversed(history):
-        if (compact or role == 'review') and item.get('action') not in ('REVISE', 'ASK'):
+        hidden_return = role == 'review' and proposal and 'findings_file' in proposal
+        if (compact or role == 'review') and (
+            item.get('action') not in ('REVISE', 'ASK')
+            or hidden_return and item.get('action') == 'REVISE'
+        ):
             # The model chose to summarize this material. Keep an index for
             # FETCH; permissions, goal, messages and the review target stay intact.
             context.append(
@@ -739,6 +773,8 @@ def make_prompt(
                     'length': len(item['text']),
                     'archived': True,
                     'complete': item['complete'],
+                    **({'file_check': item['file_check'], 'recovery': item.get('recovery')}
+                       if item.get('stop_reason') == 'interrupted_edit' else {}),
                     'incident': bool(
                         item.get('errors') or item.get('denials') or item.get('pending')
                     ),
@@ -865,6 +901,14 @@ def make_prompt(
         instructions = NATIVE_EDITOR + EVIDENCE if role == 'edit' else NATIVE_RULES
         if writing:
             instructions += (BATCH_CONTEXT if pilot else EDIT_CONTEXT) + guide
+            if 'recheck' in proposal:
+                instructions += (
+                    'В proposal.recheck перечислены изменения условий или источников. '
+                    'Перепроверь все выводы по текущим материалам, включая связи между ними. '
+                    'Старые ответы служат свидетельствами. Нужно новое решение.\n'
+                )
+            if 'returned' in proposal or 'findings_file' in proposal:
+                instructions += RETURNED + (RECHECK if role == 'review' else RETURN_TO_EDITOR)
             if 'since_review' in proposal and not pilot:
                 instructions += SINCE_REVIEW.format(paths='read_paths')
             if 'analysis' in proposal and role != 'preflight':

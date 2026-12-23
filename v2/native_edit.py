@@ -98,7 +98,7 @@ def _inventory(root, files):
     require(not names, 'В копии отсутствует исходный файл.')
 
 
-def capture(root, files, names, settings, facts):
+def capture(root, files, names, settings, facts, *, reconcile=False):
     """Read each postimage once, inside the lifetime of this session only."""
     prefs = _settings(root, *settings)
     facts['editor_settings'] = prefs
@@ -123,17 +123,74 @@ def capture(root, files, names, settings, facts):
             if after == before:
                 continue
             require(name in names, 'Редактор изменил источник или служебный файл.')
-            require(
-                name in observed,
-                'Для изменённого файла нет подтверждённого вызова edit.',
-            )
             updates[name] = after
+        if reconcile:
+            facts['file_check'] = {
+                'changed': sorted(updates),
+                'unchanged': sorted(set(names) - updates.keys()),
+                'unconfirmed': sorted(updates.keys() - observed),
+            }
+            require(all(c['result'] not in ('ambiguous', 'pending') for c in facts['edit_calls']),
+                    'Не подтверждён результат вызова edit. Копия проверена и отклонена.')
+        require(updates.keys() <= observed, 'Для изменённого файла нет подтверждённого вызова edit.')
         # Private in-memory transfer to the owner. Never put raw documents into a receipt.
         facts['_updates'] = updates
     except (ValueError, OSError) as exc:
         reason = str(exc) if isinstance(exc, ValueError) else 'Ошибка чтения копии редактора.'
         facts['errors'].append(reason)
         facts.update(complete=False, rejected_copy=True, recovery=reason)
+
+
+def reconcile(path, req, state, entry):
+    """An interrupted editor owned only an expiring copy. Never replay its command."""
+    _, proposal = proposals.view(path, req, state)
+    require(proposal['revision'] == entry['revision']
+            and proposals.originals(path, state) == proposals.collect(Path(req['project']), req['proposal']),
+            'После прерывания изменились исходники или сохранённая редакция. Нужна сверка.')
+    require(not checked(path / f'edit-{entry["id"]}.json').exists(),
+            'Есть результат записи без квитанции. Повтор остановлен до сверки.')
+    root = state['nodes'][0]
+    state['receipts'][str(entry['id'])] = dict(
+        entry, complete=False, action=None, task=root['task'], text='',
+        stop_reason='interrupted_edit', file_check={'saved_revision': entry['revision']},
+        recovery='Сохранённая редакция сверена. Изменения временной копии не подтверждены.',
+    )
+    root['history'].append(entry['id'])
+    root['role'] = 'control'
+
+
+def verified_effect(item, names, updates):
+    """A claimed edit needs both an observed tool result and the reread of the copy."""
+    observed = {c['file'] for c in item.get('edit_calls', ()) if c['result'] == 'returned'}
+    return (isinstance(updates, dict) and updates.keys() <= observed <= set(names)
+            and not item.get('rejected_copy') and item.get('file_check') == {
+                'changed': sorted(updates), 'unchanged': sorted(set(names) - updates.keys()),
+                'unconfirmed': [],
+            })
+
+
+def verify_history(path, req, state):
+    """Reconcile saved postimages before allowing a verdict to travel with the patch."""
+    versions = {}
+    initial, _ = proposals.view(path, req, state, versions)
+    hashes = {name: proposals.sha(initial[name]) for name in req['proposal']['targets']}
+    for number in state['nodes'][0]['history']:
+        item = state['receipts'][str(number)]
+        if item['action'] == 'REVISE':
+            require(item.get('review_versions') == versions)
+        if item['action'] != 'DRAFT':
+            continue
+        outputs = item.get('outputs')
+        require(verified_effect(item, req['native_edit'], outputs)
+                and item.get('input_hashes') == {n: hashes[n] for n in outputs}
+                and all(hashes[n] != value for n, value in outputs.items()),
+                'Не подтверждено изменение сохранённых файлов.')
+        if outputs:
+            proposals.batch(path, item)
+        versions.update(dict.fromkeys(outputs, number))
+        hashes.update(outputs)
+        require(hashes == item['review_plan']['target_hashes'])
+    require(versions == state['proposal']['versions'])
 
 
 def record(path, req, state, item, updates):
