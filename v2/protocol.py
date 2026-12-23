@@ -13,6 +13,7 @@ from transport import _text, parse_events
 from .copy_reads import CopyReads
 from .execution import boundaries
 from .native import capture
+from .observations import Observations
 
 
 def require(value, message='Нарушена целостность материалов.'):
@@ -66,6 +67,7 @@ def observe(
     diff_file=None,
     native=False,
     editor=False,
+    requested_model=None,
 ):
     # Require a real successful root envelope, even if the CLI also emits a
     # fragment ending in a marker. Tool errors never stand in for process health.
@@ -75,6 +77,7 @@ def observe(
     ids, roots = set(), []
     reads = CopyReads(copy_root, files, native=native, editor=editor) if files is not None else None
     tasks = NativeTasks() if native else None
+    observations = Observations()
     malformed = False
     with stream.open('rb') as handle:
         for line in handle:
@@ -88,7 +91,8 @@ def observe(
             except ValueError:
                 malformed = True
                 continue
-            if obj.get('parent_tool_use_id') is None:
+            observations.event(obj)
+            if obj.get('parent_tool_use_id') is None and not obj.get('parent_call_id'):
                 if tasks is not None:
                     tasks.observe(obj)
                 if reads is not None:
@@ -129,6 +133,7 @@ def observe(
         extra['native'] = capture(tasks, folder, copy_root, files)
     return {
         **extra,
+        **observations.report(data['permission_denials'], requested_model),
         'stream': digest(stream),
         'prompt': digest(prompt),
         'prompt_bytes': prompt.stat().st_size,
@@ -138,6 +143,8 @@ def observe(
         'terminal': terminal,
         'timed_out': reply['timed_out'],
         'cancelled': reply['cancelled'],
+        'idle_timeout': reply.get('idle_timeout', False),
+        'stop_reason': _stop_reason(reply, data, terminal, pending, malformed),
         'calls': len(data['tool_calls']),
         'tools': dict(Counter(data['resolved_tool_calls'].values())),
         'results': len(data['tool_results']),
@@ -146,6 +153,24 @@ def observe(
         'denials': data['permission_denials'],
         'complete': bool(terminal and clean_exit and text.strip() and not pending),
     }
+
+
+def _stop_reason(reply, data, terminal, pending, malformed):
+    if reply['cancelled']:
+        return 'budget' if reply.get('cancellation_reason') == 'budget' else 'cancelled'
+    if reply.get('idle_timeout'):
+        return 'idle'
+    if reply['timed_out']:
+        return 'timeout'
+    if data.get('provider_failure'):
+        return data['provider_failure']
+    if reply['returncode'] != 0:
+        return 'client_error'
+    if malformed or not terminal:
+        return 'incomplete'
+    if pending:
+        return 'pending'
+    return None
 
 
 def legacy(project, key, label):
@@ -224,6 +249,8 @@ EVIDENCE = """\
 бесполезные действия. Используй проверяемые результаты предыдущих ходов. Уточняй изменчивые факты.
 Ответы со сбоями проверяй по источникам. Не принимай прежние заключения на веру.
 execution отражает фактически полученные ответы группы v2 на начало хода.
+Сверяй ограничения с execution.tool_activity по попыткам. returned означает ответ
+инструмента, эффект проверяй отдельно. Пробелы наблюдения не доказывают отсутствия вызова.
 """
 RULES = (
     SCOPE
@@ -622,7 +649,8 @@ def make_prompt(
         chunk = {
             k: v
             for k, v in item.items()
-            if k not in ('session', 'prompt', 'stream', 'shared', 'review_versions')
+            if k not in ('session', 'prompt', 'stream', 'shared', 'review_versions',
+                         'tool_events', 'tool_outcomes')
         }
         text = chunk.pop('text', '')
         cap = 12000 if len(context) < 3 or item.get('action') in ('REVISE', 'ASK') else 1000
