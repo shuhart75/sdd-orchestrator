@@ -8,7 +8,7 @@ from pathlib import Path, PurePosixPath
 from controller import save
 from managed_reads import checked
 
-from . import proposals
+from . import proposals, tool_guard
 from .protocol import require
 
 PREFS = '.gigacode/settings.json'
@@ -27,10 +27,10 @@ def targets(names):
     return selected
 
 
-def configure(root, names):
-    rules = ['Edit(./' + name + ')' for name in targets(names)]
+def configure(root, names, *, guarded=False):
+    rules = ['Edit(./' + name + ')' for name in targets(names)] if names else []
     (root / '.gigacode').mkdir(mode=0o700)
-    settings = {'permissions': {'allow': rules}}
+    settings = tool_guard.settings(rules) if guarded else {'permissions': {'allow': rules}}
     save(root / PREFS, settings)
     return settings, (root / PREFS).read_bytes()
 
@@ -56,6 +56,8 @@ def _settings(root, expected, original):
         return 'invalid'
     if data == expected:
         return 'reformatted'
+    if 'deny' in expected['permissions']:
+        return 'permissions_changed'
     # Reordering exact allow rules or adding a schema version changes no grant.
     permissions = data.get('permissions') if isinstance(data, dict) else None
     if not isinstance(permissions, dict) or permissions.keys() != {'allow'}:

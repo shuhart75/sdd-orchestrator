@@ -3,6 +3,7 @@
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import nullcontext
@@ -16,7 +17,7 @@ from read_advice import NAME, hints, profile_key
 from transport import run_session
 
 from . import native_edit as editor
-from . import proposals, revisions, sources
+from . import proposals, revisions, sources, tool_guard
 from .execution import execution
 from .native import archive_path
 from .observations import MODEL
@@ -95,7 +96,14 @@ def _limits(jobs, budget, turns, wait_ready):
     )
 
 
-def _models(spec, choices):
+def _edit_options(spec, choices, guarded):
+    require(type(guarded) is bool)
+    if guarded:
+        require(
+            'native_edit' in spec and not spec.get('allow_agent'),
+            'Для --guarded-tools укажите --native-edit без --allow-agent.',
+        )
+        spec['guarded_tools'] = True
     if choices is None:
         return
     require('native_edit' in spec, 'Выбор моделей доступен для --native-edit.')
@@ -123,6 +131,7 @@ def start(
     native=False,
     native_edit=None,
     role_model=None,
+    guarded_tools=False,
     from_proposal=None,
     analysis_from=None,
     allow_agent=False,
@@ -262,7 +271,7 @@ def start(
     )
     if analysis_from is not None:
         revisions.select_analysis(req, project, key, analysis_from)
-    _models(req, role_model)
+    _edit_options(req, role_model, guarded_tools)
     return _launch(project, path, req, wait_ready, seed=seed)
 
 
@@ -282,6 +291,7 @@ def revise(
     native_edit=None,
     analysis_from=None,
     role_model=None,
+    guarded_tools=False,
 ):
     require(isinstance(source, str), 'Укажите ключ исходной группы.')
     return _follow_up(
@@ -299,6 +309,7 @@ def revise(
         native_edit,
         analysis_from,
         role_model,
+        guarded_tools,
     )
 
 
@@ -325,6 +336,7 @@ def _follow_up(
     native_edit=None,
     analysis_from=None,
     role_model=None,
+    guarded_tools=False,
 ):
     require(not os.environ.get('SDD_LEAD_CHILD'), 'Вложенный запуск запрещён.')
     keys = source if isinstance(source, list) else [source]
@@ -349,11 +361,11 @@ def _follow_up(
     require(type(allow_agent) is bool)
     if native_edit is not None:
         req['native_edit'] = editor.targets(native_edit)
-    _models(req, role_model)
     if analysis_from is not None:
         revisions.select_analysis(req, project, key, analysis_from)
     if allow_agent:
         req['allow_agent'] = True
+    _edit_options(req, role_model, guarded_tools)
     if references or references_from is not None:
         extra, origin = revisions.reference_list(project, key, references, references_from)
         req['extra_references'] = extra
@@ -531,14 +543,16 @@ def execute(project, path, entry, prompt, stop, files=None):
             return {'text': '', 'complete': False, 'errors': ['not_started'],
                     'stop_reason': stop.reason or 'not_started'}
         directory = proposals.workspace(path, files) if files is not None else nullcontext(project)
-        with directory as cwd:
+        guarded = entry.get('guarded_tools', False)
+        scratch_dir = tempfile.TemporaryDirectory(dir=path) if guarded else nullcontext()
+        with directory as cwd, scratch_dir as scratch:
             copy_root = cwd.resolve() if files is not None else None
             native = bool(prompt[1].get('native'))
             editing = native and entry['role'] == 'edit'
-            if editing:
-                require(copy_root is not None and entry['node'] == 0)
-                names = prompt[1]['boundaries']['copy_edit_targets']
-                settings = editor.configure(copy_root, names)
+            if editing or guarded:
+                require(native and copy_root is not None and entry['node'] == 0)
+                names = prompt[1]['boundaries']['copy_edit_targets'] if editing else []
+                settings = editor.configure(copy_root, names, guarded=guarded)
             if prompt[1]['boundaries'].get('temporary_agent') and entry['role'] == 'control':
                 require(native and copy_root is not None)
                 # Never edit existing settings. The whole private copy expires with this turn.
@@ -546,6 +560,21 @@ def execute(project, path, entry, prompt, stop, files=None):
                 settings.mkdir(mode=0o700)
                 save(settings / 'settings.json', {'permissions': {'allow': ['Agent']}})
             cli = [find_cli()]
+            env = {**os.environ, 'SDD_LEAD_CHILD': '1', 'PWD': str(cwd)}
+            if guarded:
+                env['TMPDIR'] = scratch
+                try:
+                    cli = tool_guard.prepare(cli[0], copy_root, names, project, log,
+                                             Path(scratch), stop.left())
+                except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                    error = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+                    return {
+                        'text': '', 'complete': False, 'errors': [error],
+                        'tool_guard': 'unavailable', 'stop_reason': 'guard',
+                    }
+                if stop.is_set():
+                    return {'text': '', 'complete': False, 'errors': ['not_started'],
+                            'stop_reason': stop.reason, 'tool_guard': 'passed'}
             model = entry.get('model_requested')
             if model:
                 cli.extend(['--model', model])
@@ -558,7 +587,7 @@ def execute(project, path, entry, prompt, stop, files=None):
                 log,
                 approval_mode='default' if editing else 'plan',
                 measure_process=True,
-                env={**os.environ, 'SDD_LEAD_CHILD': '1', 'PWD': str(cwd)},
+                env=env,
                 timeout_seconds=max(0.001, stop.left()),
                 stop_event=stop,
             )
@@ -578,6 +607,11 @@ def execute(project, path, entry, prompt, stop, files=None):
                 requested_model=model,
             )
             evidence.update(started_at=started_at, elapsed_s=round(elapsed, 3))
+            if guarded:
+                issue = tool_guard.violation(evidence, editing)
+                evidence['tool_guard'] = 'rejected' if issue else 'passed'
+                if issue:
+                    evidence['errors'].append(issue)
             if proposal:
                 evidence['diff_chars'] = len(proposal['diff'])
                 evidence['full_diff_chars'] = len(files[full] if full else proposal['diff'])
@@ -630,7 +664,11 @@ def receive(req, state, entry, facts, path=None):
     updates = item.pop('_updates', None)
     writing = 'native_edit' in req
     requested = req.get('role_models', {}).get(role)
-    if requested and (item.get('model_identity') != 'exact' or item.get('model') != requested):
+    if req.get('guarded_tools') and item.get('tool_guard') != 'passed':
+        item.update(complete=False, stop_reason=item.get('stop_reason') or 'guard',
+                    recovery='Не подтверждены ограничения инструментов. Сверьте отчёт.')
+        state['status'] = 'blocked'
+    elif requested and (item.get('model_identity') != 'exact' or item.get('model') != requested):
         reason = 'Клиент не подтвердил выбранную модель для этой роли.'
         item.update(complete=False, recovery=reason, stop_reason=item.get('stop_reason') or 'model')
         item.setdefault('errors', []).append(reason)
@@ -818,6 +856,8 @@ def dispatch(path, req, state):
         model = req.get('role_models', {}).get(current['role'])
         if model:
             entry['model_requested'] = model
+        if req.get('guarded_tools'):
+            entry['guarded_tools'] = True
         preflight = None
         if 'preflight_id' in state:
             preflight = verify(path, state['receipts'][str(state['preflight_id'])])

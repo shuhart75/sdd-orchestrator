@@ -176,7 +176,9 @@ def specs(tool, key, text):
 
 
 def call(project, name, args):
-    if any(k in args for k in ('native_edit', 'from_proposal', 'analysis_from', 'role_model')):
+    if any(k in args for k in (
+        'native_edit', 'from_proposal', 'analysis_from', 'role_model', 'guarded_tools',
+    )):
         raise ValueError('Штатное редактирование доступно только из CLI.')
     if name == 'v2_inbox':
         return inbox(project)
