@@ -4,7 +4,7 @@ import difflib
 import json
 from itertools import zip_longest
 
-from . import proposals, rule_review
+from . import findings, native_edit, proposals, rule_review
 from .protocol import require
 
 # A limit on inline excerpts, not on files, the full patch or model output.
@@ -91,12 +91,17 @@ def _inventory(path, req, state, previous, files, proposal):
     if rule_review.enabled(req):
         # Index only the frozen project files. Exclude every temporary attachment.
         plan['source_ids'] = {f'S{i}': name for i, name in enumerate(sorted(original), 1)}
+    if rule_review.tracks_findings(req):
+        plan['target_hashes'] = {n: proposals.sha(files[n]) for n in req['proposal']['targets']}
     return plan, excerpts, original
 
 
-def rebuild(path, req, state):
-    files, proposal = proposals.view(path, req, state)
+def rebuild(path, req, state, returned=None):
+    versions = returned['review_versions'] if returned else None
+    files, proposal = proposals.view(path, req, state, versions)
     history = [state['receipts'][str(i)] for i in state['nodes'][0]['history']]
+    if returned:
+        history = [item for item in history if item['id'] <= returned['target']]
     previous = proposals.since_review(path, req, state, history, files, proposal)
     plan, _, _ = _inventory(path, req, state, previous, files, proposal)
     return plan
@@ -160,7 +165,7 @@ def all_inspected(state):
     return not pending(draft, completed(state, draft))
 
 
-def record(state, item, action, body):
+def record(req, state, item, action, body):
     """Validate the model's links before accepting a completion or a verdict."""
     draft = _draft(state)
     plan = draft['review_plan']
@@ -171,12 +176,27 @@ def record(state, item, action, body):
     else:
         done = completed(state, draft)
         require(not pending(draft, done) and item['inspections'] == [r['id'] for r in done.values()])
-        item['resolutions'] = rule_review.resolve(plan, done, body, action)
+        tracking = rule_review.tracks_findings(req)
+        cards = findings.project(req, state) if tracking else []
+        findings.verify_delivery(item, cards)
+        rows, rechecks = rule_review.resolve(plan, done, body, action, findings.addresses(cards))
+        item['resolutions'] = rows
+        if tracking:
+            item['rechecks'] = rechecks
 
 
 def validate(path, req, state, review):
-    draft = _draft(state)
-    plan = rebuild(path, req, state)
+    if rule_review.tracks_findings(req):
+        native_edit.verify_history(path, req, state)
+        for prior in state['receipts'].values():
+            if prior['action'] == 'REVISE':
+                _validate_verdict(path, req, state, prior, returned=True)
+    _validate_verdict(path, req, state, review, returned=False)
+
+
+def _validate_verdict(path, req, state, review, *, returned):
+    draft = state['receipts'][str(review['target'])] if returned else _draft(state)
+    plan = rebuild(path, req, state, review if returned else None)
     require(draft.get('review_plan') == plan, 'Состав проверки не совпадает с редакцией.')
     done = completed(state, draft)
     require(
@@ -188,10 +208,14 @@ def validate(path, req, state, review):
         'Нет независимой проверки всех частей текущей редакции.',
     )
     if rule_review.enabled(req):
+        addresses = (findings.verify_round(req, state, draft, review)
+                     if rule_review.tracks_findings(req) else {})
+        action = 'REVISE' if returned else 'APPROVE'
+        rows, rechecks = rule_review.resolve(plan, done, review['text'], action, addresses)
         require(
-            review.get('resolutions') == rule_review.resolve(plan, done, review['text'], 'APPROVE')
-            and review.get('summary_delivery') in ('prompt', 'file')
-            and review.get('brief_delivery') in ('prompt', 'file'),
+            review.get('resolutions') == rows and review.get('rechecks', []) == rechecks
+            and (returned or (review.get('summary_delivery') in ('prompt', 'file')
+                              and review.get('brief_delivery') in ('prompt', 'file'))),
             'Не подтверждены разбор выводов или передача пояснений.',
         )
 
@@ -279,6 +303,9 @@ def attach(path, req, state, entry, previous, files, proposal):
     if proposal['diff']:
         proposal['full_diff_file'] = proposals.attachment(files, 'changes', proposal['diff'])
         proposal['diff'] = ''
+    if rule_review.tracks_findings(req):
+        entry['required_files'] = []
+        findings.attach(req, state, entry, files, proposal, plan)
     if entry['role'] not in ('inspect', 'review'):
         return
     draft = _draft(state)
@@ -294,10 +321,10 @@ def attach(path, req, state, entry, previous, files, proposal):
             name: proposals.attachment(files, 'previous', previous[name])
             for name in plan['since_review']['files']
         }
-    required = entry['required_files'] = []
+    required = entry.setdefault('required_files', [])
     if entry['role'] == 'inspect':
         # No prior approval, author, analysis or other inspector in this copy.
-        for field in ('analysis', 'prior_approvals', 'changes', 'versions', 'targets'):
+        for field in ('analysis', 'prior_approvals', 'changes', 'versions', 'targets', 'recheck'):
             proposal.pop(field, None)
         if 'since_review' in proposal:
             proposal['since_review'] = {k: v for k, v in proposal['since_review'].items()

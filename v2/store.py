@@ -11,6 +11,7 @@ from platform_support import FileLock
 from read_advice import NAME
 
 from . import proposals, review_batches, rule_review, sources
+from . import findings as returns
 from .execution import boundaries, execution
 from .native import archive_path
 from .protocol import fingerprint, require
@@ -264,6 +265,10 @@ def describe(path, req, state, *, report=False, after=None):
     if 'proposal' in req:
         proposals.describe(path, req, state, info, report)
         status = info['status']
+    if rule_review.tracks_findings(req):
+        returns.describe(req, state, info, report)
+        if report and state.get('late_results'):
+            info['late_results'] = state['late_results']
     if report:
         if 'role_models' in req:
             info['role_models'] = req['role_models']

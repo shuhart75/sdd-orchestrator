@@ -107,8 +107,9 @@ def handoff(project, key):
         saved = _note(path, state)
     info = brief(describe(path, req, state, report=True))
     info['execution'].pop('attempts')
-    for field in ('plan', 'checks', 'decisions', 'links'):
+    for field in ('plan', 'checks', 'decisions', 'links', 'finding_history'):
         info.get('batch_review', {}).pop(field, None)
+    info.pop('late_results', None)
     info.pop('preflight_result', None)
     if 'proposal' in info:
         info['proposal'].pop('diff', None)

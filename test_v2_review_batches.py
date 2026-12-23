@@ -54,7 +54,9 @@ class Batches(unittest.TestCase):
             rows[0]['model'] = command[-1] if 'model' not in self.skip.get(number, ()) else 'other'
         for name, absolute in packet['read_paths'].items():
             if not name.startswith(('SDD-changes-', 'SDD-inspections-', 'SDD-excerpts-',
-                                    'SDD-delta-', 'SDD-context-')):
+                                    'SDD-delta-', 'SDD-context-', 'SDD-returns-', 'SDD-analysis-')) and (
+                name not in proposal.get('recheck_files', []) or 'recheck' in self.skip.get(number, ())
+            ):
                 continue
             if any(name.startswith('SDD-' + k + '-') for k in self.skip.get(number, ())):
                 continue
@@ -111,7 +113,9 @@ class Batches(unittest.TestCase):
             'private brief', ('private answer', {A: 'bad', B: 'kept'}), CHECK,
             'SDD FIX R3.1 TASK\nprivate concern\nSDD REVISE',
             'private fix', ('private final', {A: self.originals[A]}),
-            CHECK, OK,
+            CHECK, 'SDD KEEP R7.1 TASK\nRemainder is valid.\n'
+                   'SDD FIXED D4.1.F2 R7.1 TASK\nOriginal text restored.\n'
+                   'SDD DISMISS D4.1.F1 R7.1 TASK\nThe other document already met the goal.\nSDD APPROVE',
         )
         self.assertTrue(out['review_passed'])
         info = out['batch_review']

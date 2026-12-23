@@ -226,7 +226,8 @@ class Rules(unittest.TestCase):
         out = self.run_group(
             'plan', RESTRICTED, RULE, revise('SDD FIX R3.1 S5\nRestore delegate access.'),
             'fix', ('updated', {B: 'Owners and delegates may return items within ten days.'}),
-            PAIR, approve('SDD KEEP R7.1 S5\nThe exception in section two is restored.'),
+            PAIR, approve('SDD KEEP R7.1 S5\nThe exception in section two is restored.\n'
+                          'SDD FIXED D4.1.F1 R7.1 S5\nThe guide now permits delegates.'),
         )
         self.assertTrue(out['review_passed'])
         self.assertEqual('REVISE', out['findings'][0]['action'])
@@ -290,7 +291,7 @@ class Rules(unittest.TestCase):
         self.assertNotIn('source_ids', self.calls[2]['proposal'])
         self.assertEqual(raw, (self.path / 'request.json').read_bytes())
         self.start('current')
-        self.assertEqual(2, store.load(store.folder(self.project, 'current'))[0]['schema'])
+        self.assertEqual(3, store.load(store.folder(self.project, 'current'))[0]['schema'])
 
     def test_changed_model_at_joint_review_or_disappeared_model_block(self):
         self.start(turns=7, role_model=['inspect=Expected'])

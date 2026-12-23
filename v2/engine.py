@@ -17,7 +17,7 @@ from read_advice import NAME, hints, profile_key
 from transport import run_session
 
 from . import native_edit as editor
-from . import proposals, revisions, rule_review, sources, tool_guard
+from . import findings, proposals, revisions, rule_review, sources, tool_guard
 from . import review_batches as batches
 from .execution import execution
 from .native import archive_path
@@ -383,6 +383,8 @@ def _follow_up(
 
 def _launch(project, path, req, wait_ready, source=None, feedback=None, *, seed=None):
     key = req['key']
+    # Derived context never changes the external identity of a saved command.
+    basis = req.pop('evidence_basis', {})
     spec = dict(req)
     if source is not None:
         spec.update(source=source, feedback=feedback)
@@ -397,7 +399,7 @@ def _launch(project, path, req, wait_ready, source=None, feedback=None, *, seed=
             else:
                 same = (
                     source is None
-                    and {k: v for k, v in saved.items() if k not in ('started', 'advice')}
+                    and {k: v for k, v in saved.items() if k not in ('started', 'advice', 'evidence_basis')}
                     == dict(req, schema=saved['schema'])
                 )
             require(same, 'Ключ занят другим поручением.')
@@ -414,6 +416,8 @@ def _launch(project, path, req, wait_ready, source=None, feedback=None, *, seed=
             if req.get('review_batches'):
                 # Pin the protocol on first creation only. Older owners must fail closed.
                 req['schema'] = rule_review.SCHEMA
+                if basis:
+                    req.setdefault('evidence_basis', {}).update(basis)
                 minimum = 4 + int('preflight' in req)
                 require(
                     min(req['turns'], req['budget']) >= minimum,
@@ -511,6 +515,10 @@ def send(project, key, action, after, text=None, priority=False, references=()):
             state['messages'].append(cmd)
         if action in ('resume', 'answer'):
             require(remaining(req) > 0, 'Срок группы истёк.')
+            if rule_review.tracks_findings(req) and status == 'interrupted':
+                for entry in state['active']:
+                    if entry['role'] == 'edit':
+                        editor.reconcile(path, req, state, entry)
             if references:
                 require('native_inputs' in req, 'Нужна группа --native с копией источников.')
                 root = state['nodes'][0]
@@ -643,7 +651,8 @@ def execute(project, path, entry, prompt, stop, files=None):
                         else 'unobserved'
                     )
             if editing:
-                editor.capture(copy_root, files, names, settings, evidence)
+                editor.capture(copy_root, files, names, settings, evidence,
+                               reconcile=entry.get('check_effect', False))
             elif files is not None and not proposals.unchanged(cwd, files, native=native):
                 evidence['complete'] = False
                 evidence['errors'].append('Изменение рабочей копии вне протокола предложений.')
@@ -683,6 +692,23 @@ def receive(req, state, entry, facts, path=None):
     item = dict(facts, **entry, task=current['task'])
     updates = item.pop('_updates', None)
     writing = 'native_edit' in req
+    tracking = rule_review.tracks_findings(req)
+    if tracking and (
+        entry['generation'] != state['generation'] or ident != state['count']
+        or str(ident) in state['receipts'] or current['final'] is not None
+        or role != current['role'] or entry['cursor'] != len(state['messages'])
+        or role in ('inspect', 'review') and entry['target'] != current['candidate']
+    ):
+        # A late failure must not block the current round or replace a newer verdict.
+        item.update(action=None, superseded=True)
+        if str(ident) in state['receipts']:
+            state.setdefault('late_results', []).append({
+                k: item.get(k) for k in ('id', 'generation', 'role', 'target', 'text', 'stop_reason')
+            })
+        else:
+            state['receipts'][str(ident)] = item
+            current['history'].append(ident)
+        return item
     requested = req.get('role_models', {}).get(role)
     if req.get('guarded_tools') and item.get('tool_guard') != 'passed':
         item.update(complete=False, stop_reason=item.get('stop_reason') or 'guard',
@@ -713,11 +739,25 @@ def receive(req, state, entry, facts, path=None):
         action = None
         item['superseded'] = True
     rules = rule_review.enabled(req)
+    if (tracking and action == 'DRAFT'
+            and not editor.verified_effect(item, req['native_edit'], updates)):
+        item.update(complete=False, rejected_copy=True, recovery='Нет сверки результата записи.')
+        action = None
+    if tracking and item.get('finding_ids'):
+        item['finding_delivery'] = findings.delivery(item)
+        if (item['finding_delivery'] == 'unobserved'
+                and action in ('BRIEF', 'DRAFT', 'APPROVE', 'REVISE')):
+            item.update(stop_reason='undelivered', recovery='Не подтверждена передача замечаний.')
+            batches.stop(state, item, 'undelivered')
+            action = None
     missing = batches.missing_files(item)
-    if missing and (action in ('INSPECTED', 'APPROVE') or rules and action == 'REVISE'):
+    if missing and (action in ('INSPECTED', 'APPROVE') or rules and action == 'REVISE'
+                    or tracking and action in ('BRIEF', 'DRAFT')):
         item.update(missing_files=missing, stop_reason='undelivered',
                     recovery='Не подтверждена доставка обязательных материалов этой проверки.')
         action = None
+        if tracking and role in ('control', 'edit'):
+            batches.stop(state, item, 'undelivered')
     current.pop('fetch', None)
     if entry.get('summary_in_prompt'):
         item['summary_delivery'] = 'prompt'
@@ -738,7 +778,7 @@ def receive(req, state, entry, facts, path=None):
         action = None
     if rules and action in ('INSPECTED', 'APPROVE', 'REVISE'):
         try:
-            batches.record(state, item, action, body)
+            batches.record(req, state, item, action, body)
         except ValueError as exc:
             item.update(stop_reason='invalid_coverage', recovery=str(exc))
             batches.stop(state, item, 'invalid_coverage', detail=str(exc))
@@ -812,7 +852,10 @@ def receive(req, state, entry, facts, path=None):
         if req.get('review_batches'):
             item['review_plan'] = batches.rebuild(path, req, state)
     if writing and item.get('rejected_copy'):
-        state['status'] = 'blocked'
+        if tracking:
+            batches.stop(state, item, 'rejected_copy')
+        else:
+            state['status'] = 'blocked'
     elif req.get('review_batches') and not item.get('superseded') and (
         item.get('stop_reason') == 'budget' or item.get('timed_out')
     ):
@@ -821,6 +864,8 @@ def receive(req, state, entry, facts, path=None):
           and item.get('stop_reason') == 'context-limit' and not item.get('superseded')):
         # Only read-only checks have a smaller retry. Never replay an editor on this signal.
         batches.stop(state, item, 'context-limit')
+    elif tracking and role == 'edit' and not action and state['status'] == 'running':
+        batches.stop(state, item, item.get('stop_reason') or 'unconfirmed_edit')
     elif req.get('review_batches') and role in ('inspect', 'review') and action is None:
         # A failed read-only call never invalidates the writer or completed portions.
         if item.get('superseded'):
@@ -927,6 +972,8 @@ def dispatch(path, req, state):
             entry['model_requested'] = model
         if req.get('guarded_tools'):
             entry['guarded_tools'] = True
+        if rule_review.tracks_findings(req) and entry['role'] == 'edit':
+            entry['check_effect'] = True
         preflight = None
         if 'preflight_id' in state:
             preflight = verify(path, state['receipts'][str(state['preflight_id'])])
@@ -969,6 +1016,8 @@ def dispatch(path, req, state):
                         proposal['analysis'][field + '_file'] = proposals.attachment(
                             files, 'analysis-' + field, text
                         )
+                        if rule_review.tracks_findings(req):
+                            entry['required_files'].append(proposal['analysis'][field + '_file'])
                     else:
                         proposal['analysis'][field] = text
             if current['role'] == 'review' and index == 0:
@@ -1093,7 +1142,8 @@ def worker(project, key, binding, generation):
                         req, state = load(path)
                         state['active'].remove(entry)
                         stopping = stop.is_set()
-                        if stopping or (state['pause'] and entry['role'] != 'read'):
+                        save_edit = rule_review.tracks_findings(req) and entry['role'] == 'edit'
+                        if stopping or (state['pause'] and entry['role'] != 'read' and not save_edit):
                             evidence['complete'] = False
                             if not evidence.get('stop_reason'):
                                 evidence['stop_reason'] = stop.reason if stopping else 'paused'

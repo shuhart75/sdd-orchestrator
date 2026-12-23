@@ -141,6 +141,7 @@ def select_analysis(req, project, key, donor):
     require(donor != key, 'Для разбора укажите другую группу.')
     parent = folder(project, donor)
     old, state, origin, snapshot = _verified(parent, project, donor, False)
+    req.setdefault('evidence_basis', {})['analysis'] = proposals.basis(old, state)
     hashes = None
     if snapshot is not None:
         hashes = sources.hashes(snapshot[2])
@@ -167,6 +168,7 @@ def select_editor(req, project, key, targets, references, donor):
     if donor is not None:
         require(donor != key, 'Для доработки предложения нужен новый ключ.')
         old, state, origin, saved = _verified(folder(project, donor), project, donor, False)
+        req.setdefault('evidence_basis', {})['seed_proposal'] = proposals.basis(old, state)
         require(saved is not None, 'У группы нет проверенного предложения.')
         spec = old['proposal']
         paths = spec['targets']
@@ -204,6 +206,8 @@ def prepare(path, req, source, feedback):
     for key in source if combined else [source]:
         parent = folder(project, key)
         old, state, origin, snapshot = _verified(parent, project, key, combined)
+        if req.get('review_batches'):
+            req.setdefault('evidence_basis', {})['revision_of'] = proposals.basis(old, state)
         if not combined and ('native_inputs' in old or 'native_edit' in req):
             if 'native_inputs' in old:
                 previous['source_hashes'] = sources.hashes(sources.inputs(parent, state))
