@@ -153,17 +153,24 @@ def parse_events(path: Path, *, _legacy_denial_text=False) -> dict:
                         final_text = text
                 if root and event.get("type") == "error":
                     errors.append("CLI emitted a root error event")
-                if root and event.get('type') in ('assistant', 'result', 'error'):
+                if root and not event.get('parent_call_id') and event.get('type') in (
+                        'assistant', 'result', 'error', 'system'):
                     body = (_text(content) + '\n' + _text(event.get('result', ''))).lower()
                     # GigaCode may wrap a provider error in a successful result.
                     # Match the entire root reply, never quoted diagnostics or tool output.
-                    if re.fullmatch(r'\s*\[api error:[\s\S]*\]\s*', body):
-                        provider_failure = 'context-limit' if any(marker in body for marker in
-                            ('413', 'length limit exceeded', 'request too large', 'context is too large',
-                             'maximum context length', 'context length exceeded')) else 'transport'
-                        context_failure |= provider_failure == 'context-limit'
-                    if 'compression_failed_api_error' in body:
+                    compression = 'compression_failed_api_error'
+                    error = event.get('error')
+                    code = error.get('code') if isinstance(error, dict) else error
+                    if (compression in (event.get('subtype'), event.get('code'), code)
+                            or body.strip() == compression):
+                        provider_failure = 'context-limit'
                         context_failure = True
+                    elif re.fullmatch(r'\s*\[api error:[\s\S]*\]\s*', body):
+                        context_failure |= bool(re.search(r'\b413\b', body)) or any(
+                            marker in body for marker in (compression, 'length limit exceeded',
+                                'request too large', 'context is too large', 'maximum context length',
+                                'context length exceeded'))
+                        provider_failure = 'context-limit' if context_failure else 'transport'
     if terminal is None:
         errors.append("Missing terminal root result event")
     elif terminal.get("is_error") is True or terminal.get("subtype", "success") != "success":

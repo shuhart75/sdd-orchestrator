@@ -158,6 +158,12 @@ def execution(req, state, *, details=False):
                         'summary_delivery',
                         'brief_delivery',
                         'undelivered_summary',
+                        'batch',
+                        'fragments',
+                        'inspections',
+                        'retry_of',
+                        'missing_files',
+                        'reserve_s',
                         'recovery',
                         'native',
                     )
@@ -173,6 +179,8 @@ def boundaries(req, role=None):
     writing = 'native_edit' in req
     editor = writing and role == 'edit'
     modes = {'control': 'plan', 'edit': 'default', 'review': 'plan'}
+    if req.get('review_batches'):
+        modes['inspect'] = 'plan'
     if 'preflight' in req:
         modes['preflight'] = 'plan'
     return {

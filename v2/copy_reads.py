@@ -164,7 +164,7 @@ class CopyReads:
                 failures.append(item)
                 if name:
                     waiting.setdefault((tool, name), []).append((call, item))
-            elif call['result'] == 'returned' and name:
+            elif call['result'] == 'returned' and name and ident not in denied:
                 if tool == 'read_file':
                     returned[name] += 1
                 if tool == 'read_file' and name == summary_file:

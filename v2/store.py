@@ -10,7 +10,7 @@ from managed_reads import checked
 from platform_support import FileLock
 from read_advice import NAME
 
-from . import proposals, sources
+from . import proposals, review_batches, sources
 from .execution import boundaries, execution
 from .native import archive_path
 from .protocol import fingerprint, require
@@ -130,13 +130,16 @@ def findings(req, state):
     ]
 
 
-def approved(state):
+def approved(state, *, path=None, req=None):
     """Validate the decision on the saved revision, independently of live file freshness."""
     require(state['status'] == 'reviewed', 'Нужна завершённая проверенная группа v2.')
     receipts = state['receipts']
     node = state['nodes'][0]
     review = receipts[str(node['final'])]
     candidate = receipts[str(node['candidate'])]
+    if (req or {}).get('review_batches') or 'review_plan' in candidate or 'inspections' in review:
+        require(req and req.get('review_batches') and path is not None)
+        review_batches.validate(path, req, state, review)
     if 'native_base' in state:
         require(candidate['revision'] == review['revision'] == state['native_base'])
     if 'outputs' in candidate:
@@ -246,6 +249,10 @@ def describe(path, req, state, *, report=False, after=None):
     )
     if status == 'reviewed' and not report:
         info.pop('review_passed')
+    if req.get('review_batches'):
+        if status == 'reviewed' and not report:
+            approved(state, path=path, req=req)
+        info['batch_review'] = review_batches.describe(state, report)
     if status == 'question':
         info['question'] = state['question']
         info['waiting_s'] = max(0, int(time.time() - events[-1]['at']))
@@ -280,7 +287,7 @@ def describe(path, req, state, *, report=False, after=None):
         if receipts:
             info['last_response'] = next(reversed(receipts.values()))['text']
         if status == 'reviewed':
-            candidate, review = approved(state)
+            candidate, review = approved(state, path=path, req=req)
             info.update(answer=candidate['text'], review=review['text'], review_passed=True)
             info.pop('last_response', None)
     return info

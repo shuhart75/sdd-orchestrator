@@ -41,6 +41,30 @@ class TransportTests(unittest.TestCase):
         self.assertTrue(result['ok'])
         self.assertIsNone(result['provider_failure'])
 
+    def test_provider_compression_failure_only_at_root(self):
+        end = {'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'done'}
+        marker = 'compression_failed_api_error'
+        for failure in (
+            {'type': 'system', 'subtype': marker},
+            {'type': 'error', 'error': {'code': marker}},
+            dict(end, result='[API Error: compression_failed_api_error]'),
+        ):
+            with self.subTest(failure=failure):
+                result = self.parse([failure, end])
+                self.assertEqual('context-limit', result['provider_failure'])
+                self.assertFalse(result['ok'])
+        quote = '[API Error: HTTP 413] and compression_failed_api_error'
+        result = self.parse([
+            {'type': 'system', 'parent_call_id': 'child', 'subtype': marker},
+            {'type': 'assistant', 'parent_tool_use_id': 'child',
+             'message': {'content': [{'type': 'text', 'text': '[API Error: HTTP 413]'}]}},
+            {'type': 'user', 'message': {'content': [
+                {'type': 'tool_result', 'tool_use_id': 'read', 'content': quote}]}},
+            dict(end, result='Quoted in the document: ' + quote),
+        ])
+        self.assertTrue(result['ok'])
+        self.assertIsNone(result['provider_failure'])
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
