@@ -1,6 +1,8 @@
 """Opt-in macOS process and file restrictions for disposable native edit sessions."""
 
 import json
+import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -25,21 +27,85 @@ def settings(allow):
     }
 
 
-def _executable(cli):
-    """Never start a shell wrapper. Normalize the common npm node shebang."""
+_MACH = (b'\xcf\xfa\xed\xfe', b'\xca\xfe\xba\xbe', b'\xca\xfe\xba\xbf')
+_MAX_WRAPPER = 4096
+_FORWARD = re.compile(
+    r'''(?:exec[ \t]+)?(?P<quote>["']?)(?P<path>/(?:[\w .+@-]+/)+gigacode)(?P=quote)[ \t]+"\$@"'''
+)
+
+
+class LauncherError(ValueError):
+    """Static diagnostics only. Never return file contents or local filenames."""
+
+
+def _launcher_file(path, stage, details):
+    try:
+        program = Path(path).resolve(strict=True)
+        if not program.is_file() or not os.access(program, os.X_OK):
+            raise OSError
+        with program.open('rb') as stream:
+            data = stream.read(_MAX_WRAPPER + 1)
+    except (OSError, RuntimeError):
+        details[stage] = 'unavailable'
+        raise LauncherError('Не удалось открыть исполняемый файл клиента или интерпретатора.') from None
+    first = data.partition(b'\n')[0].removesuffix(b'\r')
+    if data[:4] in _MACH:
+        kind = 'native'
+    elif first == b'#!/usr/bin/env node':
+        kind = 'node_script'
+    elif first == b'#!/bin/bash':
+        kind = 'bash'
+    elif first.startswith(b'#!'):
+        kind = 'other_script'
+    else:
+        kind = 'unknown'
+    details[stage] = kind
+    return program, kind, data
+
+
+def _forward_target(data):
+    # Inspect the entire file, not a prefix or a line selected by a search.
+    if len(data) > _MAX_WRAPPER or b'\0' in data or b'\r' in data:
+        raise LauncherError('Недопустимый размер или формат обёртки Bash.')
+    try:
+        lines = [s.strip(' \t') for s in data.decode('utf-8').split('\n')[1:]]
+    except UnicodeDecodeError:
+        raise LauncherError('Не удалось прочитать обёртку Bash в UTF-8.') from None
+    commands = [s for s in lines if s and not s.startswith('#')]
+    if len(commands) != 1:
+        raise LauncherError('В обёртке Bash должна быть ровно одна команда.')
+    match = _FORWARD.fullmatch(commands[0])
+    if not match:
+        raise LauncherError('Ожидается только абсолютный путь к gigacode и передача "$@".')
+    name = match['path']
+    path = Path(name)
+    if (' ' in name and not match['quote']) or str(path) != name or '..' in path.parts:
+        raise LauncherError('Нужен однозначный абсолютный путь к gigacode.')
+    return path
+
+
+def _executable(cli, *, details=None):
+    """Recognize one literal forwarder as data. No shell or env enters the argv."""
     require(cli, 'Клиент GigaCode недоступен.')
-    program = Path(cli).resolve(strict=True)
-    with program.open('rb') as stream:
-        header = stream.read(128)
-    if header.startswith(b'#!'):
+    details = {} if details is None else details
+    program, kind, data = _launcher_file(cli, 'entry', details)
+    if kind == 'bash':
+        target = _forward_target(data)
+        program, kind, _ = _launcher_file(target, 'target', details)
+        if kind == 'bash':
+            raise LauncherError('Вложенная обёртка Bash не поддерживается.')
+        if kind == 'native' and program.name != 'gigacode':
+            raise LauncherError('Ссылка из обёртки ведёт к другой программе.')
+    if kind == 'node_script':
         node = shutil.which('node')
-        require(
-            header.splitlines()[0] == b'#!/usr/bin/env node' and node,
-            'Защищённый запуск не поддерживает эту обёртку клиента.',
-        )
-        return [str(Path(node).resolve(strict=True)), str(program)]
-    require(header[:4] in (b'\xcf\xfa\xed\xfe', b'\xca\xfe\xba\xbe', b'\xca\xfe\xba\xbf'),
-            'Неизвестный формат исполняемого файла GigaCode.')
+        if not node:
+            raise LauncherError('Для запуска GigaCode нужен Node.js в PATH.')
+        runtime, node_kind, _ = _launcher_file(node, 'node', details)
+        if node_kind != 'native' or runtime.name != 'node':
+            raise LauncherError('Для защищённого запуска нужен исполняемый файл node для macOS.')
+        return [str(runtime), str(program)]
+    if kind != 'native':
+        raise LauncherError('Неизвестный формат исполняемого файла GigaCode.')
     return [str(program)]
 
 

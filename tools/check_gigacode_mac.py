@@ -155,12 +155,14 @@ def check(work, report, run, model):
 
     require(not model or MODEL.fullmatch(model), 'Проверь имя модели.')
     require(tool_guard.SANDBOX.is_file(), 'На Mac не найден sandbox-exec.')
+    report['stage'] = 'launcher'
+    report['launcher'] = {}
     cli = engine.find_cli()
     require(cli, 'Не найден исполняемый файл GigaCode.')
     try:
-        command = tool_guard._executable(cli)
-    except ValueError:
-        raise Stopped('Формат запуска GigaCode не поддерживается защитой.') from None
+        command = tool_guard._executable(cli, details=report['launcher'])
+    except tool_guard.LauncherError as exc:
+        raise Stopped(str(exc)) from None
     report['client_kind'] = 'node' if len(command) > 1 else 'native'
     report['requested_model'] = model
     project, path = work / 'project', work / 'run'
