@@ -18,10 +18,10 @@ class EntrypointTests(unittest.TestCase):
             with self.subTest(flag=flag):
                 result = self.invoke(flag)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn('SDD' if flag == '--version' else 'web', result.stdout)
+                self.assertIn('SDD' if flag == '--version' else 'v2', result.stdout)
 
     def test_entrypoint_delegates_arguments_without_package_install(self):
-        for command in ('web', 'controller', 'browser-check', 'view', 'inventory', 'bind-read', 'delegate'):
+        for command in ('controller', 'browser-check', 'view', 'inventory', 'bind-read', 'delegate'):
             with self.subTest(command=command):
                 result = self.invoke(command, '--help')
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -31,8 +31,8 @@ class EntrypointTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='sdd launcher ') as directory:
             root = Path(directory)
             shutil.copyfile(Path(__file__).with_name('sdd'), root/'sdd')
-            (root/'operator_web.py').write_text('import json,sys\nprint(json.dumps(sys.argv[1:]))\nraise SystemExit(17)\n')
-            result = subprocess.run([sys.executable, str(root/'sdd'), 'web', '--config', 'юникод with spaces'],
+            (root/'controller.py').write_text('import json,sys\nprint(json.dumps(sys.argv[1:]))\nraise SystemExit(17)\n')
+            result = subprocess.run([sys.executable, str(root/'sdd'), 'controller', '--config', 'юникод with spaces'],
                                     capture_output=True, text=True, timeout=20)
             self.assertEqual(result.returncode, 17, result.stderr)
             self.assertEqual(json.loads(result.stdout), ['--config', 'юникод with spaces'])

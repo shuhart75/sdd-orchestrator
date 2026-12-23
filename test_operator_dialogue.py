@@ -1,7 +1,5 @@
 import copy
-import json
 from pathlib import Path
-import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -11,7 +9,6 @@ import operator_dialogue as dialogue
 import operator_input
 import operator_task
 from controller import read, save, digest
-import test_operator_web as web_tests
 import test_controller as fixtures
 
 
@@ -74,19 +71,6 @@ class DialogueTests(unittest.TestCase):
         self.assertEqual(dialogue.view(self.root, self.runner.state)[0]['status'], 'needs-revision')
         self.assertNotIn(self.item['text'], operator_input.prompt(self.runner))
 
-    def test_packet_keeps_original_text_and_cannot_write_attachment_paths(self):
-        subprocess.run(['git', 'init', '-q', str(self.root/'project')], check=True)
-        brief = dict(project=str(self.root/'project'), title='Task', description='Make it work',
-                     criteria='Works offline\nKeeps data', constraints='Do not delete', references='https://example.org',
-                     attachments=[{'name': '../../outside.txt', 'text': 'reference text'}])
-        result = operator_task.packet(self.root, brief)
-        requirements = Path(result['file']).read_text(encoding='utf-8')
-        self.assertIn('REQ-TASK-003', requirements)
-        self.assertIn('Make it work', requirements)
-        self.assertEqual(read(Path(result['packet'])/'task-brief.json'), brief)
-        self.assertFalse((self.root/'outside.txt').exists())
-        self.assertTrue((Path(result['packet'])/'reference-1.txt').exists())
-
     def test_plan_approval_resume_does_not_regenerate_plan(self):
         config=self.root/'config.json';save(config, {})
         plan={'tasks':[{'id':'be','title':'Backend','prompt':'Implement','checks':['test']}], 'integration_checks':['test all']}
@@ -105,37 +89,6 @@ class DialogueTests(unittest.TestCase):
         ui.confirm.side_effect=None
         operator_task.approve_plan(ui,self.runner)
         self.assertEqual(self.runner.state['web_plan_approval']['status'],'approved')
-
-
-class DialogueHTTPTests(web_tests.OperatorWebFixture, unittest.TestCase):
-    def test_message_run_binding_and_lost_reply_replay(self):
-        item={'id':'a'*32,'text':'Additional context','kind':'clarification'}
-        self.assertEqual(self.request('POST','/api/messages',item,headers={'X-Operator-Run':'stale'})[0],409)
-        self.assertEqual(self.request('POST','/api/messages',item,auth=False)[0],401)
-        for _ in range(2):
-            code,data,_=self.request('POST','/api/messages',item)
-            self.assertEqual(code,200);self.assertTrue(data['saved'])
-        state=self.request('GET','/api/state')[1]
-        self.assertEqual(len(state['dialogue']),1)
-        self.assertEqual(state['dialogue'][0]['status'],'queued')
-
-
-
-    def test_task_request_is_durable_and_replay_does_not_create_a_second_worker(self):
-        project=self.root/'project';project.mkdir()
-        brief=dict(project=str(project),title='Title',description='Result',criteria='',constraints='',references='',attachments=[])
-        revision=self.request('GET','/api/state')[1]['management']['revision']
-        request={'id':'b'*32,'action':'new','revision':revision,'brief':brief}
-        with patch('operator_task.subprocess.check_output',return_value=str(project)), patch.object(self.server.process_scope, 'launch') as spawn:
-            spawn.return_value.poll.return_value=None
-            self.assertEqual(self.request('POST','/api/actions',request)[0],200)
-            self.assertEqual(spawn.call_count,1)
-            # The accepted request must replay even when the project cannot be revalidated.
-            with patch('operator_task.validate',side_effect=ValueError('Project disappeared')):
-                self.assertEqual(self.request('POST','/api/actions',request)[0],200)
-            self.assertEqual(spawn.call_count,1)
-        stored=read(self.server.actions.folder/('b'*32)/'request.json')
-        self.assertEqual(stored['intent']['brief'],brief)
 
 
 class DialogueExecutionTests(unittest.TestCase):

@@ -8,7 +8,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from controller import save
+from controller import read, save
 import operator_questions as oq
 from operator_web import OperatorServer
 
@@ -215,6 +215,37 @@ class OperatorWebTests(OperatorWebFixture, unittest.TestCase):
             self.assertIsNone(other.config)
         finally:
             other.server_close()
+
+
+class DialogueHTTPTests(OperatorWebFixture, unittest.TestCase):
+    def test_message_run_binding_and_lost_reply_replay(self):
+        item={'id':'a'*32,'text':'Additional context','kind':'clarification'}
+        self.assertEqual(self.request('POST','/api/messages',item,headers={'X-Operator-Run':'stale'})[0],409)
+        self.assertEqual(self.request('POST','/api/messages',item,auth=False)[0],401)
+        for _ in range(2):
+            code,data,_=self.request('POST','/api/messages',item)
+            self.assertEqual(code,200);self.assertTrue(data['saved'])
+        state=self.request('GET','/api/state')[1]
+        self.assertEqual(len(state['dialogue']),1)
+        self.assertEqual(state['dialogue'][0]['status'],'queued')
+
+
+
+    def test_task_request_is_durable_and_replay_does_not_create_a_second_worker(self):
+        project=self.root/'project';project.mkdir()
+        brief=dict(project=str(project),title='Title',description='Result',criteria='',constraints='',references='',attachments=[])
+        revision=self.request('GET','/api/state')[1]['management']['revision']
+        request={'id':'b'*32,'action':'new','revision':revision,'brief':brief}
+        with patch('operator_task.subprocess.check_output',return_value=str(project)), patch.object(self.server.process_scope, 'launch') as spawn:
+            spawn.return_value.poll.return_value=None
+            self.assertEqual(self.request('POST','/api/actions',request)[0],200)
+            self.assertEqual(spawn.call_count,1)
+            # The accepted request must replay even when the project cannot be revalidated.
+            with patch('operator_task.validate',side_effect=ValueError('Project disappeared')):
+                self.assertEqual(self.request('POST','/api/actions',request)[0],200)
+            self.assertEqual(spawn.call_count,1)
+        stored=read(self.server.actions.folder/('b'*32)/'request.json')
+        self.assertEqual(stored['intent']['brief'],brief)
 
 
 if __name__ == '__main__':
