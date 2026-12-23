@@ -1,6 +1,7 @@
 """Guarded copy sessions never fall back to an unguarded client."""
 
 import json
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -180,3 +181,112 @@ print('verified')
             self.assertEqual('edited' if names else 'old', (self.root / 'doc.md').read_text())
         self.assertEqual('source', (self.root / 'ref.md').read_text())
         self.assertTrue(json.loads((self.root / '.gigacode/settings.json').read_text()))
+
+
+class ClientLauncher(unittest.TestCase):
+    MACH = b'\xcf\xfa\xed\xfe' + b'fixture'
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve()
+        self.cli = self.home / 'bin' / 'gigacode'
+        self.target = self.home / 'client' / 'gigacode'
+        self.node = self.home / 'node'
+        self.write(self.target, self.MACH)
+
+    @staticmethod
+    def write(path, data):
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(data)
+        path.chmod(0o700)
+
+    def forward(self, line):
+        self.write(self.cli, ('#!/bin/bash\n' + line + '\n').encode())
+
+    def test_literal_bash_launcher_never_enters_command(self):
+        for line in [f'{self.target} "$@"', f'# comment\n\nexec "{self.target}" "$@"',
+                     f"\t'{self.target}'\t\"$@\" "]:
+            self.forward(line)
+            details = {}
+            with patch.object(subprocess, 'run', side_effect=AssertionError):
+                self.assertEqual(tool_guard._executable(self.cli, details=details), [str(self.target)])
+            self.assertEqual(details, {'entry': 'bash', 'target': 'native'})
+        spaced = self.home / 'with spaces' / 'gigacode'
+        self.write(spaced, self.MACH)
+        self.forward(f'"{spaced}" "$@"')
+        self.assertEqual(tool_guard._executable(self.cli), [str(spaced)])
+
+    def test_node_entry_and_forwarded_symlink_use_native_node_directly(self):
+        entry = self.home / 'package' / 'cli.js'
+        self.write(entry, b'#!/usr/bin/env node\n// fixture')
+        self.write(self.node, self.MACH)
+        self.target.unlink()
+        self.target.symlink_to(entry)
+        self.forward(f'{self.target} "$@"')
+        with patch.object(shutil, 'which', return_value=str(self.node)):
+            for cli in (self.cli, self.target):
+                self.assertEqual(tool_guard._executable(cli), [str(self.node), str(entry)])
+
+    def test_no_shell_syntax_other_actions_or_partial_parsing(self):
+        valid = f'{self.target} "$@"'
+        for text in ('', 'exit 0', 'gigacode "$@"', './gigacode "$@"',
+                     f'{self.target} $@', f"{self.target} '$@'", f'{self.target} --other "$@"',
+                     'export VAR=secret\n' + valid, 'cd /\n' + valid, valid + '\n' + valid,
+                     valid + ' > /tmp/result', valid + '; true', valid + ' &', valid + '\nexit 0',
+                     '/tmp/../bin/gigacode "$@"', '/tmp/$HOME/gigacode "$@"',
+                     '"/tmp/$(id)/gigacode" "$@"', '/tmp/*/gigacode "$@"', '/bin/bash "$@"',
+                     valid + '\n#' + 'x' * 4096 + '\nexit 0', valid + '\0'):
+            with self.subTest(text=text[:60]):
+                self.forward(text)
+                with self.assertRaises(tool_guard.LauncherError) as caught:
+                    tool_guard._executable(self.cli)
+                self.assertNotIn(str(self.home), str(caught.exception))
+                self.assertNotIn('secret', str(caught.exception))
+
+    def test_missing_disabled_nested_recursive_and_redirected_targets_fail_closed(self):
+        self.forward(f'{self.target} "$@"')
+        self.target.chmod(0o600)
+        with self.assertRaises(tool_guard.LauncherError):
+            tool_guard._executable(self.cli)
+        self.target.unlink()
+        with self.assertRaises(tool_guard.LauncherError):
+            tool_guard._executable(self.cli)
+        self.write(self.target, self.cli.read_bytes())
+        with self.assertRaises(tool_guard.LauncherError):
+            tool_guard._executable(self.cli)
+        self.target.unlink()
+        other = self.home / 'bash'
+        self.write(other, self.MACH)
+        self.target.symlink_to(other)
+        with self.assertRaises(tool_guard.LauncherError):
+            tool_guard._executable(self.cli)
+        self.forward(f'{self.cli} "$@"')
+        with self.assertRaises(tool_guard.LauncherError):
+            tool_guard._executable(self.cli)
+
+    def test_reject_missing_node_and_shell_disguised_as_runtime(self):
+        self.forward(f'{self.target} "$@"')
+        self.write(self.target, b'#!/usr/bin/env node\n')
+        self.write(self.node, b'#!/bin/bash\nexit 0')
+        for name in (None, str(self.node)):
+            with patch.object(shutil, 'which', return_value=name), self.assertRaises(tool_guard.LauncherError):
+                tool_guard._executable(self.cli)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'Seatbelt on the pilot Mac')
+    def test_real_mac_profile_allows_only_resolved_client(self):
+        self.forward(f'{self.target} "$@"')
+        shutil.copyfile('/usr/bin/true', self.target)
+        project = self.home / 'project'
+        root = self.home / 'run' / 'copy'
+        scratch = root.parent / 'scratch'
+        for folder in (project, root, scratch):
+            folder.mkdir(parents=True)
+        (root.parent / 'request.json').write_text('{}')
+        native_edit.configure(root, [], guarded=True)
+        command = tool_guard.prepare(self.cli, root, [], project, root.parent / 'turn', scratch, 10)
+        self.assertEqual(command[3:], [str(self.target)])
+        self.assertNotIn(str(self.cli), command[2])
+        self.assertNotIn('/bin/bash', command[2])
+        self.assertEqual(command[2].count('(allow process-exec '), 1)
+        subprocess.run(command, cwd=root, stdin=subprocess.DEVNULL, capture_output=True, timeout=10, check=True)

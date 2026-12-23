@@ -118,3 +118,24 @@ class MacCheckTests(unittest.TestCase):
     def test_reused_session(self):
         with self.assertRaisesRegex(probe.Stopped, 'повторно'):
             self.exercise('reuse')
+
+
+class LauncherCheckTests(unittest.TestCase):
+    def test_launcher_failure_is_specific_redacted_and_stops_before_guard(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        cli = root / 'gigacode'
+        cli.write_text('#!/bin/bash\nexport VALUE=private-sample\n/opt/example/gigacode "$@"\n')
+        cli.chmod(0o700)
+        report = {'guard_checks': [], 'sessions': []}
+        with patch.object(engine, 'find_cli', return_value=str(cli)), \
+                patch.object(tool_guard, 'SANDBOX', Path(sys.executable)), \
+                patch.object(probe, 'check_guard', side_effect=AssertionError), \
+                patch.object(engine, 'run_session', side_effect=AssertionError), \
+                self.assertRaisesRegex(probe.Stopped, 'одна команда') as stopped:
+            probe.check(root, report, True, None)
+        self.assertEqual(report['stage'], 'launcher')
+        self.assertEqual(report['launcher'], {'entry': 'bash'})
+        self.assertEqual(report['sessions'], [])
+        self.assertNotIn('private-sample', str(stopped.exception) + json.dumps(report))
