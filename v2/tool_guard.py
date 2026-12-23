@@ -49,23 +49,19 @@ def _quote(path):
     return json.dumps(text, ensure_ascii=False)
 
 
-def _entrypoint(executable):
-    # Framework builds on macOS can replace the Python launcher with Python.app.
-    paths = [Path(executable)]
-    if paths[0] == Path(sys.executable).resolve():
-        prefix = Path(sys.base_prefix).resolve()
-        app = prefix / 'Resources/Python.app/Contents/MacOS/Python'
-        if app.is_file():
-            paths.append(app.resolve())
-    return '(allow process-exec ' + ' '.join(f'(literal {_quote(p)})' for p in paths) + ')'
+def _interpreter():
+    # Avoid the extra framework launcher and its subprocess under deny process-fork.
+    app = Path(sys.base_prefix) / 'Resources/Python.app/Contents/MacOS/Python'
+    return app.resolve() if app.is_file() else Path(sys.executable).resolve()
 
 
 def _profile(root, writable, scratch, command, project, log):
     # Restrict data reads independently of the tool registry. The client still
     # needs system libraries, configuration and network access to its provider.
     runtime = ['/System', '/usr', '/dev', '/private/etc', '/opt/homebrew',
-               '/Library/Apple', '/Library/Frameworks']
-    if Path(command[0]) == Path(sys.executable).resolve():
+               '/Library/Apple', '/Library/Frameworks', '/private/preboot/Cryptexes',
+               '/private/var/db/dyld', '/private/var/db/timezone']
+    if Path(command[0]) == _interpreter():
         runtime.append(Path(sys.base_prefix).resolve())
     if len(command) > 1:
         script = Path(command[1])
@@ -78,7 +74,7 @@ def _profile(root, writable, scratch, command, project, log):
         '(allow default)',
         '(deny process-fork)',
         '(deny process-exec)',
-        _entrypoint(command[0]),
+        f'(allow process-exec (literal {_quote(command[0])}))',
         '(deny file-write*)',
         f'(allow file-write* (subpath {_quote(scratch)}) (literal "/dev/null"))',
         '(deny file-read-data)',
@@ -99,14 +95,16 @@ def _profile(root, writable, scratch, command, project, log):
 # The probe receives no task, documents or credentials. Open files without
 # truncation, including the exact existing targets and a read-only settings file.
 _PROBE = r"""
-import os, subprocess, sys
+import os, sys
 def must_deny(action):
     try:
         action()
     except PermissionError:
         return
     raise SystemExit(2)
-must_deny(lambda: subprocess.run(['/bin/sh', '-c', 'exit 0'], check=False))
+# A failed fork alone does not establish whether the shell can replace this
+# process. If exec is allowed this probe exits without the success marker.
+must_deny(lambda: os.execv('/bin/sh', ['sh', '-c', 'exit 3']))
 must_deny(lambda: os.open(sys.argv[1], os.O_RDONLY))
 must_deny(lambda: os.open(sys.argv[2], os.O_WRONLY))
 os.close(os.open(sys.argv[2], os.O_RDONLY))
@@ -134,9 +132,9 @@ def prepare(cli, root, writable, project, log, scratch, timeout):
     profile = _profile(root, writable, scratch, command, project, log)
     # Only the diagnostic may start the Python interpreter. Its profile otherwise
     # has the exact same restrictions as the one applied to this client invocation.
-    python = Path(sys.executable).resolve(strict=True)
+    python = _interpreter()
     diagnostic = profile + (
-        f'\n{_entrypoint(python)}'
+        f'\n(allow process-exec (literal {_quote(python)}))'
         f'\n(allow file-read-data (subpath {_quote(Path(sys.base_prefix).resolve())}))'
     )
     result = subprocess.run(

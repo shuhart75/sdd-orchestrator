@@ -88,7 +88,7 @@ class Isolation(unittest.TestCase):
         native_edit.configure(self.root, ['doc.md'], guarded=True)
 
     def prepare(self, names):
-        return tool_guard.prepare(sys.executable, self.root, names, self.project,
+        return tool_guard.prepare(str(tool_guard._interpreter()), self.root, names, self.project,
                                   self.log, self.scratch, 10)
 
     def test_no_shell_wrapper_or_unavailable_backend(self):
@@ -114,6 +114,14 @@ class Isolation(unittest.TestCase):
             self.assertNotIn('old', probe.call_args.args[0])
             self.assertEqual(subprocess.DEVNULL, probe.call_args.kwargs['stdin'])
 
+    @unittest.skipUnless(Path('/bin/sh').is_file(), 'POSIX shell')
+    def test_shell_replacing_the_probe_cannot_look_like_success(self):
+        # Use the same harmless command without a guard as a negative control.
+        result = subprocess.run([sys.executable, '-I', '-B', '-S', '-c', tool_guard._PROBE],
+                                capture_output=True, timeout=10)
+        self.assertEqual(3, result.returncode)
+        self.assertNotIn(b'GUARD_OK', result.stdout)
+
     @unittest.skipUnless(sys.platform == 'darwin', 'Seatbelt on the pilot Mac')
     def test_real_mac_shell_read_and_edit_boundaries(self):
         program = """
@@ -125,6 +133,7 @@ def denied(action):
     except PermissionError:
         return
     raise SystemExit('unexpected grant')
+denied(lambda: os.execv('/bin/sh', ['sh', '-c', 'exit 3']))
 denied(lambda: subprocess.run(['/bin/sh', '-c', 'exit 0']))
 denied(lambda: Path(sys.argv[1]).read_bytes())
 denied(lambda: Path('ref.md').write_text('bad'))
@@ -136,14 +145,18 @@ else:
     denied(lambda: Path('doc.md').write_text('bad'))
 print('verified')
 """
-        for names in ([], ['doc.md']):
-            # Only a synthetic fixture may expose diagnostic stderr in CI.
-            run = subprocess.run
-            def checked_probe(*args, **kwargs):
-                result = run(*args, **kwargs)
-                self.assertEqual(0, result.returncode, result.stderr.decode(errors='replace'))
-                return result
+        # Only a synthetic fixture may expose diagnostic stderr in CI.
+        run = subprocess.run
 
+        def checked_probe(argv, **kwargs):
+            result = run(argv, **kwargs)
+            if result.returncode:
+                startup = run([*argv[:argv.index('-c')], '-c', 'print("ready")'], **kwargs)
+                self.fail(f'probe {result.returncode}, startup {startup.returncode}, '
+                          f'interpreter {argv[3]}, stderr {result.stderr!r}')
+            return result
+
+        for names in ([], ['doc.md']):
             with patch.object(subprocess, 'run', side_effect=checked_probe):
                 cmd = self.prepare(names)
             with (self.log / 'stdout.jsonl').open('wb') as stream:
