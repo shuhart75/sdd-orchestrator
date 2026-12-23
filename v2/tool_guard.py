@@ -56,13 +56,11 @@ def _interpreter():
 
 
 def _profile(root, writable, scratch, command, project, log):
-    # Restrict data reads independently of the tool registry. The client still
-    # needs system libraries, configuration and network access to its provider.
-    runtime = ['/System', '/usr', '/dev', '/private/etc', '/opt/homebrew',
-               '/Library/Apple', '/Library/Frameworks', '/private/preboot/Cryptexes',
-               '/private/var/db/dyld', '/private/var/db/timezone']
-    if Path(command[0]) == _interpreter():
-        runtime.append(Path(sys.base_prefix).resolve())
+    # Let macOS load its own runtime. A blanket file-read-data denial also
+    # affects non-project resources used before the interpreter starts.
+    private = ['/Users', '/Volumes', '/private/var/folders', '/private/var/root',
+               '/private/tmp', '/private/var/tmp', Path.home().resolve()]
+    runtime = []
     if len(command) > 1:
         script = Path(command[1])
         package = next((p for p in script.parents if (p / 'package.json').is_file()), None)
@@ -77,10 +75,13 @@ def _profile(root, writable, scratch, command, project, log):
         f'(allow process-exec (literal {_quote(command[0])}))',
         '(deny file-write*)',
         f'(allow file-write* (subpath {_quote(scratch)}) (literal "/dev/null"))',
-        '(deny file-read-data)',
+    ]
+    for name in private:
+        rules.append(f'(deny file-read-data (subpath {_quote(name)}))')
+    rules.extend([
         f'(allow file-read-data (literal {_quote(command[0])}))',
         f'(allow file-read-data (literal {_quote(Path.home() / ".gigacode/settings.json")}))',
-    ]
+    ])
     for name in runtime:
         rules.append(f'(allow file-read-data (subpath {_quote(name)}))')
     rules.extend([

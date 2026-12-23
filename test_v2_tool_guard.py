@@ -82,6 +82,7 @@ class Isolation(unittest.TestCase):
         for folder in (self.project, self.store, self.root, self.scratch, self.log):
             folder.mkdir()
         (self.project / 'source').write_text('not selected')
+        (path / 'unrelated').write_text('not selected')
         (self.store / 'request.json').write_text('{}')
         (self.root / 'doc.md').write_text('old')
         (self.root / 'ref.md').write_text('source')
@@ -136,6 +137,7 @@ def denied(action):
 denied(lambda: os.execv('/bin/sh', ['sh', '-c', 'exit 3']))
 denied(lambda: subprocess.run(['/bin/sh', '-c', 'exit 0']))
 denied(lambda: Path(sys.argv[1]).read_bytes())
+denied(lambda: Path(sys.argv[1]).parents[1].joinpath('unrelated').read_bytes())
 denied(lambda: Path('ref.md').write_text('bad'))
 denied(lambda: Path('.gigacode/settings.json').write_text('bad'))
 assert Path('ref.md').read_text() == 'source'
@@ -151,8 +153,16 @@ print('verified')
         def checked_probe(argv, **kwargs):
             result = run(argv, **kwargs)
             if result.returncode:
-                startup = run([*argv[:argv.index('-c')], '-c', 'print("ready")'], **kwargs)
-                self.fail(f'probe {result.returncode}, startup {startup.returncode}, '
+                # Diagnose which operation prevents an empty interpreter from
+                # starting. Never run a task or the guard probe with a partial policy.
+                startup = {}
+                for key in ('all', 'process-', 'file-read', 'file-write'):
+                    lines = argv[2].splitlines()
+                    profile = '\n'.join(s for s in lines if key == 'all' or key in s
+                                        or s in ('(version 1)', '(allow default)'))
+                    empty = [*argv[:2], profile, *argv[3:argv.index('-c')], '-c', 'pass']
+                    startup[key] = run(empty, **kwargs).returncode
+                self.fail(f'probe {result.returncode}, startup {startup}, '
                           f'interpreter {argv[3]}, stderr {result.stderr!r}')
             return result
 
