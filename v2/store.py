@@ -10,7 +10,7 @@ from managed_reads import checked
 from platform_support import FileLock
 from read_advice import NAME
 
-from . import proposals, review_batches, sources
+from . import proposals, review_batches, rule_review, sources
 from .execution import boundaries, execution
 from .native import archive_path
 from .protocol import fingerprint, require
@@ -65,7 +65,10 @@ def load(path):
     req = read(checked(path / 'request.json'))
     require(
         state['binding'] == fingerprint(req)
-        and req['schema'] == 1
+        and (req['schema'] == 1 or (
+            rule_review.enabled(req) and req.get('review_batches') and req.get('guarded_tools')
+            and req.get('native_edit') and not req.get('allow_agent')
+        ))
         and path == folder(req['project'], req['key'])
     )
     return req, state
