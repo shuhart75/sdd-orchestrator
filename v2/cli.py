@@ -110,6 +110,7 @@ def main(args):
     models.add_argument('--role', required=True,
                         choices=('control', 'review', 'inspect', 'edit', 'read', 'preflight'))
     models.add_argument('--model', dest='models', action='append', required=True)
+    models.add_argument('--client-version', help='Сопоставить наблюдения с указанной версией клиента.')
     models.add_argument('--limit', type=int, default=5)
     annotation = commands.add_parser('model-note', help='Локальная заметка о модели в этой попытке.')
     annotation.add_argument('key')

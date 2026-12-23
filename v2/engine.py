@@ -17,7 +17,7 @@ from read_advice import NAME, hints, profile_key
 from transport import run_session
 
 from . import native_edit as editor
-from . import proposals, revisions, sources, tool_guard
+from . import proposals, revisions, rule_review, sources, tool_guard
 from . import review_batches as batches
 from .execution import execution
 from .native import archive_path
@@ -397,7 +397,8 @@ def _launch(project, path, req, wait_ready, source=None, feedback=None, *, seed=
             else:
                 same = (
                     source is None
-                    and {k: v for k, v in saved.items() if k not in ('started', 'advice')} == req
+                    and {k: v for k, v in saved.items() if k not in ('started', 'advice')}
+                    == dict(req, schema=saved['schema'])
                 )
             require(same, 'Ключ занят другим поручением.')
         else:
@@ -411,6 +412,8 @@ def _launch(project, path, req, wait_ready, source=None, feedback=None, *, seed=
                 )
                 require(req['turns'] >= minimum, 'Оставьте ходы на доработку и ревью.')
             if req.get('review_batches'):
+                # Pin the protocol on first creation only. Older owners must fail closed.
+                req['schema'] = rule_review.SCHEMA
                 minimum = 4 + int('preflight' in req)
                 require(
                     min(req['turns'], req['budget']) >= minimum,
@@ -709,8 +712,10 @@ def receive(req, state, entry, facts, path=None):
     if entry['cursor'] != len(state['messages']):
         action = None
         item['superseded'] = True
-    if action in ('INSPECTED', 'APPROVE') and batches.missing_files(item):
-        item.update(missing_files=batches.missing_files(item), stop_reason='undelivered',
+    rules = rule_review.enabled(req)
+    missing = batches.missing_files(item)
+    if missing and (action in ('INSPECTED', 'APPROVE') or rules and action == 'REVISE'):
+        item.update(missing_files=missing, stop_reason='undelivered',
                     recovery='Не подтверждена доставка обязательных материалов этой проверки.')
         action = None
     current.pop('fetch', None)
@@ -718,12 +723,26 @@ def receive(req, state, entry, facts, path=None):
         item['summary_delivery'] = 'prompt'
     if entry.get('brief_in_prompt'):
         item['brief_delivery'] = 'prompt'
-    if action == 'APPROVE' and item.get('summary_delivery') == 'unobserved':
+    summary_missing = item.get('summary_delivery') == 'unobserved' or (
+        rules and item.get('summary_delivery') not in ('file', 'prompt')
+    )
+    brief_missing = rules and item.get('brief_delivery') not in ('file', 'prompt')
+    if action == 'APPROVE' and (summary_missing or brief_missing):
         # Preserve the independent assessment. Deliver the draft directly once if
         # the CLI provided no evidence of delivery, regardless of the reason.
         current['fetch'] = [entry['target'], 0]
-        item.update(undelivered_summary=True, recovery='Нужна передача сводки проверяющему.')
+        if summary_missing:
+            item.update(undelivered_summary=True, recovery='Нужна передача сводки проверяющему.')
+        if brief_missing:
+            item.update(undelivered_brief=True, recovery='Нужна передача пояснений проверяющему.')
         action = None
+    if rules and action in ('INSPECTED', 'APPROVE', 'REVISE'):
+        try:
+            batches.record(state, item, action, body)
+        except ValueError as exc:
+            item.update(stop_reason='invalid_coverage', recovery=str(exc))
+            batches.stop(state, item, 'invalid_coverage', detail=str(exc))
+            action = None
     if action in ('READ', 'DELEGATE', 'EDIT'):
         tasks = [line.strip() for line in body.splitlines() if line.strip()]
         try:
@@ -809,7 +828,8 @@ def receive(req, state, entry, facts, path=None):
         elif not state['pause']:
             reason = item.get('stop_reason')
             if state['status'] == 'blocked':
-                batches.stop(state, item, reason or 'blocked')
+                if 'review_gap' not in state:
+                    batches.stop(state, item, reason or 'blocked')
             elif reason == 'context-limit' and 'retry_of' not in entry and not item.get('reused'):
                 item['recovery'] = 'Один повтор этой проверки с меньшим запросом в новой сессии.'
             elif (role == 'inspect' or reason in ('context-limit', 'undelivered')

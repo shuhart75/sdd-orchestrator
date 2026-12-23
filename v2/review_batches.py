@@ -4,7 +4,7 @@ import difflib
 import json
 from itertools import zip_longest
 
-from . import proposals
+from . import proposals, rule_review
 from .protocol import require
 
 # A limit on inline excerpts, not on files, the full patch or model output.
@@ -85,11 +85,20 @@ def inventory(original, previous, files, proposal, limit):
     }, excerpts
 
 
+def _inventory(path, req, state, previous, files, proposal):
+    original = proposals.originals(path, state)
+    plan, excerpts = inventory(original, previous, files, proposal, req['batch_bytes'])
+    if rule_review.enabled(req):
+        # Index only the frozen project files. Exclude every temporary attachment.
+        plan['source_ids'] = {f'S{i}': name for i, name in enumerate(sorted(original), 1)}
+    return plan, excerpts, original
+
+
 def rebuild(path, req, state):
     files, proposal = proposals.view(path, req, state)
     history = [state['receipts'][str(i)] for i in state['nodes'][0]['history']]
     previous = proposals.since_review(path, req, state, history, files, proposal)
-    plan, _ = inventory(proposals.originals(path, state), previous, files, proposal, req['batch_bytes'])
+    plan, _, _ = _inventory(path, req, state, previous, files, proposal)
     return plan
 
 
@@ -97,25 +106,40 @@ def _draft(state):
     return state['receipts'][str(state['nodes'][0]['candidate'])]
 
 
+def _assignment(plan, done, number):
+    groups = plan['batches']
+    require(type(number) is int and 1 <= number <= len(groups) + 1)
+    if number <= len(groups):
+        return {'batch': number, 'fragments': groups[number - 1]}
+    links = rule_review.links(plan, done)
+    require(links and len(done) == len(groups), 'Нет основания для совместной проверки.')
+    fragments = list(dict.fromkeys(k for group in links for k in group))
+    return {'batch': number, 'fragments': fragments, 'links': links}
+
+
 def completed(state, draft):
     """Only a fresh session for this exact assignment can close a portion."""
     result = {}
-    groups = draft['review_plan']['batches']
+    plan = draft['review_plan']
     sessions = {draft['session'], state['receipts'][str(draft['planner'])]['session']}
-    for r in state['receipts'].values():
+    for r in sorted(state['receipts'].values(), key=lambda r: r['id']):
         if r.get('target') != draft['id'] or r['action'] != 'INSPECTED':
             continue
         number = r['batch']
+        expected = _assignment(plan, result, number)
         require(
             r['role'] == 'inspect' and r['node'] == 0 and r['complete'] and r['text'].strip()
             and r['session'] and r['session'] not in sessions and not r.get('reused')
             and r.get('tool_guard') == 'passed' and not r.get('superseded')
             and r['cursor'] == draft['cursor'] and r['revision'] == draft['revision']
             and r['id'] > draft['id']
-            and 1 <= number <= len(groups) and number not in result
-            and r['fragments'] == groups[number - 1] and not missing_files(r),
+            and number not in result and r.get('links') == expected.get('links')
+            and r['fragments'] == expected['fragments'] and not missing_files(r),
             'Проверка не соответствует заданию или редакции.',
         )
+        if 'source_ids' in plan:
+            require(r.get('rule_checks') == rule_review.inspect(plan, r, r['text']),
+                    'Выводы не совпадают с сохранённым ответом.')
         result[number] = r
         sessions.add(r['session'])
     return result
@@ -126,12 +150,28 @@ def missing_files(item):
 
 
 def pending(draft, done):
-    return [n for n in range(1, len(draft['review_plan']['batches']) + 1) if n not in done]
+    plan = draft['review_plan']
+    count = len(plan['batches']) + int(bool(rule_review.links(plan, done)))
+    return [n for n in range(1, count + 1) if n not in done]
 
 
 def all_inspected(state):
     draft = _draft(state)
     return not pending(draft, completed(state, draft))
+
+
+def record(state, item, action, body):
+    """Validate the model's links before accepting a completion or a verdict."""
+    draft = _draft(state)
+    plan = draft['review_plan']
+    require(item['target'] == draft['id'] and item['revision'] == plan['revision']
+            and item['cursor'] == draft['cursor'])
+    if action == 'INSPECTED':
+        item['rule_checks'] = rule_review.inspect(plan, item, body)
+    else:
+        done = completed(state, draft)
+        require(not pending(draft, done) and item['inspections'] == [r['id'] for r in done.values()])
+        item['resolutions'] = rule_review.resolve(plan, done, body, action)
 
 
 def validate(path, req, state, review):
@@ -147,6 +187,13 @@ def validate(path, req, state, review):
         and all(r['session'] != review['session'] and r['id'] < review['id'] for r in done.values()),
         'Нет независимой проверки всех частей текущей редакции.',
     )
+    if rule_review.enabled(req):
+        require(
+            review.get('resolutions') == rule_review.resolve(plan, done, review['text'], 'APPROVE')
+            and review.get('summary_delivery') in ('prompt', 'file')
+            and review.get('brief_delivery') in ('prompt', 'file'),
+            'Не подтверждены разбор выводов или передача пояснений.',
+        )
 
 
 def describe(state, report):
@@ -167,6 +214,20 @@ def describe(state, report):
     )
     if report:
         info['plan'] = draft['review_plan']
+    if 'source_ids' in draft['review_plan']:
+        checks = rule_review.checks(done)
+        info.update(check_count=len(checks), issue_count=sum(r['kind'] == 'ISSUE' for r in checks))
+        links = rule_review.links(draft['review_plan'], done)
+        if links:
+            info['joint_batch'] = len(draft['review_plan']['batches']) + 1
+        if report:
+            info['checks'] = checks
+            info['links'] = links
+            info['decisions'] = [
+                {'id': r['id'], 'action': r['action'], 'resolutions': r['resolutions']}
+                for r in state['receipts'].values()
+                if r.get('target') == draft['id'] and r.get('resolutions')
+            ]
     return info
 
 
@@ -180,8 +241,7 @@ def schedule(req, state, entry, seconds):
         done = completed(state, draft)
         todo = pending(draft, done)
         if role == 'inspect':
-            number = todo[0]
-            entry.update(batch=number, fragments=draft['review_plan']['batches'][number - 1])
+            entry.update(_assignment(draft['review_plan'], done, todo[0]))
             required = len(todo) + 1
         else:
             require(not todo, 'Остались непроверенные части редакции.')
@@ -214,8 +274,7 @@ def stop(state, item, reason, **details):
 
 def attach(path, req, state, entry, previous, files, proposal):
     """Build only from checked copies. Keep the complete diff and index off stdin."""
-    original = proposals.originals(path, state)
-    plan, excerpts = inventory(original, previous, files, proposal, req['batch_bytes'])
+    plan, excerpts, original = _inventory(path, req, state, previous, files, proposal)
     proposal['manifest_file'] = proposals.attachment(files, 'manifest', _json(plan))
     if proposal['diff']:
         proposal['full_diff_file'] = proposals.attachment(files, 'changes', proposal['diff'])
@@ -224,6 +283,8 @@ def attach(path, req, state, entry, previous, files, proposal):
         return
     draft = _draft(state)
     require(draft['review_plan'] == plan and draft['revision'] == entry['revision'])
+    if rule_review.enabled(req):
+        proposal['source_ids'] = plan['source_ids']
     proposal['originals'] = {
         c['file']: proposals.attachment(files, 'original', original[c['file']])
         for c in proposal['changes']
@@ -242,18 +303,26 @@ def attach(path, req, state, entry, previous, files, proposal):
             proposal['since_review'] = {k: v for k, v in proposal['since_review'].items()
                                         if k in ('files', 'diff_file', 'revision')}
         proposal['batch'] = entry['batch']
+        if 'links' in entry:
+            proposal['links'] = entry['links']
         payload = [excerpts[key] for key in entry['fragments']]
         label = 'excerpts'
     else:
         for name in (proposal.get('full_diff_file'), proposal.get('since_review', {}).get('diff_file')):
             if name:
                 required.append(name)
-        payload = [
-            {'id': n, 'batch': state['receipts'][str(n)]['batch'],
-             'text': state['receipts'][str(n)]['text']} for n in entry['inspections']
-        ]
+        receipts = [state['receipts'][str(n)] for n in entry['inspections']]
+        if rule_review.enabled(req):
+            # Expose only the index initially. Open arguments after the independent check.
+            proposal['inspections'] = [
+                {'id': r['id'], 'batch': r['batch'], 'checks': [c['id'] for c in r['rule_checks']]}
+                for r in receipts
+            ]
+            payload = [check for r in receipts for check in r['rule_checks']]
+        else:
+            payload = [{'id': r['id'], 'batch': r['batch'], 'text': r['text']} for r in receipts]
         label = 'inspections'
-    if payload and ('retry_of' in entry or _size(payload) > req['batch_bytes']):
+    if payload and ('retry_of' in entry or label in proposal or _size(payload) > req['batch_bytes']):
         name = proposals.attachment(files, label, '\n'.join(_json(row) for row in payload))
         proposal[label + '_file'] = name
         required.append(name)

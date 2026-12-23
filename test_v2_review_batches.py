@@ -41,6 +41,15 @@ class Batches(unittest.TestCase):
         log = path / 'stdout.jsonl'
         rows = [json.loads(line) for line in log.read_text().splitlines()]
         sid = rows[0]['session_id']
+        # The transport tests use shorthand for a complete, correctly linked response.
+        proposal = packet['proposal']
+        if 'source_ids' in proposal and rows[-1].get('result') == CHECK:
+            manifest = json.loads(self.copies[-1][proposal['manifest_file']])
+            ids = manifest['batches'][proposal['batch'] - 1] or ['NONE']
+            rows[-1]['result'] = 'SDD RULE ' + ' '.join(ids) + ' TASK\n' + CHECK
+        if 'source_ids' in proposal and rows[-1].get('result') == OK and packet['role'] == 'review':
+            ids = [k for r in proposal['inspections'] for k in r['checks']]
+            rows[-1]['result'] = 'SDD KEEP ' + ' '.join(ids) + ' TASK\n' + OK
         if '--model' in command:
             rows[0]['model'] = command[-1] if 'model' not in self.skip.get(number, ()) else 'other'
         for name, absolute in packet['read_paths'].items():
@@ -100,7 +109,8 @@ class Batches(unittest.TestCase):
         self.start(turns=8)
         out = self.run_group(
             'private brief', ('private answer', {A: 'bad', B: 'kept'}), CHECK,
-            'private concern\nSDD REVISE', 'private fix', ('private final', {A: self.originals[A]}),
+            'SDD FIX R3.1 TASK\nprivate concern\nSDD REVISE',
+            'private fix', ('private final', {A: self.originals[A]}),
             CHECK, OK,
         )
         self.assertTrue(out['review_passed'])
@@ -114,7 +124,7 @@ class Batches(unittest.TestCase):
         self.assertEqual('bad', self.copies[6][self.calls[6]['proposal']['previous_files'][A]])
         self.assertNotIn('private concern', json.dumps([self.calls[6], self.copies[6]]))
         self.assertEqual([7], out['execution']['attempts'][-1]['inspections'])
-        self.assertEqual('private concern', out['findings'][0]['text'])
+        self.assertEqual('SDD FIX R3.1 TASK\nprivate concern', out['findings'][0]['text'])
 
     def test_seed_and_revise_keep_inherited_change_but_no_extra_grant(self):
         fixture.NativeEdit.start(self, 'seed')
