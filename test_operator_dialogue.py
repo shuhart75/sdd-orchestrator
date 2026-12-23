@@ -107,7 +107,7 @@ class DialogueTests(unittest.TestCase):
         self.assertEqual(self.runner.state['web_plan_approval']['status'],'approved')
 
 
-class DialogueHTTPTests(web_tests.OperatorWebTests):
+class DialogueHTTPTests(web_tests.OperatorWebFixture, unittest.TestCase):
     def test_message_run_binding_and_lost_reply_replay(self):
         item={'id':'a'*32,'text':'Additional context','kind':'clarification'}
         self.assertEqual(self.request('POST','/api/messages',item,headers={'X-Operator-Run':'stale'})[0],409)

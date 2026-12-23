@@ -305,8 +305,9 @@ class ManagedServicesTests(unittest.TestCase):
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0))
             port = sock.getsockname()[1]
+        # Avoid getfqdn on every bind, including restarts and restoration on macOS.
         return {'id': 'preview', 'cwd': '.', 'ports': [port],
-                'argv': [sys.executable, '-m', 'http.server', str(port), '--bind', '127.0.0.1'],
+                'argv': [sys.executable, '-u', '-c', NUMERIC_HTTP_SERVER, str(port)],
                 'health': {'url': 'http://127.0.0.1:' + str(port), 'status': 200},
                 'artifacts': ['backend/value.txt'], 'reason': 'Isolated test HTTP server'}
 
@@ -325,9 +326,6 @@ class ManagedServicesTests(unittest.TestCase):
         self.addCleanup(scope.close)
         self.addCleanup(self.runner.services.close)
         spec = self.spec()
-        # CI stacks confirmed http.server.server_bind blocked in getfqdn on
-        # macOS. This numeric-loopback fixture needs neither DNS nor a hostname.
-        spec['argv'] = [sys.executable, '-u', '-c', NUMERIC_HTTP_SERVER, str(spec['ports'][0])]
         value = self.prepared(spec)
         self.runner.env[ENV] = str(scope.folder)
         self.runner.cfg['service_startup_timeout'] = 15
@@ -472,7 +470,6 @@ class ManagedServicesTests(unittest.TestCase):
         from operator_worker import perform
         from operator_project import reachable
         spec = self.spec()
-        spec['argv'] = [sys.executable, '-u', '-c', NUMERIC_HTTP_SERVER, str(spec['ports'][0])]
         runner = self.runner
         value = self.prepared(spec)
         self.addCleanup(runner.services.close)

@@ -5,6 +5,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -81,6 +82,10 @@ class Runtime(unittest.TestCase):
         for mod in (engine, lead):
             self.mock(mod, 'find_cli', return_value=sys.executable)
             self.mock(mod, 'run_session', side_effect=self.session)
+        # Scripted replies need no one-second backoff. Keep deadlines, polling and the
+        # transport's own clock real. Never replace time.sleep for other modules.
+        clock = self.mock(engine, 'time', wraps=time)
+        clock.sleep.side_effect = lambda seconds: None if seconds == 1 else time.sleep(seconds)
         self.launch = self.mock(engine, 'launch_process')
         self.mock(lead, 'launch_process')
         self.path = store.folder(self.project, 'demo')
@@ -185,6 +190,7 @@ class Runtime(unittest.TestCase):
         self.start()
         result = self.run_steps('no marker', ('half', 'truncated'), DRAFT, OK)
         self.assertTrue(result['review_passed'])
+        engine.time.sleep.assert_called_once_with(1)
         self.assertEqual('no marker', self.calls[1]['history'][0]['text'])
         self.assertEqual('half', self.calls[2]['history'][1]['text'])
 
