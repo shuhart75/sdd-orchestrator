@@ -2,15 +2,15 @@
 
 from .protocol import require
 
-SCHEMA = 3
+SCHEMA = 4
 
 
 def enabled(req):
-    return req.get('schema') in (2, SCHEMA)
+    return req.get('schema') in (2, 3, SCHEMA)
 
 
 def tracks_findings(req):
-    return req.get('schema') == SCHEMA
+    return req.get('schema') in (3, SCHEMA)
 
 
 def _blocks(body, kinds):

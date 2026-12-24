@@ -4,7 +4,7 @@ import difflib
 import json
 from itertools import zip_longest
 
-from . import findings, native_edit, proposals, rule_review
+from . import findings, native_edit, proposals, rule_review, tool_guard
 from .protocol import require
 
 # A limit on inline excerpts, not on files, the full patch or model output.
@@ -122,7 +122,7 @@ def _assignment(plan, done, number):
     return {'batch': number, 'fragments': fragments, 'links': links}
 
 
-def completed(state, draft):
+def completed(req, state, draft):
     """Only a fresh session for this exact assignment can close a portion."""
     result = {}
     plan = draft['review_plan']
@@ -135,7 +135,7 @@ def completed(state, draft):
         require(
             r['role'] == 'inspect' and r['node'] == 0 and r['complete'] and r['text'].strip()
             and r['session'] and r['session'] not in sessions and not r.get('reused')
-            and r.get('tool_guard') == 'passed' and not r.get('superseded')
+            and tool_guard.confirmed(req, r) and not r.get('superseded')
             and r['cursor'] == draft['cursor'] and r['revision'] == draft['revision']
             and r['id'] > draft['id']
             and number not in result and r.get('links') == expected.get('links')
@@ -160,9 +160,9 @@ def pending(draft, done):
     return [n for n in range(1, count + 1) if n not in done]
 
 
-def all_inspected(state):
+def all_inspected(req, state):
     draft = _draft(state)
-    return not pending(draft, completed(state, draft))
+    return not pending(draft, completed(req, state, draft))
 
 
 def record(req, state, item, action, body):
@@ -174,7 +174,7 @@ def record(req, state, item, action, body):
     if action == 'INSPECTED':
         item['rule_checks'] = rule_review.inspect(plan, item, body)
     else:
-        done = completed(state, draft)
+        done = completed(req, state, draft)
         require(not pending(draft, done) and item['inspections'] == [r['id'] for r in done.values()])
         tracking = rule_review.tracks_findings(req)
         cards = findings.project(req, state) if tracking else []
@@ -198,12 +198,12 @@ def _validate_verdict(path, req, state, review, *, returned):
     draft = state['receipts'][str(review['target'])] if returned else _draft(state)
     plan = rebuild(path, req, state, review if returned else None)
     require(draft.get('review_plan') == plan, 'Состав проверки не совпадает с редакцией.')
-    done = completed(state, draft)
+    done = completed(req, state, draft)
     require(
         not pending(draft, done)
         and review.get('inspections') == [done[n]['id'] for n in sorted(done)]
         and review['revision'] == draft['revision'] == plan['revision']
-        and review.get('tool_guard') == 'passed' and not missing_files(review)
+        and tool_guard.confirmed(req, review) and not missing_files(review)
         and all(r['session'] != review['session'] and r['id'] < review['id'] for r in done.values()),
         'Нет независимой проверки всех частей текущей редакции.',
     )
@@ -220,7 +220,7 @@ def _validate_verdict(path, req, state, review, *, returned):
         )
 
 
-def describe(state, report):
+def describe(req, state, report):
     node = state['nodes'][0]
     info = {'next_role': node['role'] if node['final'] is None else None}
     if 'review_gap' in state:
@@ -228,7 +228,7 @@ def describe(state, report):
     if node['candidate'] is None:
         return info
     draft = _draft(state)
-    done = completed(state, draft)
+    done = completed(req, state, draft)
     info.update(
         target=draft['id'], revision=draft['revision'],
         superseded=draft['cursor'] != len(state['messages']) or node['role'] in ('control', 'edit'),
@@ -262,7 +262,7 @@ def schedule(req, state, entry, seconds):
     if role in ('inspect', 'review'):
         draft = _draft(state)
         require(draft['cursor'] == entry['cursor'])
-        done = completed(state, draft)
+        done = completed(req, state, draft)
         todo = pending(draft, done)
         if role == 'inspect':
             entry.update(_assignment(draft['review_plan'], done, todo[0]))

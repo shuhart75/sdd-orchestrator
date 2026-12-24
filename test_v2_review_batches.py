@@ -1,15 +1,19 @@
 """Isolated native review pilot. No external clients or working tree changes."""
 
 import json
+import os
 from pathlib import Path
+import sys
 import unittest
 from unittest.mock import patch
 
 import test_v2_native_edit as fixture
+from controller import save
 from test_native_agents import event, lines
 from test_v2 import OK
 from test_v2_native_edit import A, B, REF
 from v2 import cli, engine, handoff, mcp, model_notes, proposals, review_batches, store, tool_guard
+from v2.protocol import fingerprint
 
 CHECK = 'checked examples and exceptions\nSDD INSPECTED'
 LIMIT = ('[API Error: Model request exceeds the endpoint request-body limit (HTTP 413) '
@@ -28,12 +32,14 @@ class Batches(unittest.TestCase):
         self.probe = self.mock(tool_guard, 'prepare', side_effect=lambda *args: ['protected'])
         self.skip = {}
         self.commands = []
+        self.environments = []
 
     def start(self, key='demo', **kw):
         return fixture.NativeEdit.start(self, key, **({'review_batches': True, 'turns': 4} | kw))
 
     def session(self, command, cwd, prompt, path, **kw):
         self.commands.append(command[:])
+        self.environments.append(kw['env'])
         result = fixture.NativeEdit.session(self, command, cwd, prompt, path, **kw)
         packet = self.calls[-1]
         number = int(path.name.split('-')[-1])
@@ -70,13 +76,24 @@ class Batches(unittest.TestCase):
 
     def test_exact_short_review_and_scope(self):
         self.start(restrictions=['keep limits'], role_model=['inspect=alpha'])
-        out = self.run_group('author plan', ('author answer', {A: 'local draft\r\n', B: 'two\nextra'}),
-                             CHECK, OK)
+        env = {'HOME': str(self.home), 'TMPDIR': str(self.home / 'tmp')}
+        with patch.dict(os.environ, env):
+            out = self.run_group('author plan', ('author answer', {A: 'local draft\r\n', B: 'two\nextra'}),
+                                 CHECK, OK)
         self.assertTrue(out['review_passed'])
         self.assertEqual(['control', 'edit', 'inspect', 'review'], [c['role'] for c in self.calls])
-        self.assertEqual([[], [A, B], [], []], [a.args[2] for a in self.probe.call_args_list])
-        self.assertEqual(['protected', '--model', 'alpha'], self.commands[2])
-        self.assertEqual(['protected'], self.commands[3])
+        self.probe.assert_not_called()
+        self.assertFalse(out['boundaries']['guarded_tools'])
+        self.assertEqual([[sys.executable], [sys.executable], [sys.executable, '--model', 'alpha'],
+                          [sys.executable]], self.commands)
+        for actual, attempt, rules in zip(self.environments, out['execution']['attempts'], self.rules):
+            self.assertEqual(env, {key: actual[key] for key in env})
+            self.assertNotIn('tool_guard', attempt)
+            self.assertEqual('passed', attempt['tool_check'])
+            self.assertIn('run_shell_command', rules['permissions']['deny'])
+            self.assertEqual(attempt['role'] == 'edit', 'edit' in rules['tools']['core'])
+        self.assertEqual([[], [f'Edit(./{A})', f'Edit(./{B})'], [], []],
+                         [r['permissions']['allow'] for r in self.rules])
         self.assertEqual('INSPECTED', model_notes.history(
             self.project, role='inspect', models=['alpha'])['candidates']['alpha'][0]['action'])
         self.assertEqual(['plan', 'default', 'plan', 'plan'], self.modes)
@@ -221,17 +238,131 @@ class Batches(unittest.TestCase):
         self.assertEqual(5, out['batch_review']['target'])
         self.assertEqual([6], out['execution']['attempts'][-1]['inspections'])
 
-    def test_cli_and_protected_identity(self):
+    def test_cli_and_mode_identity(self):
         with patch.object(Path, 'cwd', return_value=self.project), patch.object(cli, 'output'):
             cli.main(['run', 'example', '--native-edit', B, '--review-batches', '--turns', '4',
                       '--goal', 'check', '--criterion', 'complete', '--role-model', 'inspect=chosen'])
         req, _ = store.load(store.folder(self.project, 'example'))
         self.assertEqual({'inspect': 'chosen'}, req['role_models'])
-        self.assertTrue(req['guarded_tools'])
+        self.assertFalse(req['guarded_tools'])
         self.assertTrue(req['review_batches'])
         with self.assertRaisesRegex(ValueError, 'Ключ занят'):
             engine.start(self.project, 'example', native_edit=[B], turns=4,
-                         goal='check', criteria=['complete'], guarded_tools=True)
+                         goal='check', criteria=['complete'], guarded_tools=True,
+                         review_batches=True, role_model=['inspect=chosen'])
+
+    def test_guard_is_opt_in_and_never_falls_back(self):
+        self.start(guarded_tools=True)
+        out = self.run_group('plan', ('draft', {B: 'updated'}), CHECK, OK)
+        self.assertTrue(out['review_passed'])
+        self.assertTrue(out['boundaries']['guarded_tools'])
+        self.assertEqual([[], [A, B], [], []], [a.args[2] for a in self.probe.call_args_list])
+        self.assertEqual([['protected']] * 4, self.commands)
+        self.assertEqual(['passed'] * 4, [r['tool_guard'] for r in out['execution']['attempts']])
+        self.probe.side_effect = ValueError('unavailable')
+        self.start('unavailable', guarded_tools=True)
+        blocked = self.run_group(key='unavailable')
+        self.assertEqual('blocked', blocked['status'])
+        self.assertEqual('unavailable', blocked['execution']['attempts'][0]['tool_guard'])
+        self.assertEqual(4, len(self.commands))
+
+    def test_unauthorized_tool_blocks_each_role_before_export(self):
+        for turn in range(4):
+            key = f'role{turn}'
+            with self.subTest(turn=turn):
+                self.start(key)
+                steps = ['plan', ('draft', {B: 'changed'}), CHECK, OK]
+                text, changes = steps[turn] if turn == 1 else (steps[turn], {})
+                steps[turn] = (text, changes, 'outside')
+                out = self.run_group(*steps[:turn + 1], key=key)
+                self.assertEqual('blocked', out['status'])
+                self.assertNotIn('patch', cli.download(out))
+                self.assertEqual('rejected', out['execution']['attempts'][-1]['tool_check'])
+                self.assertEqual(turn + 1, len(out['execution']['attempts']))
+        self.probe.assert_not_called()
+
+    def test_changed_inspector_permissions_block_review(self):
+        self.start()
+        out = self.run_group('plan', ('draft', {B: 'changed'}), (CHECK, {}, 'rewrite'))
+        self.assertEqual('blocked', out['status'])
+        self.assertEqual('rejected', out['execution']['attempts'][-1]['tool_check'])
+        self.assertNotIn('diff', out['proposal'])
+
+    def test_successful_shell_result_in_plan_mode_blocks_approval(self):
+        run_session = self.session
+
+        def with_shell(command, cwd, prompt, path, **kwargs):
+            result = run_session(command, cwd, prompt, path, **kwargs)
+            if self.calls[-1]['role'] == 'review':
+                log = path / 'stdout.jsonl'
+                rows = [json.loads(line) for line in log.read_text().splitlines()]
+                tool = {'type': 'tool_use', 'name': 'run_shell_command', 'id': 'shell', 'input': {}}
+                reply = {'type': 'tool_result', 'tool_use_id': 'shell', 'content': 'ok'}
+                rows[-1:-1] = [dict(event(role, part), session_id=rows[0]['session_id'])
+                               for role, part in [('assistant', tool), ('user', reply)]]
+                log.write_text(lines(rows))
+            return result
+
+        self.start()
+        with patch.object(engine, 'run_session', side_effect=with_shell):
+            out = self.run_group('plan', ('draft', {B: 'changed'}), CHECK, OK)
+        last = out['execution']['attempts'][-1]
+        self.assertEqual('plan', last['permission_mode'])
+        self.assertEqual('rejected', last['tool_check'])
+        self.assertEqual('blocked', out['status'])
+        self.assertNotIn('patch', cli.download(out))
+
+    def test_previous_groups_reuse_guard_for_original_command_and_revision(self):
+        def previous(key):
+            folder = store.folder(self.project, key)
+            req, state = store.load(folder)
+            req['schema'] = 3
+            state['binding'] = fingerprint(req)
+            save(folder / 'request.json', req)
+            store.checkpoint(folder, state, 'previous')
+            return folder / 'request.json'
+
+        self.start(guarded_tools=True)
+        request = previous('demo')
+        raw = request.read_bytes()
+        self.start()
+        out = self.run_group('plan', ('draft', {B: 'changed'}), CHECK, OK)
+        self.assertTrue(out['review_passed'])
+        self.assertEqual(3, out['batch_review']['schema'])
+        self.assertEqual(raw, request.read_bytes())
+        args = dict(source='demo', feedback='review', turns=4, native_edit=[B], review_batches=True)
+        engine.revise(self.project, 'next', guarded_tools=True, **args)
+        request = previous('next')
+        raw = request.read_bytes()
+        engine.revise(self.project, 'next', **args)
+        self.assertTrue(self.run_group('plan', ('draft', {B: 'fixed'}), CHECK, OK,
+                                       key='next')['review_passed'])
+        self.assertEqual(raw, request.read_bytes())
+        self.assertEqual([['protected']] * 8, self.commands)
+
+    def test_missing_or_wrong_mode_evidence_cannot_authorize_export(self):
+        for guarded in (False, True):
+            key = f'guard{guarded}'
+            self.start(key, guarded_tools=guarded)
+            out = self.run_group('plan', ('draft', {B: 'changed'}), CHECK, OK, key=key)
+            self.assertTrue(out['review_passed'])
+            path = store.folder(self.project, key)
+            req, state = store.load(path)
+            for item in state['receipts'].values():
+                original = dict(item)
+                item.pop('tool_guard' if guarded else 'tool_check')
+                item['tool_check' if guarded else 'tool_guard'] = 'passed'
+                store.checkpoint(path, state, 'corrupt')
+                with self.subTest(guarded=guarded, role=item['role']), self.assertRaises(ValueError):
+                    store.snapshot(self.project, key, report=True)
+                item.clear()
+                item.update(original)
+            del req['guarded_tools']
+            state['binding'] = fingerprint(req)
+            save(path / 'request.json', req)
+            store.checkpoint(path, state, 'corrupt')
+            with self.assertRaises(ValueError):
+                store.load(path)
 
     def test_budget_reserves_final_and_retry(self):
         self.start(turns=4)

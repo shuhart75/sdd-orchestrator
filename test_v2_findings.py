@@ -384,7 +384,7 @@ class Lifecycle(unittest.TestCase):
             self.start('copy', from_proposal='demo')
 
     def test_schema_two_continues_and_reads_old_approval_without_reinterpretation(self):
-        self.start(turns=8)
+        self.start(turns=8, guarded_tools=True)
         req, state = store.load(self.path)
         req['schema'] = 2
         state['binding'] = fingerprint(req)

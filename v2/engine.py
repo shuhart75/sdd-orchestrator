@@ -104,9 +104,9 @@ def _edit_options(spec, choices, guarded, review_batches):
     if guarded or review_batches:
         require(
             'native_edit' in spec and not spec.get('allow_agent'),
-            'Для --guarded-tools укажите --native-edit без --allow-agent.',
+            'Для --review-batches или --guarded-tools укажите --native-edit без --allow-agent.',
         )
-        spec['guarded_tools'] = True
+        spec['guarded_tools'] = guarded
     if choices is None:
         return
     require('native_edit' in spec, 'Выбор моделей доступен для --native-edit.')
@@ -394,6 +394,11 @@ def _launch(project, path, req, wait_ready, source=None, feedback=None, *, seed=
         request = checked(path / 'request.json')
         if request.exists():
             saved, _ = load(path)
+            # Replaying the original CLI command must still identify an old
+            # batch group whose guard used to be implicit. Do not rewrite it.
+            if saved['schema'] < 4 and saved.get('review_batches') and req.get('review_batches'):
+                req['guarded_tools'] = True
+                identity = fingerprint(dict(spec, guarded_tools=True))
             if 'revision_request' in saved:
                 same = source is not None and saved['revision_request'] == identity
             else:
@@ -568,15 +573,16 @@ def execute(project, path, entry, prompt, stop, files=None):
                     'stop_reason': stop.reason or 'not_started'}
         directory = proposals.workspace(path, files) if files is not None else nullcontext(project)
         guarded = entry.get('guarded_tools', False)
+        check_field = tool_guard.result_field(entry)
         scratch_dir = tempfile.TemporaryDirectory(dir=path) if guarded else nullcontext()
         with directory as cwd, scratch_dir as scratch:
             copy_root = cwd.resolve() if files is not None else None
             native = bool(prompt[1].get('native'))
             editing = native and entry['role'] == 'edit'
-            if editing or guarded:
+            if editing or check_field:
                 require(native and copy_root is not None and entry['node'] == 0)
                 names = prompt[1]['boundaries']['copy_edit_targets'] if editing else []
-                settings = editor.configure(copy_root, names, guarded=guarded)
+                settings = editor.configure(copy_root, names, guarded=check_field is not None)
             if prompt[1]['boundaries'].get('temporary_agent') and entry['role'] == 'control':
                 require(native and copy_root is not None)
                 # Never edit existing settings. The whole private copy expires with this turn.
@@ -605,7 +611,7 @@ def execute(project, path, entry, prompt, stop, files=None):
             timeout = stop.left() - entry.get('reserve_s', 0)
             if 'reserve_s' in entry and timeout <= 0:
                 return {'text': '', 'complete': False, 'errors': ['not_started'],
-                        'stop_reason': 'budget', 'tool_guard': 'passed'}
+                        'stop_reason': 'budget', **({'tool_guard': 'passed'} if guarded else {})}
             started_at = time.time()
             started = time.monotonic()
             reply = run_session(
@@ -635,9 +641,13 @@ def execute(project, path, entry, prompt, stop, files=None):
                 requested_model=model,
             )
             evidence.update(started_at=started_at, elapsed_s=round(elapsed, 3))
-            if guarded:
+            if check_field:
                 issue = tool_guard.violation(evidence, editing)
-                evidence['tool_guard'] = 'rejected' if issue else 'passed'
+                if not editing and not guarded:
+                    prefs = editor.settings_status(copy_root, *settings)
+                    if prefs not in ('unchanged', 'reformatted'):
+                        issue = issue or 'Изменились временные разрешения GigaCode.'
+                evidence[check_field] = 'rejected' if issue else 'passed'
                 if issue:
                     evidence['errors'].append(issue)
             if proposal:
@@ -710,8 +720,9 @@ def receive(req, state, entry, facts, path=None):
             current['history'].append(ident)
         return item
     requested = req.get('role_models', {}).get(role)
-    if req.get('guarded_tools') and item.get('tool_guard') != 'passed':
-        item.update(complete=False, stop_reason=item.get('stop_reason') or 'guard',
+    if (req.get('guarded_tools') or req.get('review_batches')) and not tool_guard.confirmed(req, item):
+        reason = 'guard' if req.get('guarded_tools') else 'tool_check'
+        item.update(complete=False, stop_reason=item.get('stop_reason') or reason,
                     recovery='Не подтверждены ограничения инструментов. Сверьте отчёт.')
         state['status'] = 'blocked'
     elif requested and (item.get('model_identity') != 'exact' or item.get('model') != requested):
@@ -881,7 +892,7 @@ def receive(req, state, entry, facts, path=None):
                   or item.get('reused') or 'retry_of' in entry and not item['complete']):
                 batches.stop(state, item, reason or 'incomplete_inspection')
     elif action == 'INSPECTED':
-        if batches.all_inspected(state):
+        if batches.all_inspected(req, state):
             current['role'] = 'review'
     elif action == 'BRIEF':
         current.update(role='edit', planner=ident)
@@ -972,6 +983,8 @@ def dispatch(path, req, state):
             entry['model_requested'] = model
         if req.get('guarded_tools'):
             entry['guarded_tools'] = True
+        elif req.get('review_batches'):
+            entry['review_batches'] = True
         if rule_review.tracks_findings(req) and entry['role'] == 'edit':
             entry['check_effect'] = True
         preflight = None

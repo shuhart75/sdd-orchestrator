@@ -134,6 +134,7 @@ def execution(req, state, *, details=False):
                         'idle_timeout',
                         'stop_reason',
                         'tool_guard',
+                        'tool_check',
                         'revision',
                         'input_revision',
                         'input_hashes',
@@ -189,7 +190,7 @@ def boundaries(req, role=None):
     if 'preflight' in req:
         modes['preflight'] = 'plan'
     return {
-        **({'guarded_tools': True} if req.get('guarded_tools') else {}),
+        **({'guarded_tools': req['guarded_tools']} if 'guarded_tools' in req else {}),
         **(
             {'approval_modes': modes}
             if writing and role is None
