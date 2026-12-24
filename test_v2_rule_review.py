@@ -277,7 +277,7 @@ class Rules(unittest.TestCase):
             self.start('other', from_proposal='demo')
 
     def test_previous_batch_protocol_resumes_without_rewriting_request(self):
-        self.start()
+        self.start(guarded_tools=True)
         req, state = store.load(self.path)
         req['schema'] = 1
         state['binding'] = fingerprint(req)
@@ -291,7 +291,7 @@ class Rules(unittest.TestCase):
         self.assertNotIn('source_ids', self.calls[2]['proposal'])
         self.assertEqual(raw, (self.path / 'request.json').read_bytes())
         self.start('current')
-        self.assertEqual(3, store.load(store.folder(self.project, 'current'))[0]['schema'])
+        self.assertEqual(4, store.load(store.folder(self.project, 'current'))[0]['schema'])
 
     def test_changed_model_at_joint_review_or_disappeared_model_block(self):
         self.start(turns=7, role_model=['inspect=Expected'])

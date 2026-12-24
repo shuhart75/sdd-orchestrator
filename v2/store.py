@@ -64,14 +64,17 @@ def load(path):
     state = packet['data']
     require(packet['checksum'] == fingerprint(state))
     req = read(checked(path / 'request.json'))
-    require(
-        state['binding'] == fingerprint(req)
-        and (req['schema'] == 1 or (
-            rule_review.enabled(req) and req.get('review_batches') and req.get('guarded_tools')
-            and req.get('native_edit') and not req.get('allow_agent')
+    require(state['binding'] == fingerprint(req) and path == folder(req['project'], req['key']))
+    if req.get('review_batches'):
+        # Versions 1–3 always required the OS guard. Never infer a weaker
+        # mode from a missing flag, including on a resumed assignment.
+        require(req['schema'] == 1 or rule_review.enabled(req))
+        require(req.get('native_edit') and not req.get('allow_agent'))
+        require(req.get('guarded_tools') is True or (
+            req['schema'] == rule_review.SCHEMA and req.get('guarded_tools') is False
         ))
-        and path == folder(req['project'], req['key'])
-    )
+    else:
+        require(req['schema'] == 1)
     return req, state
 
 
@@ -256,7 +259,7 @@ def describe(path, req, state, *, report=False, after=None):
     if req.get('review_batches'):
         if status == 'reviewed' and not report:
             approved(state, path=path, req=req)
-        info['batch_review'] = review_batches.describe(state, report)
+        info['batch_review'] = review_batches.describe(req, state, report)
     if status == 'question':
         info['question'] = state['question']
         info['waiting_s'] = max(0, int(time.time() - events[-1]['at']))

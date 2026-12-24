@@ -326,8 +326,9 @@ SDD-дизайне или UI-отчёте внутри разрешённых п
 | Общие механизмы сессий, чтения и процессов | `python3 -m unittest -v test_transport test_native_agents test_managed_reads test_platform_support` |
 | Защищённая проверка на Mac с имитацией клиента | `python3 -m unittest -v test_gigacode_mac_check test_v2_tool_guard` |
 
-Для проверки с установленным GigaCode см.
-[инструкцию для рабочего Mac](v2/README.md#проверка-с-установленным-gigacode).
+Для [проверки по частям](v2/README.md#проверка-по-частям) достаточно
+штатного GigaCode. [Диагностика системной изоляции на Mac](v2/README.md#проверка-с-установленным-gigacode)
+нужна только для отдельного режима `--guarded-tools`.
 
 ### Отдельный набор для веб-приложения
 

@@ -1,4 +1,4 @@
-"""Opt-in macOS process and file restrictions for disposable native edit sessions."""
+"""GigaCode tool rules and optional macOS restrictions for native edit sessions."""
 
 import json
 import os
@@ -213,6 +213,20 @@ def prepare(cli, root, writable, project, log, scratch, timeout):
     require(result.returncode == 0 and result.stdout.strip() == b'GUARD_OK',
             f'Не подтверждены ограничения процессов, чтения и записи (код {result.returncode}).')
     return [str(SANDBOX), '-p', profile, *command]
+
+
+def result_field(options):
+    """Keep the post-session tool check distinct from evidence of OS enforcement."""
+    if options.get('guarded_tools'):
+        return 'tool_guard'
+    if options.get('review_batches'):
+        return 'tool_check'
+    return None
+
+
+def confirmed(req, item):
+    field = result_field(req)
+    return field is not None and item.get(field) == 'passed'
 
 
 def violation(facts, editing):

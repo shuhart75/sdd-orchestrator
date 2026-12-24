@@ -139,7 +139,8 @@ def main(args):
                     '--review-batches',
                     action='store_true',
                     help='Проверить изменения по частям перед общим ревью. '
-                    'Требует --native-edit и включает --guarded-tools.',
+                    'Требует --native-edit без --allow-agent. По умолчанию GigaCode запускается '
+                    'без системной изоляции.',
                 )
                 cmd.add_argument(
                     '--guarded-tools',

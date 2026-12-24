@@ -28,6 +28,7 @@ def targets(names):
 
 
 def configure(root, names, *, guarded=False):
+    """Set client permissions in the copy. Only tool_guard.prepare applies OS restrictions."""
     rules = ['Edit(./' + name + ')' for name in targets(names)] if names else []
     (root / '.gigacode').mkdir(mode=0o700)
     settings = tool_guard.settings(rules) if guarded else {'permissions': {'allow': rules}}
@@ -42,7 +43,7 @@ def _unique(pairs):
     return result
 
 
-def _settings(root, expected, original):
+def settings_status(root, expected, original):
     # Never expose the contents of CLI preferences in a receipt.
     try:
         actual = proposals._read_text(root, PREFS)
@@ -100,7 +101,7 @@ def _inventory(root, files):
 
 def capture(root, files, names, settings, facts, *, reconcile=False):
     """Read each postimage once, inside the lifetime of this session only."""
-    prefs = _settings(root, *settings)
+    prefs = settings_status(root, *settings)
     facts['editor_settings'] = prefs
     try:
         require(

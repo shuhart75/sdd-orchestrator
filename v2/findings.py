@@ -3,7 +3,7 @@
 import json
 from collections import Counter
 
-from . import proposals
+from . import proposals, tool_guard
 from .protocol import fingerprint, require
 
 
@@ -163,7 +163,7 @@ def verify_round(req, state, draft, review):
             and len({r['session'] for r in (planner, draft, review)}) == 3)
     for item, role in ((planner, 'control'), (draft, 'edit'), (review, 'review')):
         require(item['role'] == role and item['node'] == 0 and item['complete']
-                and item['session'] and item['tool_guard'] == 'passed'
+                and item['session'] and tool_guard.confirmed(req, item)
                 and not item.get('superseded') and not item.get('reused')
                 and all(item.get('read_returns', {}).get(f) for f in item.get('required_files', ())))
         cards = project(req, state, before=item['id'])
